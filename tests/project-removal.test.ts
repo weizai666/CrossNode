@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createFixture } from '../scripts/fixture.ts';
+import { withActiveProjectMutation } from './with-active-project-mutation.ts';
 import { Host } from '../packages/p0-host/src/host.ts';
 import { Commands } from '../packages/p0-host/src/commands.ts';
 import { Backend } from '../packages/coordinator/src/backend.ts';
@@ -244,17 +245,14 @@ test('remove preserves active-work checks for every project and never reassigns 
   const f = await setup(t);
   for (const projectId of [f.config.workspace.id, 'second']) {
     const host = f.backend.requireOpen(projectId);
-    host.busy = true;
-    try {
+    await withActiveProjectMutation(t, host, async () => {
       await assert.rejects(f.call('projects.remove', { project_id: projectId }), { code: 'BUSY' });
       assert.equal((await f.call('projects.get', { project_id: projectId })).open, true);
       assert.equal(
         f.backend.db.prepare('SELECT 1 FROM project_removals WHERE project_id=?').get(projectId),
         undefined,
       );
-    } finally {
-      host.busy = false;
-    }
+    });
   }
   await f.backend.requireOpen('second').close();
   f.backend.hosts.delete('second');

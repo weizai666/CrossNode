@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createFixture } from '../scripts/fixture.ts';
+import { withActiveProjectMutation } from './with-active-project-mutation.ts';
 import { Host } from '../packages/p0-host/src/host.ts';
 import { Backend } from '../packages/coordinator/src/backend.ts';
 import type { Procedure } from '../packages/coordinator/src/contracts.ts';
@@ -108,6 +109,12 @@ test('projects expose removal without a separate close action and restore withou
     locale: 'en',
     notify_mode: 'background',
     notify_approvals: true,
+    memory_enabled: true,
+    usage_limit_auto_continue: true,
+    reply_font_style: 'serif',
+    local_font_family: null,
+    ui_font_family: null,
+    mono_font_family: null,
     last_route: null,
   });
   await assert.rejects(f.call('projects.inspect', { project_id: projectId }), {
@@ -147,14 +154,11 @@ test('all projects retain the same running-operation removal check and failed re
       view: 'sessions',
       item: null,
     });
-    host.busy = true;
-    try {
+    await withActiveProjectMutation(t, host, async () => {
       await assert.rejects(f.call('projects.remove', { project_id: projectId }), { code: 'BUSY' });
       assert.equal(host.closed, false);
       assert.equal(f.backend.preferences.get().last_route?.project_id, projectId);
-    } finally {
-      host.busy = false;
-    }
+    });
   }
 });
 
