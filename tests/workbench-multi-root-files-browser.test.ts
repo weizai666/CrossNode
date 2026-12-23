@@ -44,7 +44,7 @@ test(
                     <TaskBrowserHeaderTools />
                   </header>
                   <div id="reply-md">
-                    <Markdown text={${JSON.stringify('Check `H:\\minimind\\docs\\guide.md:7` and bare `train.py`.')}} />
+                    <Markdown text={${JSON.stringify('Check `H:\\minimind\\docs\\guide.md:7`, primary [测试 报告_1.pptx](file:///H:/Ledger/demo/%E6%B5%8B%E8%AF%95%20%E6%8A%A5%E5%91%8A_1.pptx), web `H:\\minimind\\demo\\preview.html`, and bare `train.py`.')}} />
                   </div>
                   <div id="changes-card-host">
                     <ConversationChangesCard
@@ -83,6 +83,8 @@ test(
     const listRequests: Array<{ path: string; root?: string; hasRootProp: boolean }> = [];
     const previewRequests: Array<{ path: string; root?: string; hasRootProp: boolean }> = [];
     const locateBatchRequests: Array<{ names: string[]; root?: string; hasRootProp: boolean }> = [];
+    const openFileRequests: Array<{ path: string; root?: string; hasRootProp: boolean }> = [];
+    const browserOpenRequests: Array<{ url?: string }> = [];
 
     const convFiles = [
       { id: 'f-extra-1', path: 'scripts/train.py', root: 'H:/minimind', node_id: 'local', additions: 14, deletions: 2, restored: false },
@@ -107,7 +109,48 @@ test(
         const rpc = JSON.parse(body || '{}');
         let data: unknown = {};
         if (rpc.method === 'task_browsers.list') {
-          data = { enabled: true, web_enabled: false, auto_open: false, service_ids: [], tabs: [], services: [] };
+          data = {
+            enabled: true,
+            web_enabled: false,
+            auto_open: false,
+            service_ids: [],
+            tabs: [],
+            services: [],
+            capabilities: { open_file: true },
+          };
+        } else if (rpc.method === 'task_browsers.open_file') {
+          const hasRootProp = Object.prototype.hasOwnProperty.call(rpc.params, 'root');
+          openFileRequests.push({ path: rpc.params.path, root: rpc.params.root, hasRootProp });
+          data = {
+            status: 'opened',
+            tab: {
+              browser_id: rpc.params.id || 'tb-extra-html',
+              project_id: 'proj-multi',
+              target: { kind: 'conversation', id: 'conv-multi' },
+              source: 'local',
+              active: true,
+              title: 'preview.html',
+              url: 'http://127.0.0.1:43210/demo/preview.html',
+              service_id: '',
+              local_preview: {
+                authorization: 'project_file',
+                file_url: 'file:///H:/minimind/demo/preview.html',
+                relative_path: 'demo/preview.html',
+              },
+              state: { url: 'http://127.0.0.1:43210/demo/preview.html', title: 'preview.html', loading: false },
+            },
+            preview: {
+              kind: 'web',
+              path: rpc.params.path,
+              root: rpc.params.root || 'H:/Ledger',
+              file_url: 'file:///H:/minimind/demo/preview.html',
+              bytes: 128,
+              external: false,
+            },
+          };
+        } else if (rpc.method === 'task_browsers.open') {
+          browserOpenRequests.push({ url: rpc.params.url });
+          data = {};
         } else if (rpc.method === 'files.external_capabilities') {
           data = { available: false, editor: null, default_app: false, reveal: false };
         } else if (rpc.method === 'files.list') {
@@ -253,6 +296,43 @@ test(
       'breadcrumb must show the extra root badge',
     );
 
+    // 2b. Primary-root absolute FileChip (`H:/Ledger/demo/测试 报告_1.pptx`) preserves its original path in tooltip & files.preview.
+    const primaryAbsPath = 'H:/Ledger/demo/测试 报告_1.pptx';
+    const primaryDeliverableChip = page.locator('#reply-md button.md-file', { hasText: '测试 报告_1.pptx' });
+    await primaryDeliverableChip.waitFor();
+    assert.equal(await primaryDeliverableChip.getAttribute('data-file-root'), null);
+    assert.equal((await primaryDeliverableChip.getAttribute('title'))?.split('\n')[0], primaryAbsPath);
+    await primaryDeliverableChip.click();
+    await page.waitForFunction(() => document.querySelector('.file-pane')?.textContent?.includes('primary ledger file: H:/Ledger/demo/测试 报告_1.pptx'));
+    assert.ok(
+      previewRequests.some((r) => r.path === primaryAbsPath && !r.hasRootProp),
+      'clicking primary absolute FileChip must preserve original path and omit root',
+    );
+
+    // 2c. Extra-root webKinds file (`H:\minimind\demo\preview.html`) opens via task_browsers.open_file({ ..., root }),
+    //     NOT via files.preview + task_browsers.open(file_url).
+    const previewCountBeforeWeb = previewRequests.length;
+    const extraWebChip = page.locator('#reply-md button.md-file', { hasText: 'preview.html' });
+    await extraWebChip.waitFor();
+    assert.equal(await extraWebChip.getAttribute('data-file-root'), 'H:/minimind');
+    await extraWebChip.click();
+    await page.waitForFunction(() => document.querySelector('.task-browser-panel')?.getAttribute('data-active-tool') === 'browser');
+    await page.waitForTimeout(150);
+    assert.ok(
+      openFileRequests.some((r) => r.path === 'demo/preview.html' && r.hasRootProp && r.root === 'H:/minimind'),
+      'extra-root webKinds file must call task_browsers.open_file with relative path and exact root',
+    );
+    assert.equal(
+      previewRequests.length,
+      previewCountBeforeWeb,
+      'extra-root webKinds open must not fall back to files.preview',
+    );
+    assert.equal(browserOpenRequests.length, 0, 'extra-root webKinds open must not call task_browsers.open with file_url');
+
+    // Switch back to Files tool to exercise root switcher and directory browser.
+    await page.locator('button.chat-header-tool[data-tool="files"]').click();
+    await panel.locator('.file-pane').waitFor();
+
     // 3. Root switcher shows Primary (Ledger), Extra (minimind), and disabled Missing (gone-repo).
     const switcher = panel.locator('[data-root-switcher="true"]');
     await switcher.waitFor();
@@ -291,7 +371,7 @@ test(
       'opening primary file calls files.preview WITHOUT root param',
     );
     const openTabs = panel.locator('.task-browser-pills [role="tab"]');
-    assert.equal(await openTabs.count(), 3, 'guide.md + minimind src/index.ts + primary src/index.ts must coexist as 3 distinct tabs');
+    assert.equal(await openTabs.count(), 4, 'guide.md + primary deliverable + minimind src/index.ts + primary src/index.ts must coexist as 4 distinct tabs');
     assert.equal(
       await panel.locator('.task-browser-pill[data-file-root="H:/minimind"] .file-tab-root').count(),
       2,

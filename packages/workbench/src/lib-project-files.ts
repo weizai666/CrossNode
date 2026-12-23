@@ -1,10 +1,13 @@
-import { read, type Data, type Params } from './lib-api.ts';
+import { mutate, read, type Data, type Params } from './lib-api.ts';
 
-export type ProjectFileListResult = Data<'files.list'> & { root?: string };
-export type ProjectFilePreviewResult = Data<'files.preview'> & { root?: string };
-export type ProjectFileLocateResult = Data<'files.locate'> & { root?: string };
-export type ProjectFileLocateBatchResult = Data<'files.locate_batch'> & { root?: string };
-export type ProjectFileOpenExternalResult = Data<'files.open_external'> & { root?: string };
+export type ProjectFileListResult = Data<'files.list'>;
+export type ProjectFilePreviewResult = Data<'files.preview'>;
+export type ProjectFileLocateResult = Data<'files.locate'>;
+export type ProjectFileLocateBatchResult = Data<'files.locate_batch'>;
+export type ProjectFileOpenExternalResult = Data<'files.open_external'>;
+export type OpenTaskBrowserProjectFileParams = Params<'task_browsers.open_file'> & {
+  root?: string;
+};
 
 function withOptionalRoot<T extends Record<string, unknown>>(
   params: T,
@@ -30,7 +33,7 @@ export function listProjectFiles(
     },
     params.root,
   );
-  return read('files.list', payload as Params<'files.list'>, signal) as Promise<ProjectFileListResult>;
+  return read('files.list', payload, signal);
 }
 
 export function previewProjectFile(
@@ -50,7 +53,7 @@ export function previewProjectFile(
     },
     params.root,
   );
-  return read('files.preview', payload as Params<'files.preview'>, signal) as Promise<ProjectFilePreviewResult>;
+  return read('files.preview', payload, signal);
 }
 
 export function locateProjectFile(
@@ -70,7 +73,7 @@ export function locateProjectFile(
     },
     params.root,
   );
-  return read('files.locate', payload as Params<'files.locate'>, signal) as Promise<ProjectFileLocateResult>;
+  return read('files.locate', payload, signal);
 }
 
 export function locateProjectFilesBatch(
@@ -92,11 +95,7 @@ export function locateProjectFilesBatch(
     },
     params.root,
   );
-  return read(
-    'files.locate_batch',
-    payload as Params<'files.locate_batch'>,
-    signal,
-  ) as Promise<ProjectFileLocateBatchResult>;
+  return read('files.locate_batch', payload, signal);
 }
 
 export function openExternalProjectFile(
@@ -120,9 +119,20 @@ export function openExternalProjectFile(
     },
     params.root,
   );
-  return read(
-    'files.open_external',
-    payload as Params<'files.open_external'>,
-    signal,
-  ) as Promise<ProjectFileOpenExternalResult>;
+  return read('files.open_external', payload, signal);
+}
+
+export function openTaskBrowserProjectFile(
+  params: OpenTaskBrowserProjectFileParams,
+  label: string,
+  meta?: { project_id?: string },
+): Promise<Data<'task_browsers.open_file'>> {
+  const { root, ...rest } = params;
+  const payload = root ? { ...rest, root } : rest;
+  return mutate(
+    'task_browsers.open_file',
+    payload as Params<'task_browsers.open_file'>,
+    label,
+    meta,
+  );
 }

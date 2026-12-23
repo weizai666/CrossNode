@@ -94,6 +94,24 @@ export function fileRefKey(ref: Pick<FileRef, 'path' | 'root'>): string {
   return `${ref.root ?? ''}\0${ref.path}`;
 }
 
+/**
+ * Internal deduplication key for open file tabs.
+ * Strips the primary-root prefix for key comparison only so `H:\Ledger\src\a.ts` and `src/a.ts`
+ * map to one tab without mutating `ref.path` on chips or `files.preview` requests.
+ */
+export function canonicalFileRefKey(
+  ref: Pick<FileRef, 'path' | 'root'>,
+  roots: readonly ProjectRootDescriptor[],
+): string {
+  if (!ref.root && isAbsoluteFilePath(ref.path) && roots.length > 0) {
+    const matched = matchFilePathToProjectRoot(ref.path, roots);
+    if (matched && !matched.root) {
+      return `\0${matched.relativePath}`;
+    }
+  }
+  return fileRefKey(ref);
+}
+
 export function joinRootDisplayPath(root: string, relativePath: string): string {
   if (!root || isAbsoluteFilePath(relativePath)) return relativePath || root || '/';
   const sep = root.includes('\\') && !root.startsWith('/') ? '\\' : '/';
@@ -154,8 +172,9 @@ export function matchFilePathToProjectRoot(
 
 /**
  * Normalizes a FileRef against the project's registered roots:
- * - Absolute paths inside the primary root become relative paths with `root` omitted.
  * - Absolute paths inside an additional root become relative paths with `root` set to the exact registered path.
+ * - Absolute paths inside the primary root (without an explicit `root`) keep their original `path` so
+ *   primary file-chip tooltips and `files.preview` calls remain unchanged.
  * - Explicit `root` matching the primary root is stripped; explicit `root` matching an extra root is canonicalized.
  * - Relative paths without `root` and truly external paths are preserved as-is.
  */
@@ -187,12 +206,12 @@ export function normalizeFileRefForRoots(
   }
   if (isAbsoluteFilePath(ref.path)) {
     const matched = matchFilePathToProjectRoot(ref.path, roots);
-    if (matched) {
+    if (matched?.root) {
       const { root: _drop, ...rest } = ref;
       return {
         ...rest,
         path: matched.relativePath,
-        ...(matched.root ? { root: matched.root } : {}),
+        root: matched.root,
       };
     }
   }

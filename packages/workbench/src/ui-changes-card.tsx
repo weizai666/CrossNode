@@ -23,8 +23,8 @@ import {useTaskBrowserTools, type ChangesPaneRequest} from './ui-task-browser.ts
 import './styles-changes-summary.css';
 
 type Summary = Data<'conversations.changes_summary'>;
-type ChangeFile = Summary['files'][number] & { root?: string | null };
-type Detail = Omit<Data<'conversations.changes_detail'>, 'file'> & { file: ChangeFile };
+type ChangeFile = Summary['files'][number];
+type Detail = Data<'conversations.changes_detail'>;
 export interface ConversationChangesProps {
   conversationId: string;
   team?: boolean;
@@ -209,7 +209,7 @@ function ChangeFileDiffBody({
   useEffect(() => {
     if (detail.data) onLoadedRef.current?.(detail.data);
   }, [detail.data]);
-  const data = (detail.data ?? cached) as Detail | undefined;
+  const data = detail.data ?? cached;
   const activeFile = data?.file ?? file;
   const retry = () => {
     if (key === null) setReloadNonce(n => n + 1);
@@ -283,7 +283,7 @@ export function ConversationChangesCard(props: ConversationChangesProps) {
     }
   };
   const primaryRoot = props.primaryRoot ?? tools?.primaryRoot;
-  const allFiles = data.files as ChangeFile[];
+  const allFiles = data.files;
   const allGrouped = groupChangeFilesByRoot(allFiles, primaryRoot);
   const orderedFiles = allGrouped.grouped ? allGrouped.groups.flatMap(group => group.files) : allFiles;
   const visible = expanded ? orderedFiles : orderedFiles.slice(0, 3);
@@ -364,7 +364,7 @@ export function ConversationChangesPane({
     refreshKey: request.refreshKey,
   });
   const data = summary.data;
-  const files = useMemo(() => (data?.files ?? []) as ChangeFile[], [data?.files]);
+  const files = useMemo(() => data?.files ?? [], [data?.files]);
   const allGrouped = useMemo(() => groupChangeFilesByRoot(files, primaryRoot), [files, primaryRoot]);
   const scopeKey = `${Boolean(request.team)}:${request.conversationId}:${request.sessionId ?? 'all'}`;
   const detailCache = useRef(new Map<string, Detail>());

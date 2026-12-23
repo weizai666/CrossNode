@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  canonicalFileRefKey,
   fileRefKey,
   joinRootDisplayPath,
   matchFilePathToProjectRoot,
@@ -77,9 +78,11 @@ test('normalizeFileRefForRoots canonicalizes extra roots, strips primary root, a
     endLine: 20,
   });
 
-  // Absolute path inside primary root drops `root`.
-  const fromPrimaryAbs = normalizeFileRefForRoots({ path: 'H:\\Ledger\\README.md', line: 3 }, roots);
-  assert.deepEqual(fromPrimaryAbs, { path: 'README.md', line: 3 });
+  // Absolute path inside primary root (without explicit `root`) preserves original path and omits `root`
+  // so FileChip tooltips and files.preview requests stay unchanged for primary absolute deliverables.
+  const primaryDeliverable = 'H:\\Ledger\\demo\\测试 报告_1.pptx';
+  const fromPrimaryAbs = normalizeFileRefForRoots({ path: primaryDeliverable, line: 3 }, roots);
+  assert.deepEqual(fromPrimaryAbs, { path: primaryDeliverable, line: 3 });
   assert.equal('root' in fromPrimaryAbs, false);
 
   // Explicit root matching primary is stripped; explicit extra root with variant slashes is canonicalized.
@@ -100,10 +103,19 @@ test('normalizeFileRefForRoots canonicalizes extra roots, strips primary root, a
   const external = normalizeFileRefForRoots({ path: 'C:/Windows/System32/drivers/etc/hosts' }, roots);
   assert.deepEqual(external, { path: 'C:/Windows/System32/drivers/etc/hosts' });
 
-  // fileRefKey separates identical relative paths across different roots.
+  // fileRefKey / canonicalFileRefKey separate identical relative paths across different roots
+  // while deduplicating absolute vs relative primary paths internally without mutating ref.path.
   assert.notEqual(
     fileRefKey({ path: 'src/index.ts' }),
     fileRefKey({ path: 'src/index.ts', root: 'H:/minimind' }),
+  );
+  assert.equal(
+    canonicalFileRefKey({ path: 'H:\\Ledger\\src\\index.ts' }, roots),
+    canonicalFileRefKey({ path: 'src/index.ts' }, roots),
+  );
+  assert.notEqual(
+    canonicalFileRefKey({ path: 'H:\\Ledger\\src\\index.ts' }, roots),
+    canonicalFileRefKey({ path: 'src/index.ts', root: 'H:/minimind' }, roots),
   );
 
   // resolveFrom preserves root on relative links.

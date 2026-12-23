@@ -39,15 +39,15 @@ import { Tip } from './ui-tip.tsx';
 import { ReplyActionsContext, type ExternalAction, type FileCapabilities, type FilePreview, type ReplyActions } from './ui-file-refs.tsx';
 import { replyPreviewCacheKey } from './ui-reply-image.tsx';
 import {
+  canonicalFileRefKey,
   fileName,
-  fileRefKey,
   joinRootDisplayPath,
   lineSuffix,
   normalizeFileRefForRoots,
   type FileRef,
   type ProjectRootDescriptor,
 } from './lib-file-refs.ts';
-import { openExternalProjectFile, previewProjectFile } from './lib-project-files.ts';
+import { openExternalProjectFile, openTaskBrowserProjectFile, previewProjectFile } from './lib-project-files.ts';
 import { folderName, projectRootsOf } from './lib-project-roots.ts';
 import type { Project, ProjectRootEntry } from './lib-types.ts';
 import { sharedFileLocateCache } from './lib-file-locate-cache.ts';
@@ -698,6 +698,10 @@ export function TaskBrowserWorkspace({
     (ref: FileRef) => normalizeFileRefForRoots(ref, rootDescriptors),
     [rootDescriptors],
   );
+  const tabKeyForRef = useCallback(
+    (ref: Pick<FileRef, 'path' | 'root'>) => canonicalFileRefKey(ref, rootDescriptors),
+    [rootDescriptors],
+  );
   // Files opened from replies. A new nonce re-reads a file and moves to its line even when the path repeats.
   const [fileTabs,setFileTabs]=useState<(FileRef&{nonce:number})[]>([]);
   const [selectedFile,setSelectedFile]=useState('');
@@ -760,10 +764,10 @@ export function TaskBrowserWorkspace({
   }, [viewer]);
   const openInFilesPane=useCallback((ref:FileRef)=>{
     const normalized=resolveFileRef(ref);
-    const key=fileRefKey(normalized);
+    const key=tabKeyForRef(normalized);
     const tab={...normalized,nonce:Date.now()};
     setFileTabs(previous=>{
-      const index=previous.findIndex(item=>fileRefKey(item)===key);
+      const index=previous.findIndex(item=>tabKeyForRef(item)===key);
       if(index>=0)return previous.map((item,i)=>i===index?tab:item);
       return [...previous,tab].slice(-MAX_FILE_TABS);
     });
@@ -771,8 +775,8 @@ export function TaskBrowserWorkspace({
     setSelectedRoot(normalized.root??null);
     setBrowsingFiles(false);
     selectToolRef.current('files');
-  },[resolveFileRef]);
-  const openProjectFileInBrowserRef=useRef<(ref:FileRef,options?:{reusePendingId?:string;knownFileUrl?:string;knownRelativePath?:string})=>void>(()=>{});
+  },[resolveFileRef,tabKeyForRef]);
+  const openProjectFileInBrowserRef=useRef<(ref:FileRef,options?:{reusePendingId?:string;knownFileUrl?:string;knownRelativePath?:string;skipActiveMatch?:boolean})=>void>(()=>{});
   const openFile=useCallback((ref:FileRef)=>{
     const normalized=resolveFileRef(ref);
     if(isBrowserPreviewFilePath(normalized.path)){
@@ -782,12 +786,12 @@ export function TaskBrowserWorkspace({
     openInFilesPane(normalized);
   },[openInFilesPane,resolveFileRef]);
   const closeFileTab=(key:string)=>{
-    const index=fileTabs.findIndex(item=>fileRefKey(item)===key);
-    const rest=fileTabs.filter(item=>fileRefKey(item)!==key);
+    const index=fileTabs.findIndex(item=>tabKeyForRef(item)===key);
+    const rest=fileTabs.filter(item=>tabKeyForRef(item)!==key);
     setFileTabs(rest);
     if(selectedFile===key){
       const nextTab=rest[index]??rest[index-1];
-      setSelectedFile(nextTab?fileRefKey(nextTab):'');
+      setSelectedFile(nextTab?tabKeyForRef(nextTab):'');
       if(nextTab)setSelectedRoot(nextTab.root??null);
     }
     if(!rest.length&&!viewer&&!hasMultiRoots&&toolRef.current==='files')collapsePanelRef.current();
@@ -1406,7 +1410,7 @@ export function TaskBrowserWorkspace({
   };
   const openProjectFileInBrowser = (
     rawRef: FileRef,
-    options?: { reusePendingId?: string; knownFileUrl?: string; knownRelativePath?: string },
+    options?: { reusePendingId?: string; knownFileUrl?: string; knownRelativePath?: string; skipActiveMatch?: boolean },
   ) => {
     const ref = resolveFileRef(rawRef);
     const scopeAtStart = preferenceKey;
@@ -1450,7 +1454,7 @@ export function TaskBrowserWorkspace({
     const cachedActive = (listRef.current?.tabs ?? []).filter(
       (tab) => tab.active && !hiddenByCloseRef.current(tab.browser_id),
     );
-    const likelyActive = !options?.reusePendingId
+    const likelyActive = !options?.reusePendingId && !options?.skipActiveMatch
       ? cachedActive.find((tab) => matchesActiveProjectFileTab(tab, scopeInfo, preliminaryIdentity))
       : undefined;
     if (likelyActive) {
@@ -1516,6 +1520,10 @@ export function TaskBrowserWorkspace({
             }
             // The previously matched tab navigated to another document or closed before this click.
             if (!(openRef.current && toolRef.current === 'browser')) return;
+            if (ref.root) {
+              openProjectFileInBrowserRef.current(ref, { skipActiveMatch: true });
+              return;
+            }
             const id = newId('task-browser');
             const label = fileName(preview.path) || fileName(ref.path) || ref.path;
             const entry: PendingBrowserOpen = {
@@ -1654,7 +1662,8 @@ export function TaskBrowserWorkspace({
     pendingPreviewAborts.current.set(id, controller);
     void (async () => {
       try {
-        const useSingleRpc = !ref.root && listRef.current?.capabilities?.open_file === true && !openFileUnsupported.current;
+        const useSingleRpc =
+          (Boolean(ref.root) || listRef.current?.capabilities?.open_file === true) && !openFileUnsupported.current;
         if (useSingleRpc) {
           startedBackendOpenIds.current.add(id);
           revealed.current.add(id);
@@ -1662,12 +1671,12 @@ export function TaskBrowserWorkspace({
           markBrowserOpenTiming(id, 'open_sent');
           let opened: Data<'task_browsers.open_file'> | null = null;
           try {
-            opened = await mutate(
-              'task_browsers.open_file',
+            opened = await openTaskBrowserProjectFile(
               {
                 ...base,
                 id,
                 path: ref.path,
+                ...(ref.root ? { root: ref.root } : {}),
                 ...browserLaunchOptions(listRef.current),
                 width: Math.max(320, Math.min(1600, Math.round(panel?.clientWidth || widthRef.current || 480))),
                 height: Math.max(240, Math.min(1200, Math.round((panel?.clientHeight || window.innerHeight || 800) - 176))),
@@ -1678,7 +1687,7 @@ export function TaskBrowserWorkspace({
             );
           } catch (singleError) {
             const apiErr = toApiError(singleError);
-            if (apiErr.code === 'NOT_FOUND' && /Unsupported procedure/i.test(apiErr.message)) {
+            if (!ref.root && apiErr.code === 'NOT_FOUND' && /Unsupported procedure/i.test(apiErr.message)) {
               openFileUnsupported.current = true;
               startedBackendOpenIds.current.delete(id);
             } else {
@@ -1690,7 +1699,7 @@ export function TaskBrowserWorkspace({
             markBrowserOpenTiming(id, 'open_returned');
             attachBrowserOpenBackendTiming(id, opened.timing);
             if (!alive.current || currentScope.current !== scopeAtStart) return;
-            if (opened.preview?.root) {
+            if (opened.preview?.root && !ref.root) {
               projectRootRef.current = opened.preview.root;
               setProjectRoot(opened.preview.root);
             }
@@ -2035,8 +2044,8 @@ export function TaskBrowserWorkspace({
     ...(swarmHost ? (['swarm'] as Tool[]) : []),
     ...(defaultChangesScope ? (['terminal','browser','files','changes'] as Tool[]) : (['terminal','browser','files'] as Tool[])),
   ];
-  const currentFile=fileTabs.find(item=>fileRefKey(item)===selectedFile)??fileTabs[fileTabs.length-1];
-  const currentFileKey=currentFile?fileRefKey(currentFile):'';
+  const currentFile=fileTabs.find(item=>tabKeyForRef(item)===selectedFile)??fileTabs[fileTabs.length-1];
+  const currentFileKey=currentFile?tabKeyForRef(currentFile):'';
   const isOverviewTool = tool === 'overview';
   const activeMinWidth = isOverviewTool ? OVERVIEW_FIXED_WIDTH : 320;
   const activeMaxWidth = isOverviewTool ? OVERVIEW_FIXED_WIDTH : 960;
@@ -2143,7 +2152,7 @@ export function TaskBrowserWorkspace({
   const fileTabStrip = fileTabs.length ? (
     <div className={viewer ? 'task-browser-tabs' : 'task-browser-pills'} role="tablist" aria-label={tr('打开的文件', 'Open files')}>
       {fileTabs.map((tab, index) => {
-        const tabKey = fileRefKey(tab);
+        const tabKey = tabKeyForRef(tab);
         const isSelected = currentFileKey === tabKey;
         const tabTitle = tab.root ? joinRootDisplayPath(tab.root, tab.path) : tab.path;
         return (
@@ -2154,7 +2163,7 @@ export function TaskBrowserWorkspace({
                 if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
                 event.preventDefault();
                 const next = fileTabs[(index + (event.key === 'ArrowLeft' ? -1 : 1) + fileTabs.length) % fileTabs.length];
-                setSelectedFile(fileRefKey(next));
+                setSelectedFile(tabKeyForRef(next));
                 setSelectedRoot(next.root ?? null);
                 setBrowsingFiles(false);
                 const strip = event.currentTarget.closest('[role="tablist"]');
