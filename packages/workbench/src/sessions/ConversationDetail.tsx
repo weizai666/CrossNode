@@ -3888,6 +3888,7 @@ export function ConversationDetail({
                   conversationId={call.sidecar_conversation_id}
                   sessionId={call.session.id}
                   projectId={project.id}
+                  primaryRoot={project.root}
                   active={isActiveCall(call)}
                   refreshKey={call.status}
                 />
@@ -4583,6 +4584,7 @@ export function ConversationDetail({
                         conversationId={c.id}
                         sessionId={turn.session.id}
                         projectId={project.id}
+                        primaryRoot={project.root}
                         active={Boolean(showSwarmPill && swarmWorking && index === visibleTurns.length - 1)}
                         refreshKey={`${turn.status}:${turn.updated_at}${showSwarmPill && swarmChangesStamp ? `:${swarmChangesStamp}` : ''}`}
                         initialSummary={turn.changes_summary}

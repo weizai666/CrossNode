@@ -2,7 +2,7 @@ import { useWordWrap } from './ui-word-wrap.tsx';
 import { Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { t, useLocale } from './lib-i18n.ts';
-import { read, toApiError, type ApiError, type Data } from './lib-api.ts';
+import { toApiError, type ApiError, type Data } from './lib-api.ts';
 import { buildHighlightLineStates, highlightLinesWindow, type Token } from './lib-highlight.ts';
 import {
   buildLineOffsets,
@@ -10,7 +10,17 @@ import {
   shouldVirtualizeCode,
   visibleLineWindow,
 } from './lib-code-virtual.ts';
-import { fileName, lineSuffix, resolveFrom, truncatePreviewText, type FileRef } from './lib-file-refs.ts';
+import {
+  fileName,
+  isAbsoluteFilePath,
+  lineSuffix,
+  resolveFrom,
+  truncatePreviewText,
+  type FileRef,
+} from './lib-file-refs.ts';
+import { listProjectFiles, previewProjectFile } from './lib-project-files.ts';
+import { folderName } from './lib-project-roots.ts';
+import type { ProjectRootEntry } from './lib-types.ts';
 import { copyText, ReplyActionsContext, revealLabel, type ReplyActions } from './ui-file-refs.tsx';
 import { ReplyImageContext, type ReplyImageContextValue } from './ui-reply-image.tsx';
 import { ContextMenu, type ContextMenuItem } from './ui-context-menu.tsx';
@@ -57,6 +67,7 @@ export function fullDisplayPath(root: string | undefined, relative: string, suff
 function BreadcrumbTreePopover({
   projectId,
   workspaceId,
+  rootPath,
   rootDir,
   currentPath,
   anchorRect,
@@ -66,6 +77,7 @@ function BreadcrumbTreePopover({
 }: {
   projectId: string;
   workspaceId?: string | null;
+  rootPath?: string;
   rootDir: string;
   currentPath: string;
   anchorRect: DOMRect;
@@ -90,10 +102,11 @@ function BreadcrumbTreePopover({
     setLoadingDirs((prev) => ({ ...prev, [targetDir]: true }));
     setErrorByDir((prev) => ({ ...prev, [targetDir]: null }));
     try {
-      const result = await read('files.list', {
+      const result = await listProjectFiles({
         project_id: projectId,
-        ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        workspace_id: workspaceId,
         path: targetDir,
+        root: rootPath,
       });
       if (genRef.current !== gen) return;
       setEntriesByDir((prev) => ({ ...prev, [targetDir]: result.entries }));
@@ -104,7 +117,7 @@ function BreadcrumbTreePopover({
     } finally {
       if (genRef.current === gen) setLoadingDirs((prev) => ({ ...prev, [targetDir]: false }));
     }
-  }, [projectId, workspaceId]);
+  }, [projectId, workspaceId, rootPath]);
 
   const bumpGen = useCallback(() => {
     genRef.current += 1;
@@ -119,7 +132,7 @@ function BreadcrumbTreePopover({
     loadedRef.current.clear();
     void fetchDir(rootDir, gen);
     return () => bumpGen();
-  }, [rootDir, fetchDir, bumpGen]);
+  }, [rootDir, rootPath, fetchDir, bumpGen]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -204,7 +217,7 @@ function BreadcrumbTreePopover({
           data-current={isCurrent ? 'true' : undefined}
           style={{ paddingLeft: pad }}
           onClick={() => {
-            onOpenFile({ path: entry.path });
+            onOpenFile({ path: entry.path, ...(rootPath ? { root: rootPath } : {}) });
             onClose();
           }}
         >
@@ -240,6 +253,7 @@ function FileBreadcrumb({
   path,
   lineSuffixText = '',
   root,
+  rootPath,
   external = false,
   onOpenFile,
 }: {
@@ -248,6 +262,7 @@ function FileBreadcrumb({
   path: string;
   lineSuffixText?: string;
   root?: string;
+  rootPath?: string;
   external?: boolean;
   onOpenFile: (ref: FileRef) => void;
 }) {
@@ -266,17 +281,41 @@ function FileBreadcrumb({
     triggerEl: HTMLElement;
   } | null>(null);
 
-  useEffect(() => { setPopover(null); }, [projectId, clean, externalView]);
+  useEffect(() => { setPopover(null); }, [projectId, rootPath, clean, externalView]);
 
   useLayoutEffect(() => {
     const el = navRef.current;
     if (el) el.scrollLeft = el.scrollWidth;
-  }, [clean, lineSuffixText]);
+  }, [clean, lineSuffixText, rootPath]);
 
   const separator = <span className="file-pane-crumb-sep" aria-hidden="true">{sep}</span>;
 
   return <>
     <nav ref={navRef} className="file-pane-breadcrumb" aria-label={t('文件路径', 'File path')}>
+      {rootPath && !externalView ? (
+        <span className="file-pane-crumb-group">
+          <Tip label={rootPath} align="start" wide disabled={!!popover}>
+            <button
+              type="button"
+              className="file-pane-crumb file-pane-root-crumb"
+              data-crumb-kind="root"
+              data-dir-path=""
+              aria-haspopup="tree"
+              aria-expanded={popover?.key === 'root:' + rootPath}
+              onClick={(event) => {
+                const triggerEl = event.currentTarget;
+                const rect = triggerEl.getBoundingClientRect();
+                const segmentKey = 'root:' + rootPath;
+                setPopover((prev) => (prev?.key === segmentKey ? null : { key: segmentKey, dirPath: '', rect, triggerEl }));
+              }}
+            >
+              <Icon name="folder" size={12} />
+              <bdi>{folderName(rootPath) || rootPath}</bdi>
+            </button>
+          </Tip>
+          {parts.length > 0 ? separator : null}
+        </span>
+      ) : null}
       {parts.map((part, index) => {
         const isFile = index === parts.length - 1;
         const dirPath = isFile ? parts.slice(0, -1).join('/') : parts.slice(0, index + 1).join('/');
@@ -325,6 +364,7 @@ function FileBreadcrumb({
       <BreadcrumbTreePopover
         projectId={projectId}
         workspaceId={workspaceId}
+        rootPath={rootPath}
         rootDir={popover.dirPath}
         currentPath={clean}
         anchorRect={popover.rect}
@@ -350,11 +390,12 @@ export function FilePane({
   workspaceId?: string | null;
   fileRef: FileRef;
   actions: ReplyActions;
-  onOpenWeb: (url: string, path?: string) => void;
+  onOpenWeb: (url: string, path?: string, root?: string) => void;
   projectRoot?: string;
   onProjectRoot?: (root: string) => void;
 }) {
   useLocale();
+  const activeRoot = fileRef.root || undefined;
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState<ApiError | null>(null);
   const [source, setSource] = useState(false);
@@ -368,30 +409,31 @@ export function FilePane({
   useEffect(() => {
     const controller = new AbortController();
     setError(null);
-    read(
-      'files.preview',
+    previewProjectFile(
       {
         project_id: projectId,
-        ...(workspaceId ? { workspace_id: workspaceId } : {}),
+        workspace_id: workspaceId,
         path: fileRef.path,
+        root: activeRoot,
       },
       controller.signal,
     ).then((value) => {
       if (controller.signal.aborted) return;
       setPreview(value);
-      if (value.root) onProjectRootRef.current?.(value.root);
+      if (value.root && !activeRoot) onProjectRootRef.current?.(value.root);
     }, (failure) => {
       if (controller.signal.aborted) return;
       const apiError = toApiError(failure);
-      if (apiError.code === 'NOT_FOUND') actionsRef.current.invalidateLocate?.(fileRef.path);
+      if (apiError.code === 'NOT_FOUND') actionsRef.current.invalidateLocate?.(fileRef.path, activeRoot);
       setPreview(null);
       setError(apiError);
     });
     return () => controller.abort();
-  }, [projectId, workspaceId, fileRef.path, attempt]);
+  }, [projectId, workspaceId, fileRef.path, activeRoot, attempt]);
 
   const path = preview?.path ?? fileRef.path;
   const externalFile = preview?.external === true;
+  const effectiveRoot = preview?.root || activeRoot || projectRoot;
   const normalizedPath = path.replaceAll('\\', '/');
   const directory = normalizedPath.includes('/') ? normalizedPath.slice(0, normalizedPath.lastIndexOf('/')) : '';
   const markdown = preview?.kind === 'text' && MARKDOWN.test(path);
@@ -413,11 +455,28 @@ export function FilePane({
   // Images in a document are usually written relative to it (`img/a.png`), unlike reply text.
   const nested = useMemo<ReplyActions>(() => ({
     ...actions,
-    openFile: (ref) => actions.openFile(resolveFrom(directory, ref)),
-    ...(actions.readPreview ? { readPreview: (target: string, signal?: AbortSignal, scopeKey?: string) => actions.readPreview!(
-      /^([\\/]|[A-Za-z]:|\.\.?[\\/])/.test(target) || !directory ? resolveFrom(directory, { path: target }).path
-        : directory + '/' + target, signal, scopeKey) } : {}),
-  }), [actions, directory]);
+    openFile: (ref) => {
+      const resolved = resolveFrom(directory, ref);
+      const next =
+        !resolved.root && activeRoot && !isAbsoluteFilePath(resolved.path)
+          ? { ...resolved, root: activeRoot }
+          : resolved;
+      actions.openFile(next);
+    },
+    ...(actions.readPreview
+      ? {
+          readPreview: (target: string, signal?: AbortSignal, scopeKey?: string, targetRoot?: string) => {
+            const targetIsAbs = isAbsoluteFilePath(target);
+            const resolvedTarget =
+              /^([\\/]|[A-Za-z]:|\.\.?[\\/])/.test(target) || !directory
+                ? resolveFrom(directory, { path: target }).path
+                : directory + '/' + target;
+            const resolvedRoot = targetRoot ?? (!targetIsAbs ? activeRoot : undefined);
+            return actions.readPreview!(resolvedTarget, signal, scopeKey, resolvedRoot);
+          },
+        }
+      : {}),
+  }), [actions, directory, activeRoot]);
   const previewLoadSeqRef = useRef(0);
   const lastPreviewRef = useRef<Preview | null>(null);
   if (lastPreviewRef.current !== preview) {
@@ -426,8 +485,8 @@ export function FilePane({
   }
   const previewLoadSeq = previewLoadSeqRef.current;
   const filePreviewImageContext = useMemo<ReplyImageContextValue>(
-    () => ({ scopeKey: `file-pane:${path}:${previewLoadSeq}` }),
-    [path, previewLoadSeq],
+    () => ({ scopeKey: `file-pane:${activeRoot ?? ''}:${path}:${previewLoadSeq}` }),
+    [activeRoot, path, previewLoadSeq],
   );
   const [zoomed, setZoomed] = useState(false);
   const zoomOpener = useRef<HTMLButtonElement>(null);
@@ -436,7 +495,10 @@ export function FilePane({
   const viewerId = useId();
   const capabilities = actions.capabilities;
   const external = (action: 'default' | 'reveal' | 'editor') =>
-    void actions.openExternal?.({ path, ...(fileRef.line ? { line: fileRef.line } : {}) }, action);
+    void actions.openExternal?.(
+      { path, ...(activeRoot ? { root: activeRoot } : {}), ...(fileRef.line ? { line: fileRef.line } : {}) },
+      action,
+    );
 
   const externalItems: ContextMenuItem[] = [
     ...(actions.openExternal && capabilities?.editor ? [{
@@ -463,7 +525,8 @@ export function FilePane({
       id: 'copy',
       label: t('复制路径', 'Copy path'),
       icon: <Icon name="copy" size={14} />,
-      onSelect: () => void copyText(path + lineSuffix(fileRef)),
+      onSelect: () =>
+        void copyText(activeRoot ? fullDisplayPath(effectiveRoot, path, lineSuffix(fileRef)) : path + lineSuffix(fileRef)),
     },
     {
       id: 'refresh',
@@ -481,7 +544,8 @@ export function FilePane({
         workspaceId={workspaceId}
         path={path}
         lineSuffixText={lineSuffix(fileRef)}
-        root={preview?.root || projectRoot}
+        root={effectiveRoot}
+        rootPath={activeRoot}
         external={externalFile}
         onOpenFile={actions.openFile}
       />
@@ -545,7 +609,7 @@ export function FilePane({
           </div>
             : preview.kind === 'web' ? <div className="file-pane-note">
               <p>{t('此类文件在浏览器标签中显示。', 'This file type is shown in a browser tab.')}</p>
-              <Button small icon="eye" onClick={() => onOpenWeb(preview.file_url, preview.path)}>{t('在浏览器中打开', 'Open in browser')}</Button>
+              <Button small icon="eye" onClick={() => onOpenWeb(preview.file_url, preview.path, activeRoot)}>{t('在浏览器中打开', 'Open in browser')}</Button>
             </div>
               : preview.kind === 'unsupported' ? <div className="file-pane-note">
                 <p>
@@ -608,9 +672,246 @@ export function FilePane({
                     </ReplyActionsContext.Provider>
                   </div>
                 </>
-                  : <CodeView key={path} code={preview.content} path={path} line={fileRef.line} endLine={fileRef.endLine} wrapped={wrapped} />}
+                  : <CodeView key={(activeRoot ?? '') + '\0' + path} code={preview.content} path={path} line={fileRef.line} endLine={fileRef.endLine} wrapped={wrapped} />}
     </div>
   </section>;
+}
+
+/** Top root switcher for multi-root projects inside the Files panel. */
+export function ProjectRootSwitcher({
+  roots,
+  activeRoot,
+  browsing,
+  hasOpenFile,
+  onSelectRoot,
+  onToggleBrowse,
+}: {
+  roots: readonly ProjectRootEntry[];
+  activeRoot: string | null;
+  browsing: boolean;
+  hasOpenFile: boolean;
+  onSelectRoot: (root: string | null) => void;
+  onToggleBrowse?: () => void;
+}) {
+  useLocale();
+  if (roots.length <= 1) return null;
+  return (
+    <div className="file-root-switcher" data-root-switcher="true">
+      <div className="file-root-tabs" role="group" aria-label={t('项目根目录', 'Project folders')}>
+        {roots.map((entry) => {
+          const targetRoot = entry.primary ? null : entry.path;
+          const isMissing = entry.missing === true;
+          const isActive = !isMissing && activeRoot === targetRoot;
+          const label = folderName(entry.path) || (entry.primary ? t('主文件夹', 'Primary folder') : entry.path);
+          const title = isMissing
+            ? t(
+                `${entry.path} — 目录不存在或已移动，请在「仓库与文件夹」中处理`,
+                `${entry.path} — Folder is missing or moved; manage it in Repositories & folders`,
+              )
+            : entry.primary
+              ? t(`主文件夹：${entry.path}`, `Primary folder: ${entry.path}`)
+              : t(`附加文件夹：${entry.path}`, `Additional folder: ${entry.path}`);
+          return (
+            <button
+              key={entry.primary ? 'primary:' + entry.path : entry.path}
+              type="button"
+              className="file-root-btn"
+              data-root-key={entry.primary ? 'primary' : entry.path}
+              data-primary={entry.primary ? 'true' : undefined}
+              data-active={isActive ? 'true' : undefined}
+              data-missing={isMissing ? 'true' : undefined}
+              aria-pressed={isActive}
+              disabled={isMissing}
+              title={title}
+              onClick={() => onSelectRoot(targetRoot)}
+            >
+              <Icon name="folder" size={13} />
+              <span className="file-root-label"><bdi>{label}</bdi></span>
+              {entry.primary ? <span className="file-root-badge">{t('主文件夹', 'Primary')}</span> : null}
+              {isMissing ? <span className="file-root-badge file-root-badge-missing">{t('已缺失', 'Missing')}</span> : null}
+            </button>
+          );
+        })}
+      </div>
+      {hasOpenFile && onToggleBrowse ? (
+        <Button
+          small
+          variant="quiet"
+          icon={browsing ? 'eye' : 'folder'}
+          aria-pressed={browsing}
+          onClick={onToggleBrowse}
+        >
+          {browsing ? t('返回预览', 'Back to file') : t('浏览目录', 'Browse')}
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Interactive directory tree browser for the currently selected project root. */
+export function ProjectFileBrowser({
+  projectId,
+  workspaceId,
+  rootPath,
+  rootLabel,
+  fullRootPath,
+  currentPath,
+  onOpenFile,
+}: {
+  projectId: string;
+  workspaceId?: string | null;
+  /** Registered additional root path, or null/undefined for the primary folder. */
+  rootPath?: string | null;
+  rootLabel: string;
+  fullRootPath?: string;
+  currentPath?: string;
+  onOpenFile: (ref: FileRef) => void;
+}) {
+  useLocale();
+  const [entriesByDir, setEntriesByDir] = useState<Record<string, DirectoryEntry[]>>({});
+  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
+  const [errorByDir, setErrorByDir] = useState<Record<string, ApiError | null>>({});
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const loadedRef = useRef(new Set<string>());
+  const genRef = useRef(0);
+  const activeRoot = rootPath || undefined;
+
+  const fetchDir = useCallback(async (targetDir: string, gen: number) => {
+    if (loadedRef.current.has(targetDir)) return;
+    loadedRef.current.add(targetDir);
+    setLoadingDirs((prev) => ({ ...prev, [targetDir]: true }));
+    setErrorByDir((prev) => ({ ...prev, [targetDir]: null }));
+    try {
+      const result = await listProjectFiles({
+        project_id: projectId,
+        workspace_id: workspaceId,
+        path: targetDir,
+        root: activeRoot,
+      });
+      if (genRef.current !== gen) return;
+      setEntriesByDir((prev) => ({ ...prev, [targetDir]: result.entries }));
+    } catch (failure) {
+      if (genRef.current !== gen) return;
+      loadedRef.current.delete(targetDir);
+      setErrorByDir((prev) => ({ ...prev, [targetDir]: toApiError(failure) }));
+    } finally {
+      if (genRef.current === gen) setLoadingDirs((prev) => ({ ...prev, [targetDir]: false }));
+    }
+  }, [projectId, workspaceId, activeRoot]);
+
+  useEffect(() => {
+    const gen = ++genRef.current;
+    setEntriesByDir({});
+    setLoadingDirs({});
+    setErrorByDir({});
+    setExpanded({});
+    loadedRef.current.clear();
+    void fetchDir('', gen);
+    return () => { genRef.current += 1; };
+  }, [fetchDir, reloadNonce]);
+
+  const toggleDir = (dirPath: string) => {
+    const nextOpen = !expanded[dirPath];
+    setExpanded((prev) => ({ ...prev, [dirPath]: nextOpen }));
+    if (nextOpen) void fetchDir(dirPath, genRef.current);
+  };
+
+  const renderEntries = (dir: string, depth: number): ReactNode => {
+    const entries = entriesByDir[dir];
+    const pad = 10 + depth * 16;
+    const dirError = errorByDir[dir];
+    if (dirError) {
+      if (depth === 0) {
+        return (
+          <div className="file-pane-note">
+            <ErrorNote error={dirError} onRetry={() => setReloadNonce((n) => n + 1)} />
+          </div>
+        );
+      }
+      const msg = dirError.code === 'NOT_FOUND' ? t('目录不存在', 'Folder not found') : dirError.message;
+      return <div className="breadcrumb-tree-note" style={{ paddingLeft: pad }}>{msg}</div>;
+    }
+    if (!entries) {
+      if (loadingDirs[dir] || depth === 0) {
+        return <div className="breadcrumb-tree-note" style={{ paddingLeft: pad }} aria-live="polite">{t('正在读取…', 'Loading…')}</div>;
+      }
+      return null;
+    }
+    if (!entries.length) {
+      return <div className="breadcrumb-tree-note" style={{ paddingLeft: pad }}>{t('空目录', 'Empty folder')}</div>;
+    }
+    return entries.map((entry) => {
+      if (entry.kind === 'directory') {
+        const isOpen = !!expanded[entry.path];
+        return (
+          <Fragment key={entry.path}>
+            <button
+              type="button"
+              role="treeitem"
+              aria-expanded={isOpen}
+              className="breadcrumb-tree-row"
+              data-entry-kind="directory"
+              data-entry-path={entry.path}
+              style={{ paddingLeft: pad }}
+              onClick={() => toggleDir(entry.path)}
+            >
+              <span className="breadcrumb-tree-chev" aria-hidden="true"><Icon name="chev" size={13} /></span>
+              <span className="breadcrumb-tree-name"><bdi>{entry.name}</bdi></span>
+            </button>
+            {isOpen ? renderEntries(entry.path, depth + 1) : null}
+          </Fragment>
+        );
+      }
+      const isCurrent = !!currentPath && entry.path === currentPath;
+      return (
+        <button
+          key={entry.path}
+          type="button"
+          role="treeitem"
+          aria-selected={isCurrent}
+          className="breadcrumb-tree-row"
+          data-entry-kind="file"
+          data-entry-path={entry.path}
+          data-current={isCurrent ? 'true' : undefined}
+          style={{ paddingLeft: pad }}
+          onClick={() => onOpenFile({ path: entry.path, ...(activeRoot ? { root: activeRoot } : {}) })}
+        >
+          <span className="breadcrumb-tree-icon" aria-hidden="true"><FileTypeIcon path={entry.path} size={14} /></span>
+          <span className="breadcrumb-tree-name"><bdi>{entry.name}</bdi></span>
+        </button>
+      );
+    });
+  };
+
+  return (
+    <section
+      className="file-browser"
+      data-file-browser-root={activeRoot ?? 'primary'}
+      aria-label={t('文件浏览器', 'File browser')}
+    >
+      <header className="file-browser-head">
+        <div className="file-browser-title" title={fullRootPath || rootLabel}>
+          <Icon name="folder" size={14} />
+          <strong><bdi>{rootLabel}</bdi></strong>
+          {fullRootPath ? <span className="file-browser-path mono"><bdi>{fullRootPath}</bdi></span> : null}
+        </div>
+        <Button
+          small
+          variant="quiet"
+          iconOnly
+          icon="refresh"
+          title={t('刷新目录', 'Reload folder')}
+          onClick={() => setReloadNonce((n) => n + 1)}
+        >
+          {t('刷新目录', 'Reload folder')}
+        </Button>
+      </header>
+      <div className="file-browser-tree" role="tree" aria-label={t('目录文件', 'Directory files')}>
+        {renderEntries('', 0)}
+      </div>
+    </section>
+  );
 }
 
 /** CCD's empty Files pane. */

@@ -5,8 +5,15 @@ import {useResource} from './lib-hooks.ts';
 import {useOnChange} from './lib-hooks2.ts';
 import {getLocale, t, useLocale} from './lib-i18n.ts';
 import {toast} from './lib-store.ts';
-import {changeDiffLines, changePathParts, pendingRestoreIntent} from './lib-changes-card.ts';
+import {
+  changeDiffLines,
+  changePathParts,
+  groupChangeFilesByRoot,
+  pendingRestoreIntent,
+  type ChangeFileRootGroup,
+} from './lib-changes-card.ts';
 import type {FileRef} from './lib-file-refs.ts';
+import {folderName} from './lib-project-roots.ts';
 import {Button, Dialog, ErrorNote} from './ui-kit.tsx';
 import {Icon} from './ui-icons.tsx';
 import {FileTypeIcon} from './ui-file-icons.tsx';
@@ -16,19 +23,54 @@ import {useTaskBrowserTools, type ChangesPaneRequest} from './ui-task-browser.ts
 import './styles-changes-summary.css';
 
 type Summary = Data<'conversations.changes_summary'>;
-type ChangeFile = Summary['files'][number];
-type Detail = Data<'conversations.changes_detail'>;
+type ChangeFile = Summary['files'][number] & { root?: string | null };
+type Detail = Omit<Data<'conversations.changes_detail'>, 'file'> & { file: ChangeFile };
 export interface ConversationChangesProps {
   conversationId: string;
   team?: boolean;
   sessionId?: string;
   projectId?: string;
+  /** Optional primary folder path for labelling the primary group when files span multiple roots. */
+  primaryRoot?: string;
   active?: boolean;
   refreshKey?: string | number;
   /** Pre-hydrated summary returned alongside the turn list; skips idle N+1 RPCs on load. */
   initialSummary?: Summary;
   /** Defer fallback RPC until near the viewport when no initialSummary was supplied. */
   lazy?: boolean;
+}
+
+function changeFileRef(file: ChangeFile): FileRef {
+  return file.root ? { path: file.path, root: file.root } : { path: file.path };
+}
+
+function ChangeRootGroupHeader({
+  group,
+  className,
+  totalCount,
+}: {
+  group: ChangeFileRootGroup<ChangeFile>;
+  className: string;
+  totalCount?: number;
+}) {
+  useLocale();
+  const title = group.primary
+    ? group.label || t('主文件夹', 'Primary folder')
+    : group.label;
+  return (
+    <div
+      className={className}
+      data-change-root-group={group.root ?? 'primary'}
+      title={group.fullPath ?? undefined}
+    >
+      <Icon name="folder" size={13} />
+      <span className="changes-group-name"><bdi>{title}</bdi></span>
+      {group.primary && group.label ? (
+        <span className="changes-group-tag">{t('主文件夹', 'Primary')}</span>
+      ) : null}
+      <span className="changes-group-count">{totalCount ?? group.files.length}</span>
+    </div>
+  );
 }
 
 const CHANGES_EVENT = 'crossnode:conversation-changes-changed';
@@ -167,7 +209,7 @@ function ChangeFileDiffBody({
   useEffect(() => {
     if (detail.data) onLoadedRef.current?.(detail.data);
   }, [detail.data]);
-  const data = detail.data ?? cached;
+  const data = (detail.data ?? cached) as Detail | undefined;
   const activeFile = data?.file ?? file;
   const retry = () => {
     if (key === null) setReloadNonce(n => n + 1);
@@ -175,7 +217,18 @@ function ChangeFileDiffBody({
   };
   return <>
     {showTitle && activeFile && <div className="conversation-change-detail-title">
-      <span className="conversation-change-location"><span className="mono">{activeFile.path}</span><small>{t('节点：', 'Node: ') + activeFile.node_id}</small></span>
+      <span className="conversation-change-location">
+        <span className="conversation-change-location-path">
+          {activeFile.root ? (
+            <span className="conversation-change-root-tag" title={activeFile.root}>
+              <Icon name="folder" size={12} />
+              <bdi>{folderName(activeFile.root) || activeFile.root}</bdi>
+            </span>
+          ) : null}
+          <span className="mono">{activeFile.path}</span>
+        </span>
+        <small>{t('节点：', 'Node: ') + activeFile.node_id}</small>
+      </span>
       <DiffStats additions={activeFile.additions} deletions={activeFile.deletions} />
     </div>}
     {detail.loading && !data && <p className="conversation-change-empty" role="status">{t('正在读取差异…', 'Loading diff…')}</p>}
@@ -229,24 +282,40 @@ export function ConversationChangesCard(props: ConversationChangesProps) {
       setSelected(fileId);
     }
   };
-  const visible = expanded ? data.files : data.files.slice(0, 3);
+  const primaryRoot = props.primaryRoot ?? tools?.primaryRoot;
+  const allFiles = data.files as ChangeFile[];
+  const allGrouped = groupChangeFilesByRoot(allFiles, primaryRoot);
+  const orderedFiles = allGrouped.grouped ? allGrouped.groups.flatMap(group => group.files) : allFiles;
+  const visible = expanded ? orderedFiles : orderedFiles.slice(0, 3);
+  const visibleGrouped = allGrouped.grouped ? groupChangeFilesByRoot(visible, primaryRoot, true) : null;
+  const totalCountByGroup = allGrouped.grouped
+    ? new Map(allGrouped.groups.map(group => [group.key, group.files.length]))
+    : null;
+  const renderCardRow = (file: ChangeFile) => (
+    <button type="button" className="conversation-change-row" key={file.id} onClick={() => openDiff(file.id)} aria-label={t('查看差异：', 'View diff: ') + file.path}>
+      <FileTypeIcon path={file.path} size={15} /><FileName file={file} />{file.restored && <span className="conversation-change-restored">{t('已撤销', 'Undone')}</span>}<DiffStats additions={file.additions} deletions={file.deletions} />
+    </button>
+  );
   return <section className="conversation-changes-card" aria-label={props.sessionId ? t('本次回复改动的文件', 'Files changed in this reply') : t('本次会话改动的文件', 'Files changed in this conversation')}>
     <div className="conversation-changes-head">
-      <strong>{t(`已更改 ${data.files.length} 个文件`, `Changed ${data.files.length} files`)}</strong>
+      <strong>{t(`已更改 ${allFiles.length} 个文件`, `Changed ${allFiles.length} files`)}</strong>
     </div>
     <SmoothHeight><div className="conversation-changes-files" id={listId}>
-      {visible.map(file => <button type="button" className="conversation-change-row" key={file.id} onClick={() => openDiff(file.id)} aria-label={t('查看差异：', 'View diff: ') + file.path}>
-        <FileTypeIcon path={file.path} size={15} /><FileName file={file} />{file.restored && <span className="conversation-change-restored">{t('已撤销', 'Undone')}</span>}<DiffStats additions={file.additions} deletions={file.deletions} />
-      </button>)}
+      {visibleGrouped ? visibleGrouped.groups.map(group => (
+        <div className="conversation-changes-group" key={group.key || 'primary'} data-change-root={group.root ?? 'primary'}>
+          <ChangeRootGroupHeader group={group} className="conversation-changes-group-head" totalCount={totalCountByGroup?.get(group.key)} />
+          {group.files.map(renderCardRow)}
+        </div>
+      )) : visible.map(renderCardRow)}
     </div></SmoothHeight>
     <div className="conversation-changes-footer">
-      {data.files.length > 3 ? <button type="button" className="conversation-changes-more" aria-expanded={expanded} aria-controls={listId} onClick={() => setExpanded(value => !value)}>
-        {expanded ? t('收起', 'Show fewer') : t(`再显示 ${data.files.length - 3} 个文件`, `Show ${data.files.length - 3} more files`)}<Icon name="chev" size={12} />
-      </button> : <button type="button" className="conversation-changes-more" onClick={() => openDiff(data.files[0].id)}>{t('查看全部', 'See all')}</button>}
+      {allFiles.length > 3 ? <button type="button" className="conversation-changes-more" aria-expanded={expanded} aria-controls={listId} onClick={() => setExpanded(value => !value)}>
+        {expanded ? t('收起', 'Show fewer') : t(`再显示 ${allFiles.length - 3} 个文件`, `Show ${allFiles.length - 3} more files`)}<Icon name="chev" size={12} />
+      </button> : <button type="button" className="conversation-changes-more" onClick={() => openDiff(orderedFiles[0].id)}>{t('查看全部', 'See all')}</button>}
       <DiffStats additions={data.additions} deletions={data.deletions} />
     </div>
     {summary.error && <div className="conversation-changes-error"><ErrorNote error={summary.error} onRetry={summary.reload} /></div>}
-    {selected && !tools && <ConversationChangesDetail {...props} files={data.files} selected={selected} onSelect={setSelected} onClose={() => setSelected(null)} onChanged={summary.reload} />}
+    {selected && !tools && <ConversationChangesDetail {...props} primaryRoot={primaryRoot} files={allFiles} selected={selected} onSelect={setSelected} onClose={() => setSelected(null)} onChanged={summary.reload} />}
   </section>;
 }
 
@@ -254,6 +323,7 @@ export function ConversationChangesPane({
   request,
   focusNonce,
   conversationScope,
+  primaryRoot,
   onSwitchScope,
   onOpenFile,
   panelActions,
@@ -261,6 +331,7 @@ export function ConversationChangesPane({
   request: ChangesPaneRequest;
   focusNonce: number;
   conversationScope?: ChangesPaneRequest;
+  primaryRoot?: string;
   onSwitchScope?: (next: ChangesPaneRequest) => void;
   onOpenFile?: (ref: FileRef) => void;
   panelActions?: ReactNode;
@@ -293,7 +364,8 @@ export function ConversationChangesPane({
     refreshKey: request.refreshKey,
   });
   const data = summary.data;
-  const files = useMemo(() => data?.files ?? [], [data?.files]);
+  const files = useMemo(() => (data?.files ?? []) as ChangeFile[], [data?.files]);
+  const allGrouped = useMemo(() => groupChangeFilesByRoot(files, primaryRoot), [files, primaryRoot]);
   const scopeKey = `${Boolean(request.team)}:${request.conversationId}:${request.sessionId ?? 'all'}`;
   const detailCache = useRef(new Map<string, Detail>());
   const listRef = useRef<HTMLDivElement>(null);
@@ -337,9 +409,65 @@ export function ConversationChangesPane({
 
   const trimmed = query.trim().toLowerCase();
   const filtered = useMemo(
-    () => trimmed ? files.filter(file => file.path.toLowerCase().includes(trimmed)) : files,
+    () =>
+      trimmed
+        ? files.filter(
+            file =>
+              file.path.toLowerCase().includes(trimmed) ||
+              (typeof file.root === 'string' && file.root.toLowerCase().includes(trimmed)),
+          )
+        : files,
     [files, trimmed],
   );
+  const filteredGrouped = useMemo(
+    () => groupChangeFilesByRoot(filtered, primaryRoot, allGrouped.grouped),
+    [filtered, primaryRoot, allGrouped.grouped],
+  );
+  const renderPaneItem = (file: ChangeFile) => {
+    const isExpanded = expandedIds.has(file.id);
+    const parts = changePathParts(file.path);
+    const dir = parts.directory.replace(/[\\/]+$/, '');
+    const cacheKey = `${scopeKey}:${file.id}`;
+    return (
+      <section className="changes-pane-item" key={file.id} data-expanded={isExpanded ? 'true' : 'false'} data-change-file-id={file.id}>
+        <div className="changes-pane-row">
+          <button type="button" className="changes-pane-toggle" aria-expanded={isExpanded} onClick={() => toggleFile(file.id)} title={file.root ? `${file.root} — ${file.path}` : file.path}>
+            <Icon name="chev" size={13} className="changes-pane-chev" />
+            <FileTypeIcon path={file.path} size={15} />
+            <span className="changes-pane-file-meta">
+              <span className="changes-pane-name">{parts.name}</span>
+              {dir ? <span className="changes-pane-dir">{dir}</span> : null}
+            </span>
+            {file.restored ? <span className="conversation-change-restored">{t('已撤销', 'Undone')}</span> : null}
+            <DiffStats additions={file.additions} deletions={file.deletions} />
+          </button>
+          {onOpenFile ? (
+            <button type="button" className="changes-pane-open-file" title={t('在 Files 中打开', 'Open in Files')}
+              aria-label={t('在 Files 中打开 ', 'Open in Files: ') + file.path}
+              onClick={() => onOpenFile(changeFileRef(file))}><Icon name="external" size={13} /></button>
+          ) : null}
+        </div>
+        {isExpanded ? (
+          <div className="changes-pane-diff">
+            <ChangeFileDiffBody
+              conversationId={request.conversationId}
+              team={request.team}
+              sessionId={request.sessionId}
+              projectId={request.projectId}
+              fileId={file.id}
+              file={file}
+              cached={detailCache.current.get(cacheKey)}
+              onLoaded={loaded => detailCache.current.set(cacheKey, loaded)}
+              onChanged={() => {
+                detailCache.current.delete(cacheKey);
+                summary.reload();
+              }}
+            />
+          </div>
+        ) : null}
+      </section>
+    );
+  };
   const allExpanded = filtered.length > 0 && filtered.every(file => expandedIds.has(file.id));
   const largeDiff = !!data && (files.length > 5 || ((data.additions ?? 0) + (data.deletions ?? 0)) > 400);
 
@@ -424,52 +552,15 @@ export function ConversationChangesPane({
           <b>{t('没有匹配的文件', 'No matching files')}</b>
           <span>{t('尝试更换搜索关键词。', 'Try another filter query.')}</span>
         </div>
+      ) : filteredGrouped.grouped ? (
+        filteredGrouped.groups.map(group => (
+          <div className="changes-pane-group" key={group.key || 'primary'} data-change-root={group.root ?? 'primary'}>
+            <ChangeRootGroupHeader group={group} className="changes-pane-group-head" />
+            {group.files.map(renderPaneItem)}
+          </div>
+        ))
       ) : (
-        filtered.map(file => {
-          const isExpanded = expandedIds.has(file.id);
-          const parts = changePathParts(file.path);
-          const dir = parts.directory.replace(/[\\/]+$/, '');
-          const cacheKey = `${scopeKey}:${file.id}`;
-          return (
-            <section className="changes-pane-item" key={file.id} data-expanded={isExpanded ? 'true' : 'false'} data-change-file-id={file.id}>
-              <div className="changes-pane-row">
-                <button type="button" className="changes-pane-toggle" aria-expanded={isExpanded} onClick={() => toggleFile(file.id)} title={file.path}>
-                  <Icon name="chev" size={13} className="changes-pane-chev" />
-                  <FileTypeIcon path={file.path} size={15} />
-                  <span className="changes-pane-file-meta">
-                    <span className="changes-pane-name">{parts.name}</span>
-                    {dir ? <span className="changes-pane-dir">{dir}</span> : null}
-                  </span>
-                  {file.restored ? <span className="conversation-change-restored">{t('已撤销', 'Undone')}</span> : null}
-                  <DiffStats additions={file.additions} deletions={file.deletions} />
-                </button>
-                {onOpenFile ? (
-                  <button type="button" className="changes-pane-open-file" title={t('在 Files 中打开', 'Open in Files')}
-                    aria-label={t('在 Files 中打开 ', 'Open in Files: ') + file.path}
-                    onClick={() => onOpenFile({path: file.path})}><Icon name="external" size={13} /></button>
-                ) : null}
-              </div>
-              {isExpanded ? (
-                <div className="changes-pane-diff">
-                  <ChangeFileDiffBody
-                    conversationId={request.conversationId}
-                    team={request.team}
-                    sessionId={request.sessionId}
-                    projectId={request.projectId}
-                    fileId={file.id}
-                    file={file}
-                    cached={detailCache.current.get(cacheKey)}
-                    onLoaded={loaded => detailCache.current.set(cacheKey, loaded)}
-                    onChanged={() => {
-                      detailCache.current.delete(cacheKey);
-                      summary.reload();
-                    }}
-                  />
-                </div>
-              ) : null}
-            </section>
-          );
-        })
+        filtered.map(renderPaneItem)
       )}
     </div>
   </section>;
@@ -479,12 +570,21 @@ export function ConversationChangesDetail({files, selected, onSelect, onClose, o
   files: ChangeFile[]; selected: string; onSelect: (id: string) => void; onClose: () => void; onChanged: () => void;
 }) {
   const file = files.find(entry => entry.id === selected);
+  const grouped = groupChangeFilesByRoot(files, props.primaryRoot);
+  const renderNavRow = (entry: ChangeFile) => (
+    <button key={entry.id} type="button" className="conversation-change-row" aria-current={entry.id === selected ? 'true' : undefined} onClick={() => onSelect(entry.id)} title={entry.root ? `${entry.root} — ${entry.path}` : entry.path}>
+      <FileTypeIcon path={entry.path} size={15} /><FileName file={entry} /><DiffStats additions={entry.additions} deletions={entry.deletions} />
+    </button>
+  );
   return <Dialog open onClose={onClose} title={t('文件变更', 'File changes')} layout="drawer" wide className="conversation-changes-dialog">
     <div className="conversation-changes-detail">
       <nav className="conversation-changes-nav" aria-label={t('改动文件', 'Changed files')}>
-        {files.map(entry => <button key={entry.id} type="button" className="conversation-change-row" aria-current={entry.id === selected ? 'true' : undefined} onClick={() => onSelect(entry.id)} title={entry.path}>
-          <FileTypeIcon path={entry.path} size={15} /><FileName file={entry} /><DiffStats additions={entry.additions} deletions={entry.deletions} />
-        </button>)}
+        {grouped.grouped ? grouped.groups.map(group => (
+          <div className="conversation-changes-group" key={group.key || 'primary'} data-change-root={group.root ?? 'primary'}>
+            <ChangeRootGroupHeader group={group} className="conversation-changes-group-head" />
+            {group.files.map(renderNavRow)}
+          </div>
+        )) : files.map(renderNavRow)}
       </nav>
       <div className="conversation-change-content" key={selected}>
         <ChangeFileDiffBody

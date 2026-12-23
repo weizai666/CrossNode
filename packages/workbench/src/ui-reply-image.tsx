@@ -41,9 +41,15 @@ export function ReplyImage({ src, alt }: { src: string; alt: string }) {
   const imageContext = useContext(ReplyImageContext);
   const scopeKey = imageContext?.scopeKey;
   const readPreview = actions?.readPreview;
+  const resolveFileRef = actions?.resolveFileRef;
   const embedded = embeddedImage(src);
-  const fileRef = embedded ? null : fileRefFromHref(src);
+  const fileRef = useMemo(() => {
+    if (embedded) return null;
+    const parsed = fileRefFromHref(src);
+    return parsed && resolveFileRef ? resolveFileRef(parsed) : parsed;
+  }, [embedded, src, resolveFileRef]);
   const path = fileRef?.path;
+  const root = fileRef?.root;
   const snapshotUrl = useMemo(
     () => (embedded ? null : findReplyImageSnapshotUrl(imageContext?.snapshots, src, path, assistantImageAssetUrl)),
     [embedded, imageContext?.snapshots, src, path],
@@ -74,12 +80,12 @@ export function ReplyImage({ src, alt }: { src: string; alt: string }) {
     if (!path || !readPreview) { setState({ status: 'failed' }); return; }
     const controller = new AbortController();
     setState({ status: 'loading' });
-    readPreview(path, controller.signal, scopeKey).then((preview) => {
+    readPreview(path, controller.signal, scopeKey, root).then((preview) => {
       if (!controller.signal.aborted)
         setState(preview.kind === 'image' ? { status: 'ready', url: preview.data_url } : { status: 'failed' });
     }, () => { if (!controller.signal.aborted) setState({ status: 'failed' }); });
     return () => controller.abort();
-  }, [embedded, failedEmbeddedUrl, activeSnapshotUrl, path, readPreview, scopeKey]);
+  }, [embedded, failedEmbeddedUrl, activeSnapshotUrl, path, root, readPreview, scopeKey]);
 
   const name = path ? fileName(path) : embedded ? embeddedName(embedded) : alt || t('图片', 'Image');
   const label = alt || name;

@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useRef, useState, type CSSPropert
 import { t, useLocale } from './lib-i18n.ts';
 import { createStore, useStore } from './lib-store.ts';
 import type { Data } from './lib-api.ts';
-import { fileKind, fileName, lineSuffix, type BareFileRef, type FileRef } from './lib-file-refs.ts';
+import { fileKind, fileName, joinRootDisplayPath, lineSuffix, type BareFileRef, type FileRef } from './lib-file-refs.ts';
 import { ContextMenu, type ContextMenuItem } from './ui-context-menu.tsx';
 import { Icon } from './ui-icons.tsx';
 import { FileTypeIcon } from './ui-file-icons.tsx';
@@ -25,13 +25,19 @@ export type ReplyActions = {
   attach?: (ref: FileRef) => void;
   openUrlInPanel?: (url: string) => void;
   /** Reads a project file for inline display (reply images); paths resolve like openFile. */
-  readPreview?: (path: string, signal?: AbortSignal, scopeKey?: string) => Promise<FilePreview>;
+  readPreview?: (path: string, signal?: AbortSignal, scopeKey?: string, root?: string) => Promise<FilePreview>;
   /** Project paths of files with exactly this name, shallowest first. */
   locate?: (name: string) => Promise<string[]>;
   /** Synchronous pure cache lookup for `locate`; returns undefined on a cache miss. */
   peekLocate?: (name: string) => string[] | undefined;
+  /** Multi-root bare filename lookup returning `{ path, root? }` across primary and additional folders. */
+  locateRef?: (name: string) => Promise<FileRef | null>;
+  /** Synchronous pure cache lookup for `locateRef`; returns undefined on a cache miss. */
+  peekLocateRef?: (name: string) => FileRef | null | undefined;
+  /** Resolves an absolute path inside registered project folders to `{ path, root? }`. */
+  resolveFileRef?: (ref: FileRef) => FileRef;
   /** Evicts cached locate entries for a file path or basename after deletion/NOT_FOUND. */
-  invalidateLocate?: (pathOrName: string) => void;
+  invalidateLocate?: (pathOrName: string, root?: string) => void;
   /** Optional hint that a previewable HTML file reference appeared in the conversation. */
   onPreviewFileHint?: (path: string) => void;
   /** Quotes text into this conversation's message box, as the selection Quote action does. */
@@ -150,51 +156,77 @@ export function externalFileItems(ref: FileRef, actions: ReplyActions | null): C
  */
 export function BareFileChip({ bare, fallback }: { bare: BareFileRef; fallback: ReactNode }) {
   const actions = useReplyActions();
+  const locateRef = actions?.locateRef;
+  const peekLocateRef = actions?.peekLocateRef;
   const locate = actions?.locate;
   const peekLocate = actions?.peekLocate;
-  const cached = peekLocate?.(bare.name);
-  const cachedPath = cached !== undefined ? (cached[0] ?? null) : undefined;
+  const lookupKey = locateRef ?? locate;
+  const cachedMatch: FileRef | null | undefined = peekLocateRef
+    ? peekLocateRef(bare.name)
+    : (() => {
+        const cached = peekLocate?.(bare.name);
+        if (cached === undefined) return undefined;
+        return cached[0] ? { path: cached[0] } : null;
+      })();
+  const cachedPath = cachedMatch === undefined ? undefined : (cachedMatch?.path ?? null);
+  const cachedRoot = cachedMatch?.root;
   const [resolved, setResolved] = useState<{
-    locate: ReplyActions['locate'];
+    lookupKey: typeof lookupKey;
     name: string;
     path: string | null;
-  } | null>(() => (cachedPath !== undefined ? { locate, name: bare.name, path: cachedPath } : null));
+    root?: string;
+  } | null>(() => (cachedPath !== undefined ? { lookupKey, name: bare.name, path: cachedPath, root: cachedRoot } : null));
   useEffect(() => {
     if (cachedPath !== undefined) {
       setResolved((previous) =>
         previous &&
-        previous.locate === locate &&
+        previous.lookupKey === lookupKey &&
         previous.name === bare.name &&
-        previous.path === cachedPath
+        previous.path === cachedPath &&
+        previous.root === cachedRoot
           ? previous
-          : { locate, name: bare.name, path: cachedPath },
+          : { lookupKey, name: bare.name, path: cachedPath, root: cachedRoot },
       );
       return;
     }
-    if (!locate) {
+    if (!locateRef && !locate) {
       setResolved(null);
       return;
     }
     let alive = true;
-    locate(bare.name).then(
-      (matches) => {
-        if (alive) setResolved({ locate, name: bare.name, path: matches[0] ?? null });
+    const pending: Promise<FileRef | null> = locateRef
+      ? locateRef(bare.name)
+      : locate!(bare.name).then((matches) => (matches[0] ? { path: matches[0] } : null));
+    pending.then(
+      (match) => {
+        if (alive) {
+          setResolved({
+            lookupKey,
+            name: bare.name,
+            path: match?.path ?? null,
+            root: match?.root,
+          });
+        }
       },
       () => {},
     );
     return () => {
       alive = false;
     };
-  }, [locate, bare.name, cachedPath]);
-  const path =
+  }, [lookupKey, locateRef, locate, bare.name, cachedPath, cachedRoot]);
+  const activeMatch =
     cachedPath !== undefined
-      ? cachedPath
-      : resolved && resolved.locate === locate && resolved.name === bare.name
-        ? resolved.path
+      ? { path: cachedPath, root: cachedRoot }
+      : resolved && resolved.lookupKey === lookupKey && resolved.name === bare.name
+        ? { path: resolved.path, root: resolved.root }
         : null;
-  if (!path) return <>{fallback}</>;
-  return <FileChip fileRef={{ path, ...(bare.line ? { line: bare.line } : {}), ...(bare.endLine ? { endLine: bare.endLine } : {}) }}
-    fallback={fallback} />;
+  if (!activeMatch?.path) return <>{fallback}</>;
+  return <FileChip fileRef={{
+    path: activeMatch.path,
+    ...(activeMatch.root ? { root: activeMatch.root } : {}),
+    ...(bare.line ? { line: bare.line } : {}),
+    ...(bare.endLine ? { endLine: bare.endLine } : {}),
+  }} fallback={fallback} />;
 }
 
 /** CCD-style file chip: type icon and file name; the full path is in the tooltip, menu and for screen readers. */
@@ -204,41 +236,46 @@ export function FileChip({ fileRef, children, fallback }: {
   useLocale();
   const actions = useReplyActions();
   const menu = useMenu();
+  const resolvedRef = actions?.resolveFileRef ? actions.resolveFileRef(fileRef) : fileRef;
   const previewHint = actions?.onPreviewFileHint;
   useEffect(() => {
-    if (previewHint && /\.(?:html|htm)$/i.test(fileRef.path.trim().replace(/[?#].*$/, ''))) {
-      previewHint(fileRef.path);
+    if (previewHint && /\.(?:html|htm)$/i.test(resolvedRef.path.trim().replace(/[?#].*$/, ''))) {
+      previewHint(resolvedRef.path);
     }
-  }, [previewHint, fileRef.path]);
+  }, [previewHint, resolvedRef.path]);
   if (!actions) return <>{fallback}</>;
-  const full = fileRef.path + lineSuffix(fileRef);
-  const label = children ?? fileName(fileRef.path) + lineSuffix(fileRef);
+  const displayPath = resolvedRef.root
+    ? joinRootDisplayPath(resolvedRef.root, resolvedRef.path)
+    : resolvedRef.path;
+  const full = displayPath + lineSuffix(resolvedRef);
+  const label = children ?? fileName(resolvedRef.path) + lineSuffix(resolvedRef);
   // The name takes the type's hue (darkened for contrast in CSS); untyped files keep the link accent.
-  const hue = fileKind(fileRef.path).color;
+  const hue = fileKind(resolvedRef.path).color;
   const canDefault = !!actions.openExternal && !!actions.capabilities?.default_app;
   return <>
     <button type="button" className="md-file" data-menu-open={menu.open ? '' : undefined}
       data-hue={hue ? '' : undefined} style={hue ? { '--file-hue': hue } as CSSProperties : undefined}
+      data-file-root={resolvedRef.root || undefined}
       title={canDefault ? full + '\n' + t(`${modifier()}+点击用默认应用打开`, `${modifier()}-click to open with the default app`) : full}
       onClick={(event) => {
         if (canDefault && (event.ctrlKey || event.metaKey)) {
-          void actions.openExternal!(fileRef, 'default').then((opened) => { if (!opened) actions.openFile(fileRef); });
+          void actions.openExternal!(resolvedRef, 'default').then((opened) => { if (!opened) actions.openFile(resolvedRef); });
           return;
         }
-        actions.openFile(fileRef);
+        actions.openFile(resolvedRef);
       }}
       onContextMenu={menu.show}>
-      <FileTypeIcon path={fileRef.path} size={14} />
+      <FileTypeIcon path={resolvedRef.path} size={14} />
       <span className="md-file-name"><bdi>{label}</bdi></span>
-      {children === undefined && fileName(fileRef.path) !== fileRef.path
+      {children === undefined && fileName(resolvedRef.path) !== displayPath
         ? <span className="md-file-sr">{' — ' + full}</span> : null}
     </button>
     {menu.render(t('文件', 'File'), [
-      [{ id: 'open', label: t('打开文件', 'Open file'), icon: <Icon name="eye" size={14} />, onSelect: () => actions.openFile(fileRef) },
-        ...externalFileItems(fileRef, actions)],
+      [{ id: 'open', label: t('打开文件', 'Open file'), icon: <Icon name="eye" size={14} />, onSelect: () => actions.openFile(resolvedRef) },
+        ...externalFileItems(resolvedRef, actions)],
       [{ id: 'copy', label: t('复制路径', 'Copy path'), icon: <Icon name="copy" size={14} />, onSelect: () => void copyText(full) },
         ...(actions.attach ? [{ id: 'attach', label: t('添加到输入框', 'Attach as context'), icon: <Icon name="plus" size={14} />,
-          onSelect: () => actions.attach!(fileRef) }] : [])],
+          onSelect: () => actions.attach!(resolvedRef) }] : [])],
     ])}
   </>;
 }
