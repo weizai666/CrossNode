@@ -11,7 +11,7 @@ jobs:
     uses: ./.github/workflows/update-acceptance.yml
   build:
     needs: acceptance
-    if: github.repository == 'ATtacK030130/CrossNode'
+    if: github.repository == 'weizai666/CrossNode'
     runs-on: windows-latest
     timeout-minutes: 90
     defaults:
@@ -59,7 +59,7 @@ jobs:
           if-no-files-found: error
   draft:
     needs: build
-    if: github.repository == 'ATtacK030130/CrossNode'
+    if: github.repository == 'weizai666/CrossNode'
     runs-on: ubuntu-latest
     permissions:
       contents: write

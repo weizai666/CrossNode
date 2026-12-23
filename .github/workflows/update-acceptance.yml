@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   acceptance:
-    if: github.repository == 'ATtacK030130/CrossNode'
+    if: github.repository == 'weizai666/CrossNode'
     runs-on: windows-latest
     timeout-minutes: 120
     defaults:

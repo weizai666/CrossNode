@@ -6,7 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { installerConfiguration, selectInstaller } from '../scripts/build-installer.ts';
+import { installerConfiguration, installerRepository, selectInstaller } from '../scripts/build-installer.ts';
 import { validateReleaseVersions, verifyUpdaterSignature } from '../scripts/validate-release.ts';
 import { buildDesktopHost } from '../scripts/desktop-host-build.ts';
 import { sourceRoot, writeRuntimeManifest } from '../scripts/build-installed-runtime.ts';
@@ -44,6 +44,13 @@ test('installer configuration carries the whole runtime and enables updater arti
   assert.equal(unsigned.bundle.createUpdaterArtifacts, false);
   assert.deepEqual(unsigned.plugins.updater, { pubkey: '', requireSignedVersion: true });
   assert.throws(() => installerConfiguration(runtime, '0.1.0', true), /requires the updater public key/);
+});
+
+test('installer accepts only the configured Windows release channel', async () => {
+  const release = await validateReleaseVersions();
+  assert.equal(installerRepository(release.repository), 'weizai666/CrossNode');
+  assert.throws(() => installerRepository('ATtacK030130/CrossNode'), /Unexpected release repository/);
+  assert.throws(() => installerRepository(undefined), /Unexpected release repository/);
 });
 
 test('release metadata uses one version across installer, Cargo, npm and lockfile', async () => {

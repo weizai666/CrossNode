@@ -26,6 +26,10 @@ export function selectInstaller(names: string[], product: string, version: strin
   if (!names.includes(expected)) throw new Error('Current-version NSIS installer missing: ' + expected);
   return expected;
 }
+export function installerRepository(repository: string | undefined) {
+  if (repository !== 'weizai666/CrossNode') throw new Error('Unexpected release repository.');
+  return repository;
+}
 export async function buildInstaller(
   options: ({
     runtime?: string;
@@ -38,6 +42,7 @@ export async function buildInstaller(
 ) {
   if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Windows x64 installer only.');
   const release = await validateReleaseVersions();
+  const repository = installerRepository(release.repository);
   const acceptance = !!options.acceptance || !!options.acceptancePause;
   if (acceptance) assertDisposableWindowsRunner();
   const isProtected = options.protected === true || process.env.CROSSNODE_PROTECTED === '1';
@@ -76,7 +81,7 @@ export async function buildInstaller(
   const localCargo = path.join(sourceRoot, '.crossnode/toolchains/cargo/bin/cargo.exe');
   const local = await fs.access(localCargo).then(() => true, () => false);
   const env: NodeJS.ProcessEnv = { ...process.env, CROSSNODE_PACKAGED: '1', CROSSNODE_NODE: process.execPath,
-    CROSSNODE_UPDATE_PUBKEY: signed ? publicKey : '', CROSSNODE_UPDATE_REPOSITORY: release.repository,
+    CROSSNODE_UPDATE_PUBKEY: signed ? publicKey : '', CROSSNODE_UPDATE_REPOSITORY: repository,
     CARGO_TARGET_DIR: target, CARGO_BUILD_JOBS: '2' };
   if (isProtected) {
     env.CROSSNODE_PROTECTED = '1';
@@ -114,14 +119,12 @@ export async function buildInstaller(
     if (!signature) throw new Error('Updater signature missing.');
     verifyUpdaterSignature(bytes, publicKey!, signature, release.version);
     await fs.writeFile(path.join(output, installer + '.sig'), signature + '\n');
-    const repository = release.repository ?? 'ATtacK030130/CrossNode';
-    if (repository !== 'ATtacK030130/CrossNode') throw new Error('Unexpected release repository.');
     if (!acceptance) await fs.writeFile(path.join(output, 'latest.json'), JSON.stringify({ schema_version: 1, min_reader_schema: 1, version: release.version,
       notes: `Crossnode ${release.version}`, pub_date: new Date().toISOString(), platforms: {
         'windows-x86_64': { signature, url: `https://github.com/${repository}/releases/download/v${release.version}/${encodeURIComponent(installer)}` },
       } }, null, 2));
   }
-  await fs.writeFile(path.join(output, 'build-report.json'), JSON.stringify({ version: release.version,
+  await fs.writeFile(path.join(output, 'build-report.json'), JSON.stringify({ version: release.version, repository,
     protected: isProtected,
     signed_for_updater: signed, updates_enabled: signed, acceptance_fixture: acceptance, acceptance_pause: !!options.acceptancePause, installer, bytes: bytes.length,
     sha256: createHash('sha256').update(bytes).digest('hex'), runtime: checked }, null, 2));

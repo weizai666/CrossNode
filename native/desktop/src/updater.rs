@@ -11,9 +11,12 @@ use std::{
 };
 use tauri::{Emitter, Manager};
 use tauri_plugin_updater::{Update, UpdaterExt};
-const REPO: &str = "ATtacK030130/CrossNode";
-const ENDPOINT: &str =
-    "https://github.com/ATtacK030130/CrossNode/releases/latest/download/latest.json";
+const REPO: &str = "weizai666/CrossNode";
+fn update_endpoint() -> tauri::Url {
+    format!("https://github.com/{REPO}/releases/latest/download/latest.json")
+        .parse()
+        .unwrap()
+}
 pub use crate::native_browser_pipe::HostInput;
 #[cfg(test)]
 use crate::native_browser_pipe::{read_frame, MAX_FRAME};
@@ -622,7 +625,7 @@ pub async fn update_check(w: tauri::Webview, app: tauri::AppHandle) -> Result<Va
     let result = async {
         app.updater_builder()
             .pubkey(option_env!("CROSSNODE_UPDATE_PUBKEY").unwrap_or(""))
-            .endpoints(vec![ENDPOINT.parse().unwrap()])
+            .endpoints(vec![update_endpoint()])
             .map_err(|_| error("UPDATE_CONFIG_INVALID"))?
             .configure_client(|client| client.https_only(true))
             // Tauri's default hook destroys the Owner webview BEFORE ShellExecute.
@@ -1077,16 +1080,21 @@ mod tests {
     }
     #[test]
     fn only_fixed_release_assets() {
+        assert_eq!(
+            update_endpoint().as_str(),
+            "https://github.com/weizai666/CrossNode/releases/latest/download/latest.json"
+        );
         for url in [
-            "http://github.com/ATtacK030130/CrossNode/releases/download/v1/a.exe",
+            "http://github.com/weizai666/CrossNode/releases/download/v1/a.exe",
+            "https://github.com/ATtacK030130/CrossNode/releases/download/v1/a.exe",
             "https://github.com/other/repo/releases/download/v1/a.exe",
             "https://evil.test/a.exe",
-            "https://u@github.com/ATtacK030130/CrossNode/releases/download/v1/a.exe",
+            "https://u@github.com/weizai666/CrossNode/releases/download/v1/a.exe",
         ] {
             assert!(!allowed_asset(&url.parse().unwrap()));
         }
         assert!(allowed_asset(
-            &"https://github.com/ATtacK030130/CrossNode/releases/download/v1/a.exe"
+            &"https://github.com/weizai666/CrossNode/releases/download/v1/a.exe"
                 .parse()
                 .unwrap()
         ));
