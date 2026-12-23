@@ -25,6 +25,7 @@ import { ConversationStatus } from './ui-conversation-status.tsx';
 import { Icon } from './ui-icons.tsx';
 import { ErrorNote, Loading } from './ui-kit.tsx';
 import { ProjectRowMenu, type ProjectAction } from './ui-project-actions.tsx';
+import { extraRootCountOf } from './lib-project-roots.ts';
 import { ProviderMark } from './ui-provider-mark.tsx';
 import { ScrollingTitle } from './ui-scrolling-title.tsx';
 import './styles-project-folders.css';
@@ -136,7 +137,13 @@ export function ProjectFolder({ project, current, expanded, unread, sort, onTogg
         </button>
       ) : null}
       <button type="button" className="chat-folder-toggle" aria-expanded={expanded} aria-controls={bodyId}
-        title={project.name + ' · ' + project.root} onClick={onToggle}>
+        title={(() => {
+          const extra = extraRootCountOf(project);
+          return extra > 0
+            ? `${project.name} · ${project.root} (${tr('+{0} 个文件夹', extra === 1 ? '+1 folder' : '+{0} folders', { 0: extra })})`
+            : project.name + ' · ' + project.root;
+        })()}
+        onClick={onToggle}>
         <span className="chat-folder-name">{project.name}</span>
         <Icon name="chev" size={12} className="chat-folder-chev" />
         {unread ? <span className="chat-folder-unread" aria-label={tr('未读', 'Unread')}>{unread}</span> : null}

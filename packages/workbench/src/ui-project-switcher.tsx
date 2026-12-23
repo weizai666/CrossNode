@@ -1,10 +1,13 @@
 import { useLocale, t } from './lib-i18n.ts';
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import type { Project } from './lib-types.ts';
+import { extraRootCountOf, projectRootsOf } from './lib-project-roots.ts';
 import { Pebble } from './ui-avatar.tsx';
 import { useProjectColors } from './lib-project-colors.ts';
+import { ContextMenu } from './ui-context-menu.tsx';
 import { Icon } from './ui-icons.tsx';
 import { ProjectRowMenu, type ProjectAction } from './ui-project-actions.tsx';
+import type { AddProjectMode } from './ui-project-add.tsx';
 import './styles-projects.css';
 
 /**
@@ -21,6 +24,8 @@ export function ProjectSwitcher({
   onSelect,
   manageHref,
   openHref,
+  cloneHref,
+  onAddProject,
   onProjectAction,
   actionsBusy,
 }: {
@@ -30,6 +35,8 @@ export function ProjectSwitcher({
   onSelect: (projectId: string) => void;
   manageHref: string;
   openHref?: string;
+  cloneHref?: string;
+  onAddProject?: (mode: AddProjectMode) => void;
   onProjectAction?: (project: Project, action: ProjectAction) => void;
   actionsBusy?: boolean;
 }) {
@@ -38,13 +45,15 @@ export function ProjectSwitcher({
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const [place, setPlace] = useState<CSSProperties>({});
+  const [addMenu, setAddMenu] = useState<{ anchor: { x: number; y: number }; origin: HTMLButtonElement } | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const pop = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLUListElement>(null);
-  const foot = useRef<HTMLAnchorElement>(null);
+  const foot = useRef<HTMLButtonElement>(null);
   const typed = useRef({ text: '', at: 0 });
   const menuOpen = useRef(false);
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const base = useId().replace(/:/g, '');
   const listId = base + '-list';
   const labelId = base + '-label';
@@ -62,9 +71,38 @@ export function ProjectSwitcher({
     measure();
     setOpen(true);
   };
+  const clearHoverTimer = () => {
+    if (hoverTimer.current) {
+      clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+    }
+  };
+  useEffect(() => clearHoverTimer, []);
   const hide = (restore = true) => {
+    clearHoverTimer();
+    setAddMenu(null);
+    menuOpen.current = false;
     setOpen(false);
     if (restore) trigger.current?.focus();
+  };
+  const openAddMenu = (origin: HTMLButtonElement) => {
+    clearHoverTimer();
+    const rect = origin.getBoundingClientRect();
+    menuOpen.current = true;
+    setAddMenu({ anchor: { x: rect.right + 4, y: rect.top - 6 }, origin });
+  };
+  const closeAddMenu = () => {
+    setAddMenu(null);
+    menuOpen.current = false;
+  };
+  const chooseAddMode = (mode: AddProjectMode) => {
+    hide(false);
+    if (onAddProject) {
+      onAddProject(mode);
+      return;
+    }
+    const targetHref = mode === 'clone' ? (cloneHref ?? openHref ?? manageHref) : (openHref ?? manageHref);
+    if (targetHref) window.location.hash = targetHref;
   };
   const choose = (index: number) => {
     const project = projects[index];
@@ -222,6 +260,10 @@ export function ProjectSwitcher({
             >
               {projects.map((project, index) => {
                 const selected = project.id === current?.id;
+                const extraCount = extraRootCountOf(project);
+                const rootTitle = extraCount > 0
+                  ? projectRootsOf(project).map((item) => item.path).join('\n')
+                  : project.root;
                 return (
                   <li
                     key={project.id}
@@ -240,8 +282,13 @@ export function ProjectSwitcher({
                     <span className="psw-opt">
                       <span className="psw-opt-name">
                         <span className="ellipsis">{project.name}</span>
+                        {extraCount > 0 ? (
+                          <span className="psw-extra-roots" title={rootTitle}>
+                            +{extraCount}
+                          </span>
+                        ) : null}
                       </span>
-                      <span className="psw-opt-root mono" title={project.root}>
+                      <span className="psw-opt-root mono" title={rootTitle}>
                         {project.node_id} · {project.root}
                       </span>
                     </span>
@@ -265,16 +312,70 @@ export function ProjectSwitcher({
           ) : (
             <p className="psw-empty">{t("还没有登记项目。", "No projects yet.")}</p>
           )}
-          <a ref={foot} className="psw-foot" href={openHref ?? manageHref} onClick={() => setOpen(false)}
-            onKeyDown={(event) => {
-              if (event.key === 'Tab' && event.shiftKey && list.current) {
-                event.preventDefault();
-                list.current.focus();
-              }
-            }}>
-            <Icon name="plus" size={14} />{t("打开项目", "Open project")}</a>
-          <a className="psw-foot psw-manage" href={manageHref} onClick={() => setOpen(false)}>
-            <Icon name="records" size={14} />{t("管理项目", "Manage projects")}</a>
+          <div className="psw-foot-group">
+            <button
+              ref={foot}
+              type="button"
+              className="psw-foot psw-add-trigger"
+              aria-haspopup="menu"
+              aria-expanded={!!addMenu}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (addMenu) closeAddMenu();
+                else openAddMenu(event.currentTarget);
+              }}
+              onPointerEnter={(event) => {
+                if (addMenu) return;
+                const target = event.currentTarget;
+                clearHoverTimer();
+                hoverTimer.current = setTimeout(() => {
+                  hoverTimer.current = null;
+                  openAddMenu(target);
+                }, 180);
+              }}
+              onPointerLeave={clearHoverTimer}
+              onKeyDown={(event) => {
+                if (event.key === 'Tab' && event.shiftKey && list.current) {
+                  event.preventDefault();
+                  list.current.focus();
+                } else if (event.key === 'ArrowRight') {
+                  event.preventDefault();
+                  openAddMenu(event.currentTarget);
+                }
+              }}
+            >
+              <Icon name="plus" size={14} />
+              <span className="psw-add-label">{t("添加新项目", "Add project")}</span>
+              <Icon name="chev" size={13} className="psw-add-chev" />
+            </button>
+            <a className="psw-foot psw-manage" href={manageHref} onClick={() => hide(false)}>
+              <Icon name="records" size={14} />{t("管理项目", "Manage projects")}</a>
+          </div>
+          {addMenu ? (
+            <ContextMenu
+              anchor={addMenu.anchor}
+              label={t("添加项目", "Add project")}
+              header={{ title: t("添加项目", "Add project") }}
+              returnFocus={addMenu.origin}
+              onClose={closeAddMenu}
+              groups={[
+                [
+                  {
+                    id: 'browse-folder',
+                    label: t('浏览文件夹…', 'Browse folder…'),
+                    icon: <Icon name="folder" size={16} />,
+                    onSelect: () => chooseAddMode('browse'),
+                  },
+                  {
+                    id: 'clone-url',
+                    label: t('从 URL 克隆…', 'Clone from URL…'),
+                    icon: <Icon name="globe" size={16} />,
+                    onSelect: () => chooseAddMode('clone'),
+                  },
+                ],
+              ]}
+            />
+          ) : null}
         </div>
       ) : null}
     </div>

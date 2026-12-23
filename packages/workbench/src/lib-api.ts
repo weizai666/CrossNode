@@ -335,7 +335,10 @@ export function mutate<M extends Procedure>(
   label: string,
   scope?: Intent['scope'],
 ): Promise<Data<M>> {
-  const inMemory = SECRET_METHODS.has(method) || BULKY_METHODS.has(method);
+  const inMemory =
+    SECRET_METHODS.has(method) ||
+    BULKY_METHODS.has(method) ||
+    (method as string) === 'projects.clone';
   return send({
     requestId: crypto.randomUUID(),
     method,

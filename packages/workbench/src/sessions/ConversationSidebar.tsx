@@ -1,5 +1,6 @@
 import { ConversationTree } from '../ui-conversation-tree.tsx';
 import { FolderConversations, ProjectFolder, useFolderPreferences, useProjectOrder, type FolderConversationEntry } from '../ui-project-folders.tsx';
+import { AddProjectMenuButton, type AddProjectMode } from '../ui-project-add.tsx';
 import { moveToSlot, orderProjects, shiftProject } from '../lib-project-order.ts';
 import { useProjectPointerDrag } from './project-drag.ts';
 import { conversationForkTitle, FOLDER_CONVERSATION_LIMIT } from '../lib-conversation-tree.ts';
@@ -126,7 +127,14 @@ export function ConversationsView({
   onNewInProject?: (target: Project) => void;
 }) {
   useChatLocale();
-  const { projectTick: appProjectTick, systemTick: appSystemTick, go, projects, unreadByProject, onProjectAction, projectActionsBusy, ensureProjectOpen, projectRestore } = useApp();
+  const { projectTick: appProjectTick, systemTick: appSystemTick, go, projects, unreadByProject, onProjectAction, openAddProject, projectActionsBusy, ensureProjectOpen, projectRestore } = useApp();
+  const addProject = (mode: AddProjectMode) => {
+    if (openAddProject) {
+      openAddProject(mode);
+      return;
+    }
+    window.location.hash = href({ project: project.id, view: 'projects', item: mode === 'clone' ? 'clone' : 'new' });
+  };
   const projectTick = useProjectTick(project.id, appProjectTick);
   const systemTick = useSystemTick(appSystemTick);
   const folders = useFolderPreferences(project.id);
@@ -840,8 +848,25 @@ export function ConversationsView({
       groups: [
         [
           { id: 'new', label: tr('新建会话', 'New conversation'), icon: <Icon name="plus" size={16} />, onSelect: onNew },
-          { id: 'open-project', label: tr('打开项目…', 'Open project…'), icon: <Icon name="folder" size={16} />,
-            onSelect: () => { window.location.hash = href({ project: project.id, view: 'projects', item: 'new' }); } },
+          {
+            id: 'open-project',
+            label: tr('添加新项目', 'Add project'),
+            icon: <Icon name="folder" size={16} />,
+            submenu: [
+              {
+                id: 'open-project-browse',
+                label: tr('浏览文件夹…', 'Browse folder…'),
+                icon: <Icon name="folder" size={16} />,
+                onSelect: () => addProject('browse'),
+              },
+              {
+                id: 'open-project-clone',
+                label: tr('从 URL 克隆…', 'Clone from URL…'),
+                icon: <Icon name="globe" size={16} />,
+                onSelect: () => addProject('clone'),
+              },
+            ],
+          },
         ],
         [
           { id: 'sort', label: tr('排序方式', 'Sort by'), icon: <Icon name="sort" size={16} />,
@@ -939,14 +964,12 @@ export function ConversationsView({
           ) : (
           <div className="chat-list-section">
             <span className="chat-list-section-label">{tr('项目', 'Projects')}</span>
-            <a
+            <AddProjectMenuButton
+              iconOnly
               className="chat-list-section-act"
-              href={href({ project: project.id, view: 'projects', item: 'new' })}
-              title={tr('打开项目…', 'Open project…')}
-              aria-label={tr('打开项目…', 'Open project…')}
-            >
-              <Icon name="plus" size={14} />
-            </a>
+              label={tr('添加项目…', 'Add project…')}
+              onSelect={addProject}
+            />
             <button
               type="button"
               className="chat-list-section-act"
