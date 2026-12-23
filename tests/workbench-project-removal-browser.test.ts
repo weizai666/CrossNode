@@ -80,13 +80,16 @@ test('Project overflow menus and one-step removal preserve files, keyboard focus
   await firstMenu.click();
   const menu = page.getByRole('menu', { name: '项目操作：Crossnode', exact: true });
   await menu.waitFor();
-  assert.equal(await menu.getByRole('separator').count(), 0);
-  assert.equal(await menu.getByRole('menuitem').count(), 1);
+  assert.equal(await menu.getByRole('separator').count(), 1);
+  assert.equal(await menu.getByRole('menuitem').count(), 3);
+  assert.equal(await menu.getByRole('menuitem', { name: '仓库与文件夹…', exact: true }).count(), 1);
+  assert.equal(await menu.getByRole('menuitem', { name: '项目设置…', exact: true }).count(), 1);
   assert.equal(await menu.getByRole('menuitem', { name: /关闭项目|Close project/ }).count(), 0);
   assert.equal(await menu.getByRole('menuitem', { name: '移除项目…', exact: true }).getAttribute('data-danger'), 'true');
   const screenshots = path.resolve(process.env.CROSSNODE_TEST_SCREENSHOT_DIR ?? '.scratch/project-removal-20261101');
   await fs.mkdir(screenshots, { recursive: true });
   await page.screenshot({ path: path.join(screenshots, 'project-menu.png') });
+  await page.keyboard.press('ArrowDown');
   await page.keyboard.press('ArrowDown');
   assert.equal(await page.getByRole('menuitem', { name: '移除项目…', exact: true }).evaluate(el => el === document.activeElement), true);
   await page.keyboard.press('Escape');
@@ -128,7 +131,7 @@ test('Project overflow menus and one-step removal preserve files, keyboard focus
   await page.keyboard.press('Escape');
   assert.equal(await page.getByRole('grid').count(), 1);
   await page.keyboard.press('ArrowLeft'); await page.keyboard.press('Shift+F10');
-  await menu.waitFor(); await page.keyboard.press('ArrowDown'); await page.keyboard.press('Enter');
+  await menu.waitFor(); await page.keyboard.press('End'); await page.keyboard.press('Enter');
   await dialog.waitFor();
   assert.equal(await page.getByRole('grid').count(), 0);
   await page.evaluate(() => { (window as any).failure = null; });
@@ -154,7 +157,8 @@ test('Project overflow menus and one-step removal preserve files, keyboard focus
   assert.match(await page.locator('.projects-page').innerText(), /还没有项目/);
   assert.equal(await page.getByRole('article').count(), 0);
 
-  await page.locator('.page-head').getByRole('button', { name: '打开项目', exact: true }).click();
+  await page.locator('.page-head').getByRole('button', { name: '添加项目', exact: true }).click();
+  await page.getByRole('menuitem', { name: '浏览文件夹…', exact: true }).click();
   await dialog.getByLabel('项目文件夹', { exact: true }).fill('D:/Projects/Crossnode');
   await dialog.getByRole('button', { name: '打开项目', exact: true }).click();
   await page.waitForFunction(() => (window as any).appState.project?.id === 'first');

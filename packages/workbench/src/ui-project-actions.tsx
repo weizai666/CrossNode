@@ -7,7 +7,7 @@ import { Icon } from './ui-icons.tsx';
 import { Button, Dialog, ErrorNote, Field, Select, useAction } from './ui-kit.tsx';
 import './styles-projects.css';
 
-export type ProjectAction = 'open' | 'settings' | 'remove';
+export type ProjectAction = 'open' | 'roots' | 'settings' | 'remove';
 
 type SandboxModeOption = '' | ProjectSandboxMode;
 
@@ -57,6 +57,8 @@ export function ProjectRowMenu({ project, onAction, disabled, onOpenChange, onBa
             ? []
             : [{ id: 'open', label: t('打开项目', 'Open project'),
                 icon: <Icon name="play" size={16}/>, onSelect: () => onAction(project, 'open') }]),
+          { id: 'roots', label: t('仓库与文件夹…', 'Repositories & folders…'),
+            icon: <Icon name="folder" size={16}/>, onSelect: () => onAction(project, 'roots') },
           { id: 'settings', label: t('项目设置…', 'Project settings…'),
             icon: <Icon name="system" size={16}/>, onSelect: () => onAction(project, 'settings') },
         ],

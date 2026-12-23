@@ -68,6 +68,8 @@ import { AppTitlebar, TitlebarProvider, type WindowControlsBridge } from './ui-t
 import { BackgroundTasksIndicator } from './ui-background-tasks.tsx';
 import { ProjectSwitcher } from './ui-project-switcher.tsx';
 import { ProjectActionDialog, ProjectSettingsDialog, type ProjectAction } from './ui-project-actions.tsx';
+import { AddProjectMenuButton, OpenProjectDialog, type AddProjectMode } from './ui-project-add.tsx';
+import { ProjectRootsDialog } from './ui-project-roots.tsx';
 import { HistorySearchDialog } from './ui-history-search.tsx';
 import { selectProjectRoute, useNavigationMemory, type ProjectLifecycle, type ProjectRestore } from './lib-navigation-memory.ts';
 import { CharacterProfilesProvider } from './ui-avatar.tsx';
@@ -131,8 +133,10 @@ export interface AppState {
   setLightPalette: (palette: LightPalette) => void;
   /** Unread + attention counts per project, for the sidebar project folders. */
   unreadByProject?: Record<string, number>;
-  /** Project open/remove actions, shared by the switcher and the sidebar folders. */
+  /** Project open/roots/settings/remove actions, shared by the switcher and the sidebar folders. */
   onProjectAction?: (project: Project, action: ProjectAction) => void;
+  /** Opens the unified Add Project dialog directly in browse or clone mode from anywhere in the shell. */
+  openAddProject?: (mode?: AddProjectMode) => void;
   projectActionsBusy?: boolean;
   /** Opens a closed project silently before navigating into it; resolves false on failure. */
   ensureProjectOpen?: (project: Project) => Promise<boolean>;
@@ -498,8 +502,17 @@ export function App() {
   const projectAction = useAction();
   const [management, setManagement] = useState<Project | null>(null);
   const [settingsProject, setSettingsProject] = useState<Project | null>(null);
+  const [rootsTarget, setRootsTarget] = useState<Project | null>(null);
+  const [addProjectMode, setAddProjectMode] = useState<AddProjectMode | null>(null);
   const [historySearchOpen, setHistorySearchOpen] = useState(false);
+  const rootsProject = rootsTarget
+    ? (list.find((item) => item.id === rootsTarget.id) ?? rootsTarget)
+    : null;
+  const openAddProject = useEventCallback((mode: AddProjectMode = 'browse') => {
+    setAddProjectMode(mode);
+  });
   const manageProject = useEventCallback((target: Project, action: ProjectAction) => {
+    if (action === 'roots') { setRootsTarget(target); return; }
     if (action === 'settings') { setSettingsProject(target); return; }
     if (action !== 'open') { setManagement(target); return; }
     void projectAction.run('open:' + target.id,
@@ -684,7 +697,7 @@ export function App() {
     return () => window.removeEventListener('keydown', onKey);
   }, [go]);
 
-  const projectActionsBusy = !!projectAction.busy || !!management || !!settingsProject;
+  const projectActionsBusy = !!projectAction.busy || !!management || !!settingsProject || !!rootsProject;
   const state: AppState = useMemo(
     () => ({
       route,
@@ -710,6 +723,7 @@ export function App() {
       setLightPalette,
       unreadByProject,
       onProjectAction: manageProject,
+      openAddProject,
       projectActionsBusy,
       ensureProjectOpen,
       openScratch,
@@ -733,6 +747,7 @@ export function App() {
       setLightPalette,
       unreadByProject,
       manageProject,
+      openAddProject,
       projectActionsBusy,
       ensureProjectOpen,
       openScratch,
@@ -820,11 +835,13 @@ export function App() {
               current={project}
               unread={unreadByProject}
               onProjectAction={manageProject}
+              onAddProject={openAddProject}
               actionsBusy={projectActionsBusy}
               onSelect={(id) => {
                 go(selectProjectRoute(route, id, readWorkspaceTarget(id)));
               }}
               openHref={href({ project: project?.id ?? null, view: 'projects', item: 'new' })}
+              cloneHref={href({ project: project?.id ?? null, view: 'projects', item: 'clone' })}
               manageHref={href({ project: project?.id ?? null, view: 'projects', item: null })}
             />
           ) : null}
@@ -898,6 +915,30 @@ export function App() {
         </main>
       </div>
       </TitlebarProvider>
+      {addProjectMode && (
+        <OpenProjectDialog
+          initialMode={addProjectMode}
+          onClose={() => setAddProjectMode(null)}
+          onDone={(id) => {
+            setAddProjectMode(null);
+            markProjectOpened(id);
+            navigationMemory.lifecycle.restored(id);
+            projects.reload();
+            go({ project: id, view: 'sessions', item: null });
+          }}
+        />
+      )}
+      {rootsProject && (
+        <ProjectRootsDialog
+          key={rootsProject.id}
+          project={rootsProject}
+          onClose={() => setRootsTarget(null)}
+          onUpdated={(updated) => {
+            setRootsTarget(updated);
+            projects.reload();
+          }}
+        />
+      )}
       {management && <ProjectActionDialog key={management.id}
         project={management} onClose={() => setManagement(null)}
         onStart={target => navigationMemory.lifecycle.removing(target.id)}
@@ -937,6 +978,7 @@ function Routed({
   loading: boolean;
 }) {
   useLocale();
+  const { openAddProject, go } = useApp();
   const global: Partial<Record<View, ReactNode>> = {
     agents: <AgentsView />,
     nodes: <NodesView />,
@@ -954,7 +996,12 @@ function Routed({
         <Empty
           title={t("找不到这个项目", "Project not found")}
           action={
-            <a className="btn primary" href={href({ project: null, view: 'projects', item: 'new' })}>{t("打开项目", "Open project")}</a>
+            <AddProjectMenuButton
+              onSelect={(mode) => {
+                if (openAddProject) openAddProject(mode);
+                else go({ project: null, view: 'projects', item: mode === 'clone' ? 'clone' : 'new' });
+              }}
+            />
           }
         >
           {t("链接里的项目已不存在或已更改，请在左侧重新选择。", "This project is no longer available. Select another project in the sidebar.")}
@@ -1002,6 +1049,7 @@ function Routed({
 /** No project yet: start chatting right away (in the scratch workspace), or open a folder first. */
 function FirstRun() {
   useLocale();
+  const { openAddProject, go } = useApp();
   const scratch = useScratchChat();
   useStartupPhase('empty_workspace', true);
   return (
@@ -1013,13 +1061,19 @@ function FirstRun() {
             <Button variant="primary" icon="plus" busy={scratch.busy} disabled={!scratch.available} onClick={scratch.start}>
               {t("直接开始对话", "Start a chat")}
             </Button>
-            <a className="btn" href={href({ project: null, view: 'projects', item: 'new' })}>{t("打开项目", "Open project")}</a>
+            <AddProjectMenuButton
+              variant="quiet"
+              onSelect={(mode) => {
+                if (openAddProject) openAddProject(mode);
+                else go({ project: null, view: 'projects', item: mode === 'clone' ? 'clone' : 'new' });
+              }}
+            />
           </div>
         }
       >
         {t(
-          "可以直接开始对话，会话会放在「No folder」里；也可以打开一个本地项目文件夹，让 Agent 在里面工作。",
-          "Start a chat right away; it goes to No folder. Or open a local project folder for your agents to work in.",
+          "可以直接开始对话，会话会放在「No folder」里；也可以打开一个本地项目文件夹，或从 Git URL 克隆仓库，让 Agent 在里面工作。",
+          "Start a chat right away; it goes to No folder. Or open a local project folder or clone from a Git URL for your agents to work in.",
         )}
       </Empty>
       <ErrorNote error={scratch.error} />

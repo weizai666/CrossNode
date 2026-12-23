@@ -240,6 +240,11 @@ export const errorHint: Record<string, string> = liveMessages(() => ({
   REPO_SCOPE_REQUIRED: t("完整检出父仓库需要先授予父仓库工作树权限。", "Checking out the full parent repository requires repository-scope authorization."),
   LEASE_FENCED: t("工作区写租约已被更新的会话接管，本次写入未生效。", "The workspace write lease was superseded by a newer session; this write did not apply."),
   BOOTSTRAP_FAILED: t("工作树初始化命令执行失败，请检查项目的工作区初始化脚本。", "Worktree bootstrap command failed. Check your project's bootstrap command profile."),
+  GIT_NOT_FOUND: t("这台电脑上未找到 git 命令，请先安装 Git 并确保在 PATH 中。", "Git was not found on this computer. Install Git and make sure it is in PATH."),
+  CLONE_FAILED: t("克隆远程仓库失败，请检查仓库地址、网络连接和访问权限。", "Cloning the remote repository failed. Check the URL, network connection, and access permissions."),
+  CLONE_TIMEOUT: t("克隆超时已自动中止，请检查网络或仓库体积后重试。", "Repository clone timed out and was aborted. Check your network or repository size and retry."),
+  DIRECTORY_NOT_EMPTY: t("目标文件夹已存在且不为空，请更换父文件夹或自定义一个空的目录名。", "The target directory already exists and is not empty. Choose another parent folder or directory name."),
+  CANCELLED: t("操作已取消。", "The operation was cancelled."),
   ABORTED: t("请求已中止。", "Request aborted."),
 }));
 

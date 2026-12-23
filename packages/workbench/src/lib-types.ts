@@ -3,9 +3,22 @@ import type { PresenceState } from '../../teams/src/presence.ts';
 
 export type { PresenceState };
 export type ProjectSandboxMode = 'host_contained' | 'workspace_sandbox' | 'strict_offline';
+export type ProjectGitProvider = 'github' | 'gitlab' | 'gitee' | 'bitbucket' | 'other';
+export interface ProjectRootGit {
+  remote_url: string | null;
+  provider: ProjectGitProvider | null;
+  repo: string | null;
+}
+export interface ProjectRootEntry {
+  path: string;
+  primary: boolean;
+  git: ProjectRootGit | null;
+  missing?: boolean;
+}
 export type Project = Data<'projects.list'>[number] & {
   sandbox_mode?: ProjectSandboxMode | null;
   allow_project_env_files?: boolean;
+  roots?: ProjectRootEntry[];
 };
 export type Team = Data<'teams.get'>;
 export type RosterMember = Team['roster'][number];
