@@ -373,6 +373,176 @@
   line-height: 1.35;
 }
 
+.agents-roster-cmd {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-3);
+  opacity: 0.85;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+/* ---------- Inline Command & Arguments Editor ---------- */
+
+.agents-cmd-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper-2, var(--paper));
+  overflow: hidden;
+}
+
+.agents-cmd-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 10px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+}
+
+.agents-cmd-head:hover {
+  background: var(--paper-3, rgba(128, 128, 128, 0.06));
+}
+
+.agents-cmd-chev {
+  flex: none;
+  color: var(--ink-3);
+  transition: transform 140ms var(--ease);
+}
+
+.agents-cmd-card[data-expanded='1'] .agents-cmd-chev {
+  transform: rotate(90deg);
+}
+
+.agents-cmd-head-copy {
+  display: grid;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+
+.agents-cmd-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.agents-cmd-preview {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--ink-3);
+}
+
+.agents-cmd-badge {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 550;
+  background: var(--paper-3, rgba(128, 128, 128, 0.14));
+  color: var(--ink-2);
+}
+
+.agents-cmd-body {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border-top: 1px solid var(--line);
+  background: var(--paper);
+}
+
+.agents-cmd-field {
+  display: grid;
+  gap: 5px;
+}
+
+.agents-cmd-label {
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--ink-2);
+}
+
+.agents-cmd-args-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.agents-cmd-input-group {
+  display: flex;
+  align-items: stretch;
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line-2, var(--line));
+  border-radius: 8px;
+  background: var(--paper);
+  overflow: hidden;
+}
+
+.agents-cmd-input-group:focus-within {
+  border-color: var(--accent, var(--ink-2));
+}
+
+.agents-cmd-prefix {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 10px;
+  border-right: 1px solid var(--line);
+  background: var(--paper-2, rgba(128, 128, 128, 0.1));
+  color: var(--ink-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  user-select: none;
+  flex: none;
+}
+
+.agents-cmd-prefixed-input {
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  flex: 1;
+  min-width: 0;
+}
+
+.agents-cmd-hint {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  line-height: 1.45;
+}
+
+.agents-cmd-warn {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--saffron-ink, #b45309);
+  line-height: 1.45;
+}
+
+.agents-cmd-error {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--crimson-ink, #b91c1c);
+  line-height: 1.45;
+}
+
+.agents-cmd-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 /* ---------- Right Detail Card ---------- */
 
 .agents-detail-card {

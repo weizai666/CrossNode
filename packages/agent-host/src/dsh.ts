@@ -14,6 +14,7 @@ import { sanitizeToolEvent } from '../../mcp-bridge/src/content.ts';
 import { OutputImageCollector } from './output-images.ts';
 import type { NativeConfig, SubagentPolicy } from './profile.ts';
 import { SUBAGENT_POLICY_OFF_DENY_REASON, normalizeSubagentPolicy } from './subagent-policy.ts';
+import { validateCustomArgs } from './agent-custom-args.ts';
 import type { NativeControls, NativeApprovalHandler } from './native-controls.ts';
 import { normalizeNativeQuestions, type NativeUserInputHandler } from './native-user-input.ts';
 import { nativeTitleEvent } from './native-title.ts';
@@ -559,6 +560,7 @@ export interface DshRuntimeOptions {
   nativeUserInput?: NativeUserInputHandler;
   executable: string;
   executableArgs?: string[];
+  customArgs?: string[];
   cwd: string;
   imageOutputDir?: string;
   model?: string;
@@ -703,14 +705,24 @@ export async function createDshRuntime(options: DshRuntimeOptions): Promise<DshR
     launchPlan,
     bootstrapModules,
   });
-  launchPlan.launchMode = prepared.bootstrap ? 'embedded_sdk' : 'controlled_cli';
+  const checkedCustom = validateCustomArgs('dsh', options.customArgs);
+  if (!checkedCustom.valid) {
+    throw Object.assign(new Error(checkedCustom.reason ?? 'Invalid DSH custom arguments.'), {
+      code: 'INVALID_CONFIG',
+    });
+  }
+  const customArgs = checkedCustom.normalized;
+  const useEmbeddedBootstrap = Boolean(prepared.bootstrap) && customArgs.length === 0;
+  launchPlan.launchMode = useEmbeddedBootstrap ? 'embedded_sdk' : 'controlled_cli';
   let processChild: ReturnType<typeof spawn>;
   try {
     options.signal.throwIfAborted();
     options.progress?.('starting_cli');
     processChild = spawn(
       options.executable,
-      prepared.bootstrap ? [prepared.bootstrap, prepared.profile] : [...(options.executableArgs ?? []), '--profile', prepared.profile],
+      useEmbeddedBootstrap
+        ? [prepared.bootstrap!, prepared.profile]
+        : [...(options.executableArgs ?? []), '--profile', prepared.profile, ...customArgs],
       {
         cwd: options.nativeControls ? path.dirname(options.mcpConfig) : options.cwd,
         env: { ...(options.environment ?? agentEnvironment([])), DSH_HOME: prepared.home },

@@ -11,6 +11,7 @@ import type { NativeControls } from './native-controls.ts';
 import { claudeStartupCauses } from './claude-startup.ts';
 import { claudeDisallowedToolsForOptions, type SwarmRuntimeControls } from './swarm-controls.ts';
 import { claudeCrossnodeToolCheatSheet } from './native-tool-redirects.ts';
+import { detectCustomArgOverrides, validateCustomArgs } from './agent-custom-args.ts';
 
 export const claudePermissionModes = ['default', 'acceptEdits', 'auto', 'dontAsk', 'bypassPermissions', 'plan'] as const;
 export type ClaudeNativePermissionMode = (typeof claudePermissionModes)[number];
@@ -45,9 +46,19 @@ export function claudeLaunchSpec(options: {
   /** UID observed by the process launching Claude on its execution node. */
   executionUid?: number;
   swarm?: SwarmRuntimeControls;
+  customArgs?: string[];
 }) {
   if (!path.isAbsolute(options.mcpConfig))
     fail('INVALID_CONFIG', 'MCP configuration path must be absolute.');
+  const checkedCustom = validateCustomArgs('claude', options.customArgs);
+  if (!checkedCustom.valid)
+    fail('INVALID_CONFIG', checkedCustom.reason ?? 'Invalid Claude Code custom arguments.');
+  const customArgs = checkedCustom.normalized;
+  const overrides = detectCustomArgOverrides('claude', customArgs);
+  const customHasPermissionMode = customArgs.some((arg) => /^--permission-mode(?:=|$)/.test(arg));
+  const customHasSkipPermissions = customArgs.some((arg) =>
+    /^--(?:dangerously-skip-permissions|allow-dangerously-skip-permissions)(?:=|$)/.test(arg),
+  );
   const native = claudeUsesNativeControls(options.nativeControls) && !options.connectionTest;
   const nativeMode = !options.connectionTest ? claudePermissionMode(options.nativeControls) : undefined;
   if (native) assertClaudeExecutionPermission(nativeMode!, options.executionUid);
@@ -80,10 +91,19 @@ export function claudeLaunchSpec(options: {
     'stream-json',
     '--verbose',
     '--include-partial-messages',
-    ...(native ? ['--permission-mode', nativeMode!, '--permission-prompt-tool=stdio',
-      // This only enables switching to bypass; it does not activate bypass.
-      ...(options.executionUid === 0 ? [] : ['--allow-dangerously-skip-permissions'])] : ['--restricted',
-      ...(options.connectionTest ? ['--permission-prompts', 'none'] : ['--permission-prompt-tool=stdio'])]),
+    ...(native
+      ? [
+          ...(customHasPermissionMode ? [] : ['--permission-mode', nativeMode!]),
+          '--permission-prompt-tool=stdio',
+          // This only enables switching to bypass; it does not activate bypass.
+          ...(options.executionUid === 0 || customHasSkipPermissions
+            ? []
+            : ['--allow-dangerously-skip-permissions']),
+        ]
+      : [
+          '--restricted',
+          ...(options.connectionTest ? ['--permission-prompts', 'none'] : ['--permission-prompt-tool=stdio']),
+        ]),
     '--strict-mcp-config',
     '--mcp-config',
     options.mcpConfig,
@@ -121,9 +141,10 @@ export function claudeLaunchSpec(options: {
           : 'You run unattended: do not wait for the user; report blockers or questions to your Swarm coordinator with swarm_post. ') +
         contextPolicy,
   ];
-  if (options.model) args.push('--model', options.model);
-  if (options.reasoningEffort) args.push('--effort', options.reasoningEffort);
+  if (options.model && !overrides.overridesModel) args.push('--model', options.model);
+  if (options.reasoningEffort && !overrides.overridesEffort) args.push('--effort', options.reasoningEffort);
   if (options.resume) args.push('--resume', options.resume);
+  if (customArgs.length) args.push(...customArgs);
   return {
     executable: 'claude',
     args,

@@ -20,6 +20,8 @@ import {
 } from './antigravity-runtime.ts';
 import { terminateOwned } from './owned-process.ts';
 import type { AgentProfile } from './profile.ts';
+import { isBareCommandName, isValidAntigravityExecutable } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 import { agentEnvironment } from './runtime-settings.ts';
 
 type ObjectValue = Record<string, unknown>;
@@ -211,6 +213,19 @@ export async function readAntigravityAccount(
   if (executableArgs.some((arg) => BLOCKED_ARG_PATTERN.test(arg))) {
     return unavailableAntigravityAccount('NATIVE_CONFIG_INVALID');
   }
+  let resolvedExecutable = profile.executable;
+  if (isBareCommandName(resolvedExecutable)) {
+    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: 'antigravity' });
+    if (!found.found) {
+      return unavailableAntigravityAccount(
+        found.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID' ? 'NATIVE_CONFIG_INVALID' : 'EXECUTABLE_UNAVAILABLE',
+      );
+    }
+    resolvedExecutable = found.executable;
+  }
+  if (!isValidAntigravityExecutable(resolvedExecutable, executableArgs)) {
+    return unavailableAntigravityAccount('NATIVE_CONFIG_INVALID');
+  }
   if (signal?.aborted) return unavailableAntigravityAccount('CANCELLED');
 
   let tempRoot: string | undefined;
@@ -241,7 +256,7 @@ export async function readAntigravityAccount(
     const startedAt = Date.now();
     const timeoutMs = dependencies.timeoutMs ?? 22000;
     const child = spawn(
-      profile.executable,
+      resolvedExecutable,
       [
         ...executableArgs,
         'acp',

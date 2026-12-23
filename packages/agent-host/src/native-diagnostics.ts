@@ -17,6 +17,8 @@ import {
   supportsNamedCodexConfiguration,
 } from './native-config.ts';
 import { dshNativeResolutionOptions } from './dsh-native.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 const reasonSchema = z.enum([
   'EXECUTABLE_CHECK_FAILED',
@@ -487,9 +489,21 @@ export async function checkNativeExecutable(
   profile: AgentProfile,
   options: { environment?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<NativeDiagnosticResult['executable']> {
+  let rawExecutable = profile.executable ?? '';
+  if (rawExecutable && isBareCommandName(rawExecutable)) {
+    const found = resolveLocalExecutablePathSync(rawExecutable, { provider: profile.provider });
+    if (!found.found) {
+      return {
+        available: false,
+        version: null,
+        reason: found.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID' ? 'INVALID_CONFIG' : 'EXECUTABLE_CHECK_FAILED',
+      };
+    }
+    rawExecutable = found.executable;
+  }
   const selected = await resolveAgentExecutableUpdate({
     provider: profile.provider,
-    executable: profile.executable ?? '',
+    executable: rawExecutable,
     executable_args: profile.executable_args,
   });
   if (options.signal?.aborted) return { available: false, version: null, reason: 'CANCELLED' };

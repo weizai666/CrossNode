@@ -233,6 +233,7 @@ export async function materializeAntigravityFork(input: {
       {
         executable: preview.executable,
         executable_args: preview.executable_args,
+        ...(preview.runtime.custom_args?.length ? { custom_args: preview.runtime.custom_args } : {}),
         runtime_directory: runtimeDirectory,
         source_native_session_id: sourceNativeSessionId,
         ...(nativeConfig ? { native_config: nativeConfig } : {}),
@@ -260,6 +261,7 @@ export async function materializeAntigravityFork(input: {
     {
       executable: preview.executable,
       executable_args: preview.executable_args,
+      ...(preview.runtime.custom_args?.length ? { custom_args: preview.runtime.custom_args } : {}),
       runtime_directory: runtimeDirectory,
       source_native_session_id: sourceNativeSessionId,
       ...(nativeConfig ? { native_config: nativeConfig } : {}),

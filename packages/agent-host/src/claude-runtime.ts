@@ -52,6 +52,7 @@ export interface ClaudeRuntimeOptions {
   interruptTimeoutMs?: number;
   executable: string;
   executableArgs?: string[];
+  customArgs?: string[];
   cwd: string;
   imageOutputDir?: string;
   mcpConfig: string;
@@ -245,6 +246,7 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
     nativeControls: options.nativeControls,
     executionUid,
     swarm: options.swarm,
+    customArgs: options.customArgs,
   });
   // Native input acknowledgements provide a barrier between consecutive results.
   spec.args.push('--input-format', 'stream-json', '--replay-user-messages');

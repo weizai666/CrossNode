@@ -196,6 +196,7 @@ export const sharedAgentSchema = z
     provider: agentProfileSchema.shape.provider,
     executable: agentProfileSchema.shape.executable,
     executable_args: agentProfileSchema.shape.executable_args,
+    custom_args: agentProfileSchema.shape.custom_args,
     model: agentProfileSchema.shape.model,
     model_provider: agentProfileSchema.shape.model_provider,
     reasoning_effort: agentProfileSchema.shape.reasoning_effort,
@@ -866,6 +867,7 @@ function extractSharedAgent(profile: AgentProfileRecord): SharedAgent {
     provider: profile.provider,
     ...(profile.executable !== undefined ? { executable: profile.executable } : {}),
     executable_args: profile.executable_args,
+    ...(profile.custom_args?.length ? { custom_args: profile.custom_args } : {}),
     ...(profile.model !== undefined ? { model: profile.model } : {}),
     ...(profile.model_provider !== undefined ? { model_provider: profile.model_provider } : {}),
     ...(profile.reasoning_effort !== undefined

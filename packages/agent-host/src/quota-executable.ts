@@ -2,6 +2,8 @@ import * as fs from 'node:fs';
 import path from 'node:path';
 import { resolveAgentExecutableUpdate } from './agent-executable-update.ts';
 import type { CatalogProfile } from './model-catalog.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 type ExecutableProfile = Pick<
   CatalogProfile,
@@ -43,7 +45,19 @@ export function resolveAgentExecutable(
   profile: ExecutableProfile,
   options: ExecutableResolutionOptions = {},
 ): string | undefined {
-  const executable = profile.executable;
+  let executable = profile.executable;
+  if (
+    executable &&
+    profile.node_id === 'local' &&
+    isBareCommandName(executable)
+  ) {
+    const resolved = resolveLocalExecutablePathSync(executable, {
+      provider: profile.provider,
+      platform: options.platform,
+      env: options.searchPath !== undefined ? { ...process.env, PATH: options.searchPath } : process.env,
+    });
+    if (resolved.found) executable = resolved.executable;
+  }
   if (
     (options.platform ?? process.platform) !== 'win32' ||
     profile.node_id !== 'local' ||
@@ -113,7 +127,15 @@ export async function quotaExecutable(
   profile: ExecutableProfile,
   options: ExecutableResolutionOptions = {},
 ): Promise<string | undefined> {
-  const executable = resolveAgentExecutable(profile, options);
+  let executable = resolveAgentExecutable(profile, options);
+  if (executable && isBareCommandName(executable)) {
+    const resolved = resolveLocalExecutablePathSync(executable, {
+      provider: profile.provider,
+      platform: options.platform,
+      env: options.searchPath !== undefined ? { ...process.env, PATH: options.searchPath } : process.env,
+    });
+    if (resolved.found) executable = resolved.executable;
+  }
   if (!executable) return executable;
   // This async reader runs on the actual Agent node, including SSH quota readers.
   return (await resolveAgentExecutableUpdate({ ...profile, executable }, { platform: options.platform })).executable;

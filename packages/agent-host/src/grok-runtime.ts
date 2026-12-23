@@ -29,6 +29,7 @@ import { formatNativeToolRedirectMessage } from './native-tool-redirects.ts';
 import { terminateOwned } from './owned-process.ts';
 import { parseGrokUsageToQuota } from './quota-grok.ts';
 import { SUBAGENT_POLICY_OFF_DENY_REASON } from './subagent-policy.ts';
+import { validateCustomArgs } from './agent-custom-args.ts';
 import {
   SWARM_UNATTENDED_DENY_MESSAGE,
   isNativeInteractivePromptTool,
@@ -86,6 +87,7 @@ export type { GrokNativeMetadata };
 export interface GrokRuntimeOptions {
   executable: string;
   executableArgs?: string[];
+  customArgs?: string[];
   cwd: string;
   imageOutputDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -434,7 +436,17 @@ async function startGrokProcess(
   let maxFrameBytes = options.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES;
   let currentSubagentPolicy = options.subagentPolicy;
 
-  const launchArgs = [...(options.executableArgs ?? []), 'agent', '--no-leader', 'stdio'];
+  const checkedCustom = validateCustomArgs('grok', options.customArgs);
+  if (!checkedCustom.valid) {
+    throw new CrossnodeError('INVALID_CONFIG', checkedCustom.reason ?? 'Invalid Grok custom arguments.');
+  }
+  const launchArgs = [
+    ...(options.executableArgs ?? []),
+    'agent',
+    '--no-leader',
+    'stdio',
+    ...checkedCustom.normalized,
+  ];
   const child = spawn(executable, launchArgs, {
     cwd: options.cwd,
     env,

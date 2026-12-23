@@ -21,6 +21,8 @@ import { Icon } from './ui-icons.tsx';
 import { ProviderMark } from './ui-provider-mark.tsx';
 import { CodexNetworkSettings } from './ui-codex-network.tsx';
 import { ProfileSessionDefaults } from './ui-profile-defaults.tsx';
+import { ProfileCommandEditor } from './ui-profile-command.tsx';
+import { buildCommandPreview } from '../../agent-host/src/agent-custom-args.ts';
 import { Avatar, characterClipsFor } from './ui-avatar.tsx';
 import { characterLabelForProvider } from './lib-agent-character.ts';
 import { CharacterLibrary } from './ui-character-library.tsx';
@@ -345,6 +347,7 @@ export function AgentsView() {
                   const node = profile.node_id === 'local' ? null : nodes.data?.find((n) => n.id === profile.node_id);
                   const online = profile.node_id === 'local' || !!node?.connected;
                   const dotState = profile.archived_at ? 'archived' : online ? 'live' : 'offline';
+                  const commandPreview = buildCommandPreview(profile);
                   return (
                     <button
                       key={profile.id}
@@ -379,6 +382,9 @@ export function AgentsView() {
                             : online
                               ? ''
                               : agentT(' · 未连接', ' · Disconnected')}
+                        </span>
+                        <span className="agents-roster-cmd mono" title={commandPreview}>
+                          {commandPreview}
                         </span>
                       </span>
                     </button>
@@ -729,6 +735,7 @@ function ProfileInfo({ profile, node, onChanged }: { profile: Profile; node?: No
   return (
     <div className="agents-info-stack">
       <ProfileSessionDefaults profile={profile} onSaved={onChanged} />
+      <ProfileCommandEditor profile={profile} node={node} onSaved={onChanged} />
       {profile.provider === 'minimax' && !profile.archived_at && <MinimaxPlanHelp />}
       {profile.provider === 'codex' && !profile.archived_at &&
         <CodexNetworkSettings key={profile.id} id={profile.id} revision={profile.revision} />}

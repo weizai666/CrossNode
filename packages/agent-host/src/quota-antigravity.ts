@@ -17,6 +17,8 @@ import {
   type QuotaReaderResult,
 } from './quota-reader-contract.ts';
 import { agentEnvironment, type RuntimeSettings } from './runtime-settings.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 export interface AntigravityQuotaOptions {
   executable: string;
@@ -1048,6 +1050,14 @@ export async function readAntigravityQuota(
   if (!options.executable || options.executable.includes('\0')) {
     return unavailableQuota('antigravity', 'read_failed');
   }
+  let resolvedExecutable = options.executable;
+  if (isBareCommandName(resolvedExecutable)) {
+    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: 'antigravity' });
+    if (!found.found) {
+      return unavailableQuota('antigravity', 'reader_unavailable');
+    }
+    resolvedExecutable = found.executable;
+  }
   const executableArgs = options.executable_args ?? [];
   if (executableArgs.some((arg) => BLOCKED_ARG_PATTERN.test(arg))) {
     return unavailableQuota('antigravity', 'read_failed');
@@ -1062,8 +1072,8 @@ export async function readAntigravityQuota(
 
   try {
     const safeEnv = agentEnvironment(options.runtime.environment_keys, process.env);
-    const isRealAgy = realAntigravityBinary(options.executable);
-    const fingerprint = await inspectExecutableFingerprint(options.executable, safeEnv);
+    const isRealAgy = realAntigravityBinary(resolvedExecutable);
+    const fingerprint = await inspectExecutableFingerprint(resolvedExecutable, safeEnv);
     if (combined.aborted) return unavailableQuota('antigravity', 'read_failed');
 
     let precheckedTokenFile: string | undefined;
@@ -1087,7 +1097,7 @@ export async function readAntigravityQuota(
     let detectedVersion: string | null = null;
     if (isRealAgy) {
       const versionCheck = await verifyAntigravityVersion(
-        options.executable,
+        resolvedExecutable,
         executableArgs,
         fingerprint,
         safeEnv,
@@ -1183,7 +1193,7 @@ export async function readAntigravityQuota(
     // Never pass `--disable-slash-commands` (would turn `/usage` into a billable prompt)
     // and never pass ACP-only flags (`--gemini-dir`, `--app-data-dir`, etc.).
     const child = spawn(
-      options.executable,
+      resolvedExecutable,
       [...executableArgs, '-p', '/usage', '--output-format', 'json', '--print-timeout', '20s'],
       {
         cwd: tempRoot,

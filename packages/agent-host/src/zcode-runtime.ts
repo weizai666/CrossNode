@@ -18,6 +18,7 @@ import { nativeAnswerValues, type NativeUserInputHandler } from './native-user-i
 import { formatNativeToolRedirectMessage } from './native-tool-redirects.ts';
 import { terminateOwned } from './owned-process.ts';
 import { SUBAGENT_POLICY_OFF_DENY_REASON } from './subagent-policy.ts';
+import { validateCustomArgs } from './agent-custom-args.ts';
 import {
   SWARM_UNATTENDED_DENY_MESSAGE,
   isNativeInteractivePromptTool,
@@ -144,6 +145,7 @@ export interface ZcodeNativeMetadata {
 export interface ZcodeRuntimeOptions {
   executable: string;
   executableArgs?: string[];
+  customArgs?: string[];
   cwd: string;
   imageOutputDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -580,6 +582,10 @@ export async function prepareZcodeRuntime(options: ZcodeRuntimeOptions) {
     );
   }
 
+  const checkedCustom = validateCustomArgs('zcode', options.customArgs);
+  if (!checkedCustom.valid) {
+    throw makeError('INVALID_CONFIG', checkedCustom.reason ?? 'Invalid ZCode custom arguments.');
+  }
   const appServerArgs = [
     ...launch.executableArgs,
     'app-server',
@@ -588,6 +594,7 @@ export async function prepareZcodeRuntime(options: ZcodeRuntimeOptions) {
     'terminal',
     '--cwd',
     options.cwd,
+    ...checkedCustom.normalized,
   ];
 
   options.signal?.throwIfAborted();

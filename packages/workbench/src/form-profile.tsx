@@ -21,6 +21,13 @@ import {
   type DraftProfile,
 } from "./form-profile-tests.tsx";
 import { Select } from './ui-select.tsx';
+import {
+  buildCommandPreview,
+  DEFAULT_PROVIDER_COMMAND,
+  formatCustomArgs,
+  isAntigravityBinaryName,
+} from '../../agent-host/src/agent-custom-args.ts';
+import { validateArgsText } from './ui-profile-command.tsx';
 
 type Provider = Profile["provider"];
 type WebSearch = "disabled" | "cached" | "live";
@@ -32,6 +39,7 @@ interface Draft {
   provider: Provider;
   executable: string;
   executable_arg: string;
+  custom_args: string;
   model: string;
   model_provider: string;
   reasoning_effort: string;
@@ -110,6 +118,7 @@ function fromProfile(p: Profile | InitialProfile | null): Draft {
     provider,
     executable: p?.executable ?? "",
     executable_arg: p?.executable_args?.[0] ?? "",
+    custom_args: formatCustomArgs(p?.custom_args),
     model: p?.model ?? "",
     model_provider: p?.model_provider ?? "",
     reasoning_effort: p?.reasoning_effort ?? "",
@@ -159,6 +168,13 @@ function configProblems(d: Draft): string[] {
   )
     out.push(agentT("可执行文件填绝对路径或裸命令名，不要带参数", "Enter an absolute executable path or command name without arguments"));
   if (
+    d.provider === "antigravity" &&
+    d.executable.trim() &&
+    !d.executable_arg.trim() &&
+    !isAntigravityBinaryName(d.executable.trim())
+  )
+    out.push(agentT("Antigravity 命令必须为 agy（或 agy / agy.exe 的绝对路径）", 'Antigravity command must be "agy" (or an absolute path to agy / agy.exe)'));
+  if (
     d.executable_arg &&
     !(
       isAbsolutePath(d.executable_arg) &&
@@ -166,6 +182,8 @@ function configProblems(d: Draft): string[] {
     )
   )
     out.push(agentT("入口脚本只接受 .js / .mjs / .cjs 的绝对路径", "Entry scripts require an absolute .js, .mjs or .cjs path"));
+  const argsCheck = validateArgsText(d.provider, d.custom_args);
+  if (argsCheck.error) out.push(argsCheck.error);
   if (d.model && !/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/.test(d.model))
     out.push(agentT("模型名格式不对", "Invalid model name"));
   if (
@@ -333,6 +351,10 @@ function toProfile(d: Draft): Params<"agent_profiles.create"> {
     provider: d.provider,
     ...(d.executable.trim() ? { executable: d.executable.trim() } : {}),
     executable_args: d.executable_arg.trim() ? [d.executable_arg.trim()] : [],
+    ...(() => {
+      const checked = validateArgsText(d.provider, d.custom_args);
+      return !checked.error && checked.args.length ? { custom_args: checked.args } : {};
+    })(),
     ...(d.model.trim() ? { model: d.model.trim() } : {}),
     ...(d.provider === "dsh" && d.model_provider
       ? { model_provider: d.model_provider }
@@ -491,6 +513,7 @@ function AdvancedProfileEditor({
       ? {
           executable: "",
           executable_arg: "",
+          custom_args: "",
           model: "",
           reasoning_effort: "",
           native: false,
@@ -658,15 +681,27 @@ function AdvancedProfileEditor({
         />
       <div className="form-grid">
         <Field
-          label={(dshNodeEntry ? agentT("Node 运行时", "Node runtime") : agentT("可执行文件", "Executable")) + (remote ? agentT("（可选）", "(optional)") : "")}
-          hint={remote ? agentT("留空使用节点设置", "Leave blank to use node settings") : undefined}
+          label={(dshNodeEntry ? agentT("Node 运行时", "Node runtime") : agentT("命令 / 可执行文件", "Command / Executable")) + (remote ? agentT("（可选）", "(optional)") : "")}
+          hint={
+            draft.provider === "antigravity"
+              ? agentT("固定使用 agy（可填写 agy 或 agy 绝对路径）", 'Always runs as "agy" (enter "agy" or an absolute agy path)')
+              : remote
+                ? agentT("留空使用节点设置，或填裸命令名/绝对路径", "Leave blank for node default, or enter a command name / absolute path")
+                : agentT("支持裸命令名（按 PATH 解析）或绝对路径", "Supports a bare command name (resolved on PATH) or an absolute path")
+          }
         >
           <div className="row">
             <input
               className="input mono"
               style={{ minWidth: 0, flex: 1 }}
               {...text("executable")}
-              placeholder={remote ? agentT("留空继承节点路径", "Leave blank to inherit the node path") : agentT("选择 Agent 程序", "Choose Agent program")}
+              placeholder={
+                draft.provider === "antigravity"
+                  ? "agy"
+                  : remote
+                    ? agentT("留空继承节点路径", "Leave blank to inherit the node path")
+                    : DEFAULT_PROVIDER_COMMAND[draft.provider]
+              }
             />
             {!remote && (
               <Button
@@ -677,18 +712,102 @@ function AdvancedProfileEditor({
             )}
           </div>
         </Field>
-        <Field label={dshNodeEntry ? agentT("DSH 入口脚本", "DSH entry script") : agentT("Node 入口脚本（可选）", "Node entry script (optional)")}>
-          <div className="row">
-            <input
-              className="input mono"
-              style={{ minWidth: 0, flex: 1 }}
-              {...text("executable_arg")}
-              placeholder="…/cli.js"
-            />
-            {!remote && (
-              <Button small onClick={() => void pickFile(true)}>{agentT("选择脚本…", "Choose script…")}</Button>
+        {draft.provider !== "antigravity" ? (
+          <Field label={dshNodeEntry ? agentT("DSH 入口脚本", "DSH entry script") : agentT("Node 入口脚本（可选）", "Node entry script (optional)")}>
+            <div className="row">
+              <input
+                className="input mono"
+                style={{ minWidth: 0, flex: 1 }}
+                {...text("executable_arg")}
+                placeholder="…/cli.js"
+              />
+              {!remote && (
+                <Button small onClick={() => void pickFile(true)}>{agentT("选择脚本…", "Choose script…")}</Button>
+              )}
+            </div>
+          </Field>
+        ) : null}
+        <Field
+          label={agentT("自定义启动参数（可选）", "Custom launch arguments (optional)")}
+          hint={(() => {
+            const check = validateArgsText(draft.provider, draft.custom_args);
+            const preview = buildCommandPreview({
+              provider: draft.provider,
+              executable: draft.executable.trim() || DEFAULT_PROVIDER_COMMAND[draft.provider],
+              executable_args: draft.executable_arg.trim() ? [draft.executable_arg.trim()] : [],
+              custom_args: check.args,
+            });
+            return agentT("预览：", "Preview: ") + preview;
+          })()}
+        >
+          <div className="agents-cmd-args-row">
+            {draft.provider === "antigravity" ? (
+              <div className="agents-cmd-input-group">
+                <span
+                  className="agents-cmd-prefix mono"
+                  data-locked-prefix="acp"
+                  title={agentT("Antigravity 固定子命令（不可修改）", "Locked Antigravity subcommand")}
+                >
+                  acp
+                </span>
+                <input
+                  className="input mono agents-cmd-prefixed-input"
+                  aria-label={agentT("自定义启动参数", "Custom launch arguments")}
+                  {...text("custom_args")}
+                  placeholder={agentT("可选附加参数（例如 --agent default）", "Optional extra flags (e.g. --agent default)")}
+                />
+              </div>
+            ) : (
+              <input
+                className="input mono"
+                style={{ minWidth: 0, flex: 1 }}
+                aria-label={agentT("自定义启动参数", "Custom launch arguments")}
+                {...text("custom_args")}
+                placeholder={
+                  draft.provider === "codex"
+                    ? "-c model_reasoning_effort=xhigh"
+                    : draft.provider === "claude"
+                      ? "--effort high"
+                      : agentT("可选附加启动参数", "Optional extra CLI arguments")
+                }
+              />
             )}
+            <Button
+              small
+              variant="quiet"
+              onClick={() =>
+                setDraft((d) => ({
+                  ...d,
+                  executable: d.executable_arg.trim() ? d.executable : (remote ? "" : DEFAULT_PROVIDER_COMMAND[d.provider]),
+                  custom_args: "",
+                }))
+              }
+            >{agentT("重置", "Reset")}</Button>
           </div>
+          {(() => {
+            const check = validateArgsText(draft.provider, draft.custom_args);
+            if (draft.provider === "antigravity") {
+              return (
+                <span className="agents-cmd-hint">
+                  {agentT(
+                    "Antigravity 始终固定通过 agy acp 启动；重复的 acp 前缀会自动规范化，协议和隔离标志不允许覆盖。",
+                    'Antigravity always runs via "agy acp"; a duplicate "acp" prefix is normalized automatically and protocol/isolation flags are blocked.',
+                  )}
+                </span>
+              );
+            }
+            if (check.overrides.overridesPermission || check.overrides.overridesModel || check.overrides.overridesEffort) {
+              return (
+                <span className="agents-cmd-warn">
+                  {agentT(
+                    "这些自定义参数可能覆盖智能体的权限、模型或推理设置，CrossNode 将不会重复添加冲突的 CLI 标志。",
+                    "These custom arguments may override the Agent's permission, model, or reasoning settings; CrossNode will not add conflicting CLI flags.",
+                  )}
+                </span>
+              );
+            }
+            return null;
+          })()}
         </Field>
         <Field label={agentT("联网搜索", "Web search")}>
           <Select

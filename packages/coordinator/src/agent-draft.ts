@@ -1,6 +1,6 @@
 import os from 'node:os';
 import { z } from 'zod';
-import { agentProfileSchema } from '../../agent-host/src/profile.ts';
+import { agentProfileSchema, normalizeAgentProfile } from '../../agent-host/src/profile.ts';
 import type { AgentProfileRecord } from '../../agent-host/src/profile.ts';
 import { canonical, hash } from '../../p0-host/src/hash.ts';
 import { previewAgentProfile } from './agent-runtime.ts';
@@ -28,11 +28,13 @@ export type DraftAgentProfileInput = z.input<typeof draftAgentProfileSchema>;
 
 export function normalizeDraftAgentProfile(input: unknown) {
   const draft = draftAgentProfileSchema.parse(input);
-  return agentProfileSchema.parse({
-    ...draft,
-    id: draft.id ?? 'draft-agent-test',
-    name: draft.name ?? 'Unsaved Agent test',
-  });
+  return normalizeAgentProfile(
+    agentProfileSchema.parse({
+      ...draft,
+      id: draft.id ?? 'draft-agent-test',
+      name: draft.name ?? 'Unsaved Agent test',
+    }),
+  );
 }
 
 /** Resolves the same executable as a real session, without registering anything. */

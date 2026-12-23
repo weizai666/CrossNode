@@ -33,6 +33,24 @@ import { codexConfigurationScopeSnapshot, type CodexConfigurationEvidence } from
 import type { ModelCatalog } from './model-catalog.ts';
 import type { AgentAccount } from './agent-account-contracts.ts';
 import type { QuotaReaderResult } from './quota-reader-contract.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
+
+function resolveRuntimeExecutable(provider: Command['input']['provider'], executable: string): string {
+  if (!isBareCommandName(executable)) return executable;
+  const resolved = resolveLocalExecutablePathSync(executable, { provider });
+  if (!resolved.found) {
+    throw Object.assign(
+      new Error(
+        resolved.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID'
+          ? 'Antigravity must run using the official agy executable.'
+          : `Could not find "${executable}" on PATH.`,
+      ),
+      { code: resolved.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID' ? 'INVALID_CONFIG' : 'EXECUTABLE_UNAVAILABLE' },
+    );
+  }
+  return resolved.executable;
+}
 import type { NativeMcpStatusResult, NativeMcpReconnectResult, NativeMcpReloadResult } from '../../contracts/src/native-mcp.ts';
 import type { RuntimeMcpRequest } from './runtime-mcp-inbox.ts';
 import type {NativeMcpOAuthResult} from '../../contracts/src/native-mcp-oauth.ts';
@@ -578,8 +596,9 @@ async function create(
         write({ type: 'crossnode.runtime.dashboard', id: dashboardSessionId, update: fitted });
       }
     },
-    executable: input.executable,
+    executable: resolveRuntimeExecutable(input.provider, input.executable),
     executableArgs: input.executable_args,
+    customArgs: input.runtime?.custom_args,
     // ACP project hooks are outside the Host approval channel. Keep agy in the
     // owned runtime workspace; the selected project is accessible only by MCP.
     cwd: input.provider === 'antigravity' || (input.provider === 'grok' && (!input.native_controls || input.native_controls.permission_mode === 'crossnode_read_only' || input.native_controls.permission_mode === 'read_only')) ? bootstrap.runtime_directory :
@@ -970,8 +989,9 @@ function startPrewarm() {
         identify(before.startupIdentity);
         signal.throwIfAborted();
         starter = await prepareAntigravityRuntime({
-          executable: request.input.executable,
+          executable: resolveRuntimeExecutable('antigravity', request.input.executable),
           executableArgs: request.input.executable_args,
+          customArgs: request.input.runtime?.custom_args,
           cwd,
           env: environment,
           nativeConfig,
@@ -988,12 +1008,14 @@ function startPrewarm() {
           : nodeChildEnvironment();
         signal.throwIfAborted();
         if (provider === 'codex') {
+          const resolvedCodex = resolveRuntimeExecutable('codex', request.input.executable);
           const { prepareCodexRuntime } = await import('./codex.ts');
           starter = await prepareCodexRuntime({
-            respectSystemProxy: await respectSystemProxy(request.input.executable),
+            respectSystemProxy: await respectSystemProxy(resolvedCodex),
             onUnsafeStandby: () => { unsafeStandby=true; },
-            executable: request.input.executable,
+            executable: resolvedCodex,
             executableArgs: request.input.executable_args,
+            customArgs: request.input.runtime?.custom_args,
             cwd,
             model: request.input.model,
             reasoningEffort: request.input.runtime?.reasoning_effort,
@@ -1012,7 +1034,8 @@ function startPrewarm() {
             throw Object.assign(new Error('ZCode requires its own native configuration reference.'),{code:'INVALID_CONFIG'});
           const {prepareZcodeRuntime}=await import('./zcode-runtime.ts');
           starter = await prepareZcodeRuntime({
-            executable: request.input.executable, executableArgs: request.input.executable_args,
+            executable: resolveRuntimeExecutable('zcode', request.input.executable), executableArgs: request.input.executable_args,
+            customArgs: request.input.runtime?.custom_args,
             cwd, env:environment, nativeConfig, nativeControls:request.input.native_controls, signal, stderr,
           });
         } else if (provider === 'minimax') {
@@ -1022,8 +1045,9 @@ function startPrewarm() {
           }
           const { prepareMinimaxRuntime } = await import('./minimax-runtime.ts');
           starter = await prepareMinimaxRuntime({
-            executable: request.input.executable,
+            executable: resolveRuntimeExecutable('minimax', request.input.executable),
             executableArgs: request.input.executable_args,
+            customArgs: request.input.runtime?.custom_args,
             cwd,
             env: environment,
             nativeConfig,
@@ -1038,8 +1062,9 @@ function startPrewarm() {
           }
           const { preparePiRuntime } = await import('./pi-runtime.ts');
           starter = await preparePiRuntime({
-            executable: request.input.executable,
+            executable: resolveRuntimeExecutable('pi', request.input.executable),
             executableArgs: request.input.executable_args,
+            customArgs: request.input.runtime?.custom_args,
             cwd,
             env: environment,
             nativeConfig,
@@ -1054,8 +1079,9 @@ function startPrewarm() {
           }
           const { prepareGrokRuntime } = await import('./grok-runtime.ts');
           starter = await prepareGrokRuntime({
-            executable: request.input.executable,
+            executable: resolveRuntimeExecutable('grok', request.input.executable),
             executableArgs: request.input.executable_args,
+            customArgs: request.input.runtime?.custom_args,
             cwd,
             env: environment,
             nativeConfig,

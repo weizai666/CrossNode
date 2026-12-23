@@ -15,6 +15,8 @@ import { nativeUserInputBroker } from './native-user-input.ts';
 import { nativeElicitationBroker } from './native-elicitation.ts';
 import { nativeUserDialogBroker } from './native-user-dialog.ts';
 import { RuntimeBridgeGate } from './runtime-bridge-gate.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 const input = z
   .object({
     provider: z.literal('claude'),
@@ -73,8 +75,15 @@ const input = z
         onImageTransfer:activity=>emit({method:'crossnode/imageTransferProgress',params:activity}),
       });
     })():undefined;
+    const resolvedExecutable = isBareCommandName(input.executable)
+      ? (() => {
+          const found = resolveLocalExecutablePathSync(input.executable, { provider: 'claude' });
+          if (!found.found) throw Object.assign(new Error(`Could not find "${input.executable}" on PATH.`), { code: 'EXECUTABLE_UNAVAILABLE' });
+          return found.executable;
+        })()
+      : input.executable;
     runtime=await createClaudeRuntime({
-      executable:input.executable,executableArgs:input.executable_args,
+      executable:resolvedExecutable,executableArgs:input.executable_args,customArgs:input.runtime?.custom_args,
       cwd:input.native_controls?(input.native_cwd??path.dirname(input.mcp_config)):path.dirname(input.mcp_config),imageOutputDir:path.dirname(input.mcp_config),mcpConfig:gate?.mcpConfig??input.mcp_config,
       model:input.model,resume:input.resume,reasoningEffort:input.runtime?.reasoning_effort,
       webSearch:input.runtime?.web_search==='disabled'?'disabled':'live',

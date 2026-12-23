@@ -26,6 +26,8 @@ import { canonicalAgentTestResponse } from './agent-test-diagnostics.ts';
 import { classifyZcodeRpcError, classifyZcodeText } from './zcode-diagnostics.ts';
 import { classifyGrokRpcError, classifyGrokText } from './grok-diagnostics.ts';
 import { classifyPiRpcError, classifyPiText } from './pi-diagnostics.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 const markerName = 'agent-test-tools.log';
 const record = (v: unknown): v is Record<string, any> =>
@@ -239,11 +241,22 @@ async function testAgent(input: TestInput) {
   const mcpFile = path.join(directory, 'agent-test.mcp.json');
   try {
     output({ kind: 'agent_test.stage', stage: 'preparing' });
-    if (!input.profile.executable || !path.isAbsolute(input.profile.executable)) {
-      failure = 'INVALID_CONFIG';
+    let testExecutable = input.profile.executable;
+    if (testExecutable && isBareCommandName(testExecutable)) {
+      const found = resolveLocalExecutablePathSync(testExecutable, { provider: input.profile.provider });
+      if (!found.found) {
+        failure = found.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID' ? 'INVALID_CONFIG' : 'EXECUTABLE_UNAVAILABLE';
+        testExecutable = undefined;
+      } else {
+        testExecutable = found.executable;
+      }
+    }
+    if (!testExecutable || !path.isAbsolute(testExecutable)) {
+      failure ??= 'INVALID_CONFIG';
     } else {
-      const runtime = runtimeSettings(input.profile);
-      if (input.profile.provider === 'antigravity') {
+      const resolvedProfile = { ...input.profile, executable: testExecutable };
+      const runtime = runtimeSettings(resolvedProfile);
+      if (resolvedProfile.provider === 'antigravity') {
         const native = runtime.native_config;
         if (native && native.kind !== 'antigravity')
           throw Object.assign(new Error('Antigravity requires its own configuration.'), {
@@ -259,15 +272,15 @@ async function testAgent(input: TestInput) {
       }
       // Credential references are resolved by the actual target node/user.
       const environment = await nativeAgentEnvironment(
-        input.profile.provider,
+        resolvedProfile.provider,
         runtime,
         process.env,
-        input.profile.provider === 'dsh' ? dshNativeResolutionOptions(input.profile) : undefined,
+        resolvedProfile.provider === 'dsh' ? dshNativeResolutionOptions(resolvedProfile) : undefined,
       );
       abort.signal.throwIfAborted();
       await fs.writeFile(marker, '', { flag: 'wx', mode: 0o600 });
       const config =
-        input.profile.provider === 'claude'
+        resolvedProfile.provider === 'claude'
           ? { mcpServers: {} }
           : {
               mcpServers: {
@@ -284,21 +297,22 @@ async function testAgent(input: TestInput) {
         'Return only the exact value after CROSSNODE_CONNECTION_TEST_NONCE=, with no markup.\n' +
         'CROSSNODE_CONNECTION_TEST_NONCE=' +
         input.nonce;
-      if (input.profile.provider === 'claude') {
+      if (resolvedProfile.provider === 'claude') {
         const spec = claudeLaunchSpec({
           mcpConfig: mcpFile,
-          model: input.profile.model,
-          reasoningEffort: input.profile.reasoning_effort,
+          model: resolvedProfile.model,
+          reasoningEffort: resolvedProfile.reasoning_effort,
           webSearch: 'disabled',
           maxTurns: 1,
           connectionTest: true,
+          customArgs: resolvedProfile.custom_args,
         });
         let processError = false;
         let line = '';
         let eventBytes = 0;
         const decoder = new StringDecoder('utf8');
         const resolvedExecutable = await resolveAgentExecutableUpdate({ provider: 'claude',
-          executable: input.profile.executable!, executable_args: input.profile.executable_args });
+          executable: resolvedProfile.executable!, executable_args: resolvedProfile.executable_args });
         abort.signal.throwIfAborted();
         const launchArgs = [...input.profile.executable_args, ...spec.args];
         const claudeEnvironment = claudeArgsDisableUserSettings(launchArgs)
@@ -403,8 +417,9 @@ async function testAgent(input: TestInput) {
           },
         } as unknown as BridgeClient;
         const result = await runCodex({
-          executable: input.profile.executable,
-          executableArgs: input.profile.executable_args,
+          executable: resolvedProfile.executable,
+          executableArgs: resolvedProfile.executable_args,
+          customArgs: resolvedProfile.custom_args,
           cwd: directory,
           prompt,
           model: input.profile.model,
@@ -437,8 +452,9 @@ async function testAgent(input: TestInput) {
         // denied, model and thought level validated against what ACP advertises.
         const { createAntigravityRuntime } = await import('./antigravity-runtime.ts');
         const runtime = await createAntigravityRuntime({
-          executable: input.profile.executable,
-          executableArgs: input.profile.executable_args,
+          executable: resolvedProfile.executable,
+          executableArgs: resolvedProfile.executable_args,
+          customArgs: resolvedProfile.custom_args,
           cwd: directory,
           env: environment,
           nativeConfig: input.profile.native_config?.kind === 'antigravity' ? input.profile.native_config : undefined,
@@ -469,8 +485,9 @@ async function testAgent(input: TestInput) {
       } else if (input.profile.provider === 'minimax') {
         const { createMinimaxRuntime } = await import('./minimax-runtime.ts');
         const runtime = await createMinimaxRuntime({
-          executable: input.profile.executable,
-          executableArgs: input.profile.executable_args,
+          executable: resolvedProfile.executable,
+          executableArgs: resolvedProfile.executable_args,
+          customArgs: resolvedProfile.custom_args,
           cwd: directory,
           env: environment,
           nativeConfig: input.profile.native_config?.kind === 'minimax' ? input.profile.native_config : undefined,
@@ -510,8 +527,9 @@ async function testAgent(input: TestInput) {
       } else if (input.profile.provider === 'zcode') {
         const { createZcodeRuntime } = await import('./zcode-runtime.ts');
         const runtime = await createZcodeRuntime({
-          executable: input.profile.executable,
-          executableArgs: input.profile.executable_args,
+          executable: resolvedProfile.executable,
+          executableArgs: resolvedProfile.executable_args,
+          customArgs: resolvedProfile.custom_args,
           cwd: directory,
           env: environment,
           nativeConfig: input.profile.native_config?.kind === 'zcode' ? input.profile.native_config : undefined,
@@ -552,8 +570,9 @@ async function testAgent(input: TestInput) {
       } else if (input.profile.provider === 'grok') {
         const { createGrokRuntime } = await import('./grok-runtime.ts');
         const runtime = await createGrokRuntime({
-          executable: input.profile.executable,
-          executableArgs: input.profile.executable_args,
+          executable: resolvedProfile.executable,
+          executableArgs: resolvedProfile.executable_args,
+          customArgs: resolvedProfile.custom_args,
           cwd: directory,
           env: environment,
           nativeConfig: input.profile.native_config?.kind === 'grok' ? input.profile.native_config : undefined,
@@ -593,8 +612,9 @@ async function testAgent(input: TestInput) {
       } else if (input.profile.provider === 'pi') {
         const { createPiRuntime } = await import('./pi-runtime.ts');
         const runtime = await createPiRuntime({
-          executable: input.profile.executable,
-          executableArgs: input.profile.executable_args,
+          executable: resolvedProfile.executable,
+          executableArgs: resolvedProfile.executable_args,
+          customArgs: resolvedProfile.custom_args,
           cwd: directory,
           env: environment,
           nativeConfig: input.profile.native_config?.kind === 'pi' ? input.profile.native_config : undefined,
@@ -635,8 +655,9 @@ async function testAgent(input: TestInput) {
       } else if (input.profile.provider === 'dsh') {
         if (!input.profile.dsh) throw new Error('INVALID_CONFIG');
         const dshOptions = {
-          executable: input.profile.executable,
-          executableArgs: input.profile.executable_args,
+          executable: resolvedProfile.executable,
+          executableArgs: resolvedProfile.executable_args,
+          customArgs: resolvedProfile.custom_args,
           cwd: directory,
           model: input.profile.model,
           reasoningEffort: input.profile.reasoning_effort,

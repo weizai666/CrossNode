@@ -18,6 +18,11 @@ import { imageLimitsForProvider, validateNativeImageInputs } from './image-input
 import { OutputImageCollector } from './output-images.ts';
 import type { AgentImageInput } from './image-input.ts';
 import type { NativeConfig, SubagentPolicy } from './profile.ts';
+import {
+  detectCustomArgOverrides,
+  partitionCodexCustomArgs,
+  validateCustomArgs,
+} from './agent-custom-args.ts';
 import type { NativeControls, NativeApprovalHandler } from './native-controls.ts';
 import {prepareCodexPermissionsApproval, denyCodexPermissionsApproval} from './codex-permission-approval.ts';
 import { normalizeNativeQuestions, nativeAnswerValues, type NativeUserInputHandler } from './native-user-input.ts';
@@ -185,6 +190,7 @@ export interface CodexRuntimeOptions {
   initialMode?: 'default' | 'plan';
   executable: string;
   executableArgs?: string[];
+  customArgs?: string[];
   cwd: string;
   /** Coordinator-owned runtime directory where output image sidecars are staged. */
   imageOutputDir?: string;
@@ -366,18 +372,32 @@ async function bootCodexRuntime(
       );
   }
   options.signal?.throwIfAborted();
+  const checkedCustom = validateCustomArgs('codex', options.customArgs);
+  if (!checkedCustom.valid) {
+    throw Object.assign(new Error(checkedCustom.reason ?? 'Invalid Codex custom arguments.'), {
+      code: 'INVALID_CONFIG',
+    });
+  }
+  const customOverrides = detectCustomArgOverrides('codex', checkedCustom.normalized);
+  const { beforeAppServer, afterAppServer } = partitionCodexCustomArgs(checkedCustom.normalized);
   const args = [
     ...(spawnedExecutableArgs ?? []),
     ...nativeCodexArguments(options.nativeConfig),
+    ...beforeAppServer,
     'app-server',
     '--listen',
     'stdio://',
   ];
   let initialPermissions = codexPermissionPlan(options.nativeControls, options.initialMode);
-  if (options.respectSystemProxy) args.push('-c', 'features.respect_system_proxy=true');
+  if (options.respectSystemProxy && !customOverrides.codexConfigKeys.has('features.respect_system_proxy')) {
+    args.push('-c', 'features.respect_system_proxy=true');
+  }
   const overrides = codexConfigOverrides(options);
-  for (const [name, value] of Object.entries(overrides))
+  for (const [name, value] of Object.entries(overrides)) {
+    if (customOverrides.codexConfigKeys.has(name)) continue;
     args.push('-c', name + '=' + JSON.stringify(value));
+  }
+  if (afterAppServer.length) args.push(...afterAppServer);
   options.progress?.('starting_cli');
   if (prewarmSchema) {
     void readCodexAppServerSchema({

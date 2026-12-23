@@ -12,6 +12,7 @@ import {claudeContextSummary, isClaudeSyntheticModel, type ClaudeContextReading}
 import {claudeDisallowedToolsForOptions} from './swarm-controls.ts';
 import type {SubagentPolicy} from './profile.ts';
 import {SUBAGENT_POLICY_OFF_DENY_REASON, normalizeSubagentPolicy} from './subagent-policy.ts';
+import {detectCustomArgOverrides, validateCustomArgs} from './agent-custom-args.ts';
 
 export type ClaudeSdkPrewarm = typeof prewarm;
 const error=(code:string,message:string)=>Object.assign(new Error(message),{code});
@@ -60,12 +61,43 @@ export async function prepareClaudeSdkRuntime(options:ClaudeRuntimeOptions,
         webSearch: options.webSearch,
         swarm: options.swarm,
       });
+      const checkedCustom=validateCustomArgs('claude',options.customArgs);
+      if(!checkedCustom.valid)throw error('INVALID_CONFIG',checkedCustom.reason??'Invalid Claude Code custom arguments.');
+      const customArgs=checkedCustom.normalized;
+      const customOverrides=detectCustomArgOverrides('claude',customArgs);
+      const customHasPermissionMode=customArgs.some(arg=>/^--permission-mode(?:=|$)/.test(arg));
+      const customHasSkipPermissions=customArgs.some(arg=>/^--(?:dangerously-skip-permissions|allow-dangerously-skip-permissions)(?:=|$)/.test(arg));
+      const filterConflictingSdkArgs=(sdkArgs:readonly string[])=>{
+        if(!customArgs.length)return [...sdkArgs];
+        const out:string[]=[];
+        for(let i=0;i<sdkArgs.length;i++){
+          const arg=sdkArgs[i]!;
+          if(customOverrides.overridesModel&&(arg==='--model'||arg.startsWith('--model='))){
+            if(arg==='--model')i++;
+            continue;
+          }
+          if(customOverrides.overridesEffort&&(arg==='--effort'||arg.startsWith('--effort='))){
+            if(arg==='--effort')i++;
+            continue;
+          }
+          if(customHasPermissionMode&&(arg==='--permission-mode'||arg.startsWith('--permission-mode='))){
+            if(arg==='--permission-mode')i++;
+            continue;
+          }
+          if(customHasSkipPermissions&&(arg==='--allow-dangerously-skip-permissions'||arg==='--dangerously-skip-permissions')){
+            continue;
+          }
+          out.push(arg);
+        }
+        return [...out,...customArgs];
+      };
       const sdkOptions:Options={
         cwd:directory,pathToClaudeCodeExecutable:launch.executable,env:launch.env,
         abortController:transport.controller,settingSources,
         permissionMode:claudePermissionMode(options.nativeControls),
         allowDangerouslySkipPermissions:spec.args.includes('--allow-dangerously-skip-permissions'),
-        model:options.model,effort:options.reasoningEffort as Options['effort'],
+        model:customOverrides.overridesModel?undefined:options.model,
+        effort:customOverrides.overridesEffort?undefined:(options.reasoningEffort as Options['effort']),
         strictMcpConfig:true,mcpServers:mcp.mcpServers,includePartialMessages:true,
         systemPrompt:{type:'preset',preset:'claude_code',append},
         ...(options.swarm?{allowedTools:['mcp__crossnode__*']}:{}),
@@ -99,7 +131,7 @@ export async function prepareClaudeSdkRuntime(options:ClaudeRuntimeOptions,
         } satisfies Pick<Options,'supportedDialogKinds'|'onUserDialog'> : {}),
         stderr:data=>transport!.stderr.write(data),
         spawnClaudeCodeProcess:input=>{
-          const child=spawn(input.command,[...(options.executableArgs??[]),...input.args],{
+          const child=spawn(input.command,[...(options.executableArgs??[]),...filterConflictingSdkArgs(input.args)],{
             cwd:input.cwd,env:input.env,signal:input.signal,stdio:['pipe','pipe','pipe'],windowsHide:true,shell:false,
             detached:process.platform!=='win32'});
           transport!.nativeChild=child;

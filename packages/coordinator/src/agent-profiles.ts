@@ -7,6 +7,7 @@ import {
   agentProfileSchema,
   agentProfileUpdateSchema,
   agentProfileArchiveSchema,
+  normalizeAgentProfile,
 } from '../../agent-host/src/profile.ts';
 import type { AgentProfile, AgentProfileRecord } from '../../agent-host/src/profile.ts';
 import { agentConnectionIdentity } from './agent-identity.ts';
@@ -86,7 +87,7 @@ export class AgentProfiles {
   }
 
   create(input: unknown, initialize?: (profile: AgentProfileRecord) => void): AgentProfileRecord {
-    const profile = agentProfileSchema.parse(input);
+    const profile = normalizeAgentProfile(agentProfileSchema.parse(input));
     return this.transaction(() => {
       if (this.db.prepare('SELECT 1 FROM agent_profiles WHERE id=?').get(profile.id))
         fail('VERSION_CONFLICT', 'Agent profile ID already exists, including archived profiles.');
@@ -130,7 +131,7 @@ export class AgentProfiles {
       'SELECT config_json,archived_at FROM agent_profile_revisions WHERE profile_id=? AND revision=?',
     ).get(current.id, expectedRevision);
     if (!row || row.archived_at !== null) return false;
-    const { name: _previousName, ...previous } = agentProfileSchema.parse(JSON.parse(String(row.config_json)));
+    const { name: _previousName, ...previous } = normalizeAgentProfile(agentProfileSchema.parse(JSON.parse(String(row.config_json))));
     const { name: _name, revision: _revision, created_at: _created, updated_at: _updated,
       archived_at: _archived, ...execution } = current;
     return canonical(withoutDshConfigurationPins(previous)) === canonical(withoutDshConfigurationPins(execution));
@@ -145,7 +146,7 @@ export class AgentProfiles {
     return this.db.prepare(
       'SELECT revision,config_json FROM agent_profile_revisions WHERE profile_id=? AND archived_at IS NULL ORDER BY revision DESC',
     ).all(current.id).filter(row => {
-      const { name: _oldName, ...previous } = agentProfileSchema.parse(JSON.parse(String(row.config_json)));
+      const { name: _oldName, ...previous } = normalizeAgentProfile(agentProfileSchema.parse(JSON.parse(String(row.config_json))));
       return canonical(withoutDshConfigurationPins(previous)) === expected;
     }).map(row => Number(row.revision));
   }
@@ -164,7 +165,7 @@ export class AgentProfiles {
 
   /** Active connections only; archived identities and their evidence remain untouched. */
   findEquivalent(input: unknown, excludeId?: string): AgentProfileRecord | null {
-    const profile = agentProfileSchema.parse(input);
+    const profile = normalizeAgentProfile(agentProfileSchema.parse(input));
     const identity = agentConnectionIdentity(profile, this.identityContext);
     if (!identity) return null;
     return this.list().find(candidate => candidate.id !== excludeId &&
@@ -173,11 +174,12 @@ export class AgentProfiles {
   }
 
   update(profileId: string, expectedRevision: number, input: unknown): AgentProfileRecord {
-    const { profile } = agentProfileUpdateSchema.parse({
+    const parsed = agentProfileUpdateSchema.parse({
       id: profileId,
       expected_revision: expectedRevision,
       profile: input,
     });
+    const profile = normalizeAgentProfile(parsed.profile);
     return this.transaction(() => {
       const current = this.get(profileId);
       this.assertRevision(current, expectedRevision);
@@ -261,7 +263,7 @@ export class AgentProfiles {
   }
 
   private readRow(row: Record<string, unknown>): AgentProfileRecord {
-    const profile: AgentProfile = agentProfileSchema.parse(JSON.parse(String(row.config_json)));
+    const profile: AgentProfile = normalizeAgentProfile(agentProfileSchema.parse(JSON.parse(String(row.config_json))));
     return {
       ...profile,
       revision: Number(row.revision),

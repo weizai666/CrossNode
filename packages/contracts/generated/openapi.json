@@ -16016,6 +16016,16 @@
                   "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                 }
               },
+              "custom_args": {
+                "maxItems": 64,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 2048,
+                  "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                }
+              },
               "model": {
                 "type": "string",
                 "minLength": 1,
@@ -16620,6 +16630,16 @@
                       "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                     }
                   },
+                  "custom_args": {
+                    "maxItems": 64,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048,
+                      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                    }
+                  },
                   "model": {
                     "type": "string",
                     "minLength": 1,
@@ -17007,6 +17027,16 @@
                       "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                     }
                   },
+                  "custom_args": {
+                    "maxItems": 64,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048,
+                      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                    }
+                  },
                   "model": {
                     "type": "string",
                     "minLength": 1,
@@ -17381,6 +17411,16 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 4096,
+                      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                    }
+                  },
+                  "custom_args": {
+                    "maxItems": 64,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048,
                       "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                     }
                   },
@@ -17763,6 +17803,16 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 4096,
+                      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                    }
+                  },
+                  "custom_args": {
+                    "maxItems": 64,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048,
                       "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                     }
                   },
@@ -18220,6 +18270,16 @@
                       "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                     }
                   },
+                  "custom_args": {
+                    "maxItems": 64,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048,
+                      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                    }
+                  },
                   "model": {
                     "type": "string",
                     "minLength": 1,
@@ -18651,6 +18711,16 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 4096,
+                      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                    }
+                  },
+                  "custom_args": {
+                    "maxItems": 64,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048,
                       "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                     }
                   },
@@ -19435,6 +19505,16 @@
                       "type": "string",
                       "minLength": 1,
                       "maxLength": 4096,
+                      "pattern": "^[^\\x00-\\x1f\\x7f]+$"
+                    }
+                  },
+                  "custom_args": {
+                    "maxItems": 64,
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 2048,
                       "pattern": "^[^\\x00-\\x1f\\x7f]+$"
                     }
                   },

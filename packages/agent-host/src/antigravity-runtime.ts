@@ -42,6 +42,12 @@ import {
   type AntigravitySubagentWaitOutcome,
 } from './antigravity-subagents.ts';
 import { defaultAntigravityAppDataDir, type AntigravitySubagentPolicy } from './profile.ts';
+import {
+  isBareCommandName,
+  isValidAntigravityExecutable,
+  validateCustomArgs,
+} from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 import type { SeededSubagent } from '../../contracts/src/native-subagents.ts';
 import {
   ANTIGRAVITY_ALLOWED_INTERACTIVE_WORKFLOW_COMMANDS,
@@ -251,6 +257,7 @@ export interface AntigravityMcpServer {
 export interface AntigravityRuntimeOptions {
   executable: string;
   executableArgs?: string[];
+  customArgs?: string[];
   cwd: string;
   imageOutputDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -937,8 +944,36 @@ function validateAntigravitySessionOptions(options: AntigravityRuntimeOptions): 
 }
 
 function assertValidAntigravityExecutableArgs(executableArgs?: string[]): void {
-  if ((executableArgs ?? []).some(value => /^--(?:dangerously-skip-permissions|gemini-dir|app-data-dir|include-default-customizations|config|permission|mode)(?:=|$)/.test(value)))
+  if ((executableArgs ?? []).some(value => /^--(?:dangerously-skip-permissions|gemini[-_]dir|app[-_]data[-_]dir|include[-_]default[-_]customizations|disable[-_]telemetry|config|permission|mode)(?:=|$)/.test(value)))
     throw error('INVALID_CONFIG', 'Antigravity runtime policy cannot be overridden by executable arguments.');
+}
+
+function resolveAndValidateAntigravityLaunch(options: Pick<AntigravityRuntimeOptions, 'executable' | 'executableArgs' | 'customArgs'>): {
+  executable: string;
+  customArgs: string[];
+} {
+  let executable = options.executable;
+  if (isBareCommandName(executable)) {
+    const found = resolveLocalExecutablePathSync(executable, { provider: 'antigravity' });
+    if (!found.found) {
+      throw error(
+        found.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID' ? 'INVALID_CONFIG' : 'EXECUTABLE_UNAVAILABLE',
+        found.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID'
+          ? 'Antigravity must run using the official agy executable.'
+          : `Could not find "${executable}" on PATH.`,
+      );
+    }
+    executable = found.executable;
+  }
+  if (!isValidAntigravityExecutable(executable, options.executableArgs)) {
+    throw error('INVALID_CONFIG', 'Antigravity must run using the official agy executable.');
+  }
+  assertValidAntigravityExecutableArgs(options.executableArgs);
+  const checkedCustom = validateCustomArgs('antigravity', options.customArgs);
+  if (!checkedCustom.valid) {
+    throw error('INVALID_CONFIG', checkedCustom.reason ?? 'Invalid Antigravity custom arguments.');
+  }
+  return { executable, customArgs: checkedCustom.normalized };
 }
 
 async function startAntigravityProcess(
@@ -956,11 +991,27 @@ async function startAntigravityProcess(
 }> {
   let options: AntigravityRuntimeOptions = initialOptions;
   const { policy, environment } = precomputed;
+  const validatedLaunch = resolveAndValidateAntigravityLaunch(options);
   options.progress?.('starting_cli');
   const startedAt = Date.now();
   const logDirectory = path.join(policy.geminiDir, policy.appDataDir, 'log');
-  const child = spawn(options.executable, [...(options.executableArgs ?? []), 'acp', '--gemini-dir', policy.geminiDir,
-    '--app-data-dir', policy.appDataDir, '--include-default-customizations=false', '--disable-telemetry'], {
+  const prefixArgs = options.executableArgs ?? [];
+  const spawnArgs = [
+    ...prefixArgs,
+    'acp',
+    '--gemini-dir',
+    policy.geminiDir,
+    '--app-data-dir',
+    policy.appDataDir,
+    '--include-default-customizations=false',
+    '--disable-telemetry',
+    ...validatedLaunch.customArgs,
+  ];
+  // Final spawn invariant: Antigravity must always launch via `agy acp ...`.
+  if (spawnArgs[prefixArgs.length] !== 'acp') {
+    throw error('INVALID_CONFIG', 'Antigravity runtime must launch with the "acp" subcommand.');
+  }
+  const child = spawn(validatedLaunch.executable, spawnArgs, {
     cwd: options.cwd, env: environment, shell: false, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,
   });
   const killChild = () => {
@@ -2674,9 +2725,9 @@ async function startAntigravityProcess(
 /** Prewarm an ACP v1 `agy` process up through `initialize`, stopping before `session/new|load|fork`. */
 export async function prepareAntigravityRuntime(options: AntigravityRuntimeOptions): Promise<PreparedAntigravityRuntime> {
   options.signal?.throwIfAborted();
+  resolveAndValidateAntigravityLaunch(options);
   const policy = options.preparedPolicy ?? await prepareAntigravityCrossnodePolicy(options);
   const environment = await prepareAntigravityChildEnvironment(options.cwd, options.env ?? process.env, {}, { policy });
-  assertValidAntigravityExecutableArgs(options.executableArgs);
   options.signal?.throwIfAborted();
   const core = await startAntigravityProcess(options, {
     policy,
@@ -2698,6 +2749,7 @@ export async function prepareAntigravityRuntime(options: AntigravityRuntimeOptio
 export async function createAntigravityRuntime(options: AntigravityRuntimeOptions): Promise<AntigravityRuntime> {
   options.signal?.throwIfAborted();
   validateAntigravitySessionOptions(options);
+  resolveAndValidateAntigravityLaunch(options);
   const [mcpServers, policy] = await Promise.all([
     servers(options),
     options.preparedPolicy ? Promise.resolve(options.preparedPolicy) : prepareAntigravityCrossnodePolicy(options),
@@ -2712,7 +2764,6 @@ export async function createAntigravityRuntime(options: AntigravityRuntimeOption
     prepareAntigravityChildEnvironment(options.cwd, options.env ?? process.env, {}, { policy }),
     prepareAntigravityCrossnodeHook(options.cwd, ownedServerNames, hookOptions(options, policy)),
   ]);
-  assertValidAntigravityExecutableArgs(options.executableArgs);
   options.signal?.throwIfAborted();
   const core = await startAntigravityProcess(options, {
     policy,

@@ -28,6 +28,7 @@ import type { NativeUserDialogHandler } from './native-user-dialog.ts';
 import { nativeAnswerValues, type NativeUserInputHandler } from './native-user-input.ts';
 import { terminateOwned } from './owned-process.ts';
 import { classifyPiRpcError, classifyPiText } from './pi-diagnostics.ts';
+import { validateCustomArgs } from './agent-custom-args.ts';
 import {
   piAgentDirectory,
   resolvePiLaunchExecutable,
@@ -115,6 +116,7 @@ export type PiMcpServerConfig =
 export interface PiRuntimeOptions {
   executable: string;
   executableArgs?: string[];
+  customArgs?: string[];
   cwd: string;
   imageOutputDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -590,6 +592,10 @@ export async function preparePiRuntime(options: PiRuntimeOptions) {
     CROSSNODE_PI_EXT_CONFIG: policyPath,
   };
 
+  const checkedCustom = validateCustomArgs('pi', options.customArgs);
+  if (!checkedCustom.valid) {
+    throw makeError('INVALID_CONFIG', checkedCustom.reason ?? 'Invalid Pi custom arguments.');
+  }
   const rpcArgs: string[] = [
     ...launch.executableArgs,
     '--mode',
@@ -624,6 +630,9 @@ export async function preparePiRuntime(options: PiRuntimeOptions) {
           : ['mcp__crossnode__*'];
       rpcArgs.push('--tools', allowedToolPatterns.join(','));
     }
+  }
+  if (checkedCustom.normalized.length) {
+    rpcArgs.push(...checkedCustom.normalized);
   }
 
   options.signal?.throwIfAborted();

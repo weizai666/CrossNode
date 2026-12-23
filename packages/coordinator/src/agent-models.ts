@@ -11,6 +11,8 @@ import {
 import type { CatalogProfile, ModelCatalog } from '../../agent-host/src/model-catalog.ts';
 import { shellQuote, type Nodes } from './nodes.ts';
 import { CrossnodeError, fail } from '../../contracts/src/index.ts';
+import { isBareCommandName } from '../../agent-host/src/agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from '../../agent-host/src/executable-path.ts';
 import { hash, canonical } from '../../p0-host/src/hash.ts';
 import { ModelCatalogCache } from './model-catalog-cache.ts';
 import { readRemoteModelCatalog } from './remote-model-reader.ts';
@@ -328,7 +330,12 @@ export async function openAgentLogin(input: unknown) {
   if (profile.node_id !== 'local')
     fail('AGENT_PLATFORM_UNSUPPORTED', 'Antigravity CLI sign-in runs on this computer only.');
   try {
-    return await openAntigravityLogin(profile.executable);
+    let targetExecutable = profile.executable;
+    if (targetExecutable && isBareCommandName(targetExecutable)) {
+      const found = resolveLocalExecutablePathSync(targetExecutable, { provider: 'antigravity' });
+      if (found.found) targetExecutable = found.executable;
+    }
+    return await openAntigravityLogin(targetExecutable);
   } catch (error) {
     const code = (error as { code?: unknown }).code;
     fail(typeof code === 'string' && /^[A-Z0-9_]{1,100}$/.test(code) ? code : 'LAUNCH_FAILED',

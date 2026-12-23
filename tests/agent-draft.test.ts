@@ -153,10 +153,10 @@ test('An explicit executable wins, but missing local or inherited paths remain i
   assert.throws(
     () =>
       prepareDraftAgentProfile(
-        { node_id: 'local', provider: 'claude', executable: 'claude' },
+        { node_id: 'local', provider: 'claude', executable: 'definitely-missing-claude-cli-xyz' },
         f.nodes,
       ),
-    { code: 'INVALID_CONFIG' },
+    { code: 'EXECUTABLE_UNAVAILABLE' },
   );
   f.nodes.register({ ...f.node, id: 'without-codex', remote_codex: undefined });
   assert.throws(

@@ -1,8 +1,24 @@
 import { z } from 'zod';
 import { id } from '../../contracts/src/index.ts';
 import { modelIdentifierSchema } from '../../contracts/src/model-identifier.ts';
+import {
+  isValidAntigravityExecutable,
+  MAX_CUSTOM_ARG_LENGTH,
+  MAX_CUSTOM_ARGS,
+  normalizeCustomArgsForProvider,
+  validateCustomArgs,
+} from './agent-custom-args.ts';
 
-export const agentProviderSchema = z.enum(['claude', 'codex', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok', 'pi']);
+export const agentProviderSchema = z.enum([
+  'claude',
+  'codex',
+  'dsh',
+  'antigravity',
+  'minimax',
+  'zcode',
+  'grok',
+  'pi',
+]);
 export type AgentProvider = z.infer<typeof agentProviderSchema>;
 export const subagentPolicySchema = z.enum(['off', 'balanced', 'aggressive']);
 export type SubagentPolicy = z.infer<typeof subagentPolicySchema>;
@@ -24,6 +40,12 @@ const executableSchema = cleanText.refine(
 );
 const modelSchema = modelIdentifierSchema;
 const effortSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/);
+export const customArgSchema = z
+  .string()
+  .min(1)
+  .max(MAX_CUSTOM_ARG_LENGTH)
+  .regex(/^[^\x00-\x1f\x7f]+$/, 'Custom arguments cannot contain control characters or newlines.');
+export const customArgsSchema = z.array(customArgSchema).max(MAX_CUSTOM_ARGS);
 
 // References are resolved on the chosen node. Values never enter profile storage.
 export const environmentKeySchema = z
@@ -77,31 +99,41 @@ export const nativeConfigSchema = z.discriminatedUnion('kind', [
       message: 'Select a Codex home or native profile explicitly.',
     }),
   z.object({ kind: z.literal('claude'), config_dir: absolutePath }).strict(),
-  z.object({
-    kind: z.literal('antigravity'),
-    gemini_dir: absolutePath.optional(),
-    // Native CLI accepts an app namespace, not an absolute filesystem path.
-    app_data_dir: configurationName.optional(),
-  }).strict(),
-  z.object({
-    kind: z.literal('minimax'),
-    data_dir: absolutePath.optional(),
-    profile: configurationName.optional(),
-  }).strict(),
-  z.object({
-    kind: z.literal('zcode'),
-    data_dir: absolutePath.optional(),
-    profile: configurationName.optional(),
-  }).strict(),
-  z.object({
-    kind: z.literal('grok'),
-    grok_home: absolutePath.optional(),
-  }).strict(),
-  z.object({
-    kind: z.literal('pi'),
-    agent_dir: absolutePath.optional(),
-    session_dir: absolutePath.optional(),
-  }).strict(),
+  z
+    .object({
+      kind: z.literal('antigravity'),
+      gemini_dir: absolutePath.optional(),
+      // Native CLI accepts an app namespace, not an absolute filesystem path.
+      app_data_dir: configurationName.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('minimax'),
+      data_dir: absolutePath.optional(),
+      profile: configurationName.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('zcode'),
+      data_dir: absolutePath.optional(),
+      profile: configurationName.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('grok'),
+      grok_home: absolutePath.optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal('pi'),
+      agent_dir: absolutePath.optional(),
+      session_dir: absolutePath.optional(),
+    })
+    .strict(),
   z
     .object({
       kind: z.literal('dsh'),
@@ -139,6 +171,7 @@ export const agentProfileSchema = z
       .array(absolutePath.refine((value) => /\.(?:js|mjs|cjs)$/i.test(value)))
       .max(1)
       .default([]),
+    custom_args: customArgsSchema.optional(),
     model: modelSchema.optional(),
     model_provider: configurationName.optional(),
     reasoning_effort: effortSchema.optional(),
@@ -197,6 +230,12 @@ export const agentProfileSchema = z
         message: 'DSH settings are only valid for DeepseekHarness.',
       });
     if (profile.provider === 'antigravity') {
+      if (!isValidAntigravityExecutable(profile.executable, profile.executable_args))
+        context.addIssue({
+          code: 'custom',
+          path: ['executable'],
+          message: 'Antigravity must run using the official agy executable.',
+        });
       if (profile.web_search === 'cached')
         context.addIssue({
           code: 'custom',
@@ -205,6 +244,16 @@ export const agentProfileSchema = z
         });
       // reasoning_effort maps to ACP `thought_level`; the runtime accepts it only
       // when the selected model advertises that value.
+    }
+    if (profile.custom_args !== undefined) {
+      const checked = validateCustomArgs(profile.provider, profile.custom_args);
+      if (!checked.valid) {
+        context.addIssue({
+          code: 'custom',
+          path: ['custom_args'],
+          message: checked.reason ?? 'Invalid custom arguments for this Agent provider.',
+        });
+      }
     }
     if (profile.provider === 'minimax') {
       if (profile.web_search !== 'disabled')
@@ -242,7 +291,8 @@ export const agentProfileSchema = z
           context.addIssue({
             code: 'custom',
             path: ['environment_keys', index],
-            message: 'Configure Pi agent_dir and session_dir via native_config instead of environment_keys.',
+            message:
+              'Configure Pi agent_dir and session_dir via native_config instead of environment_keys.',
           });
         }
       }
@@ -277,6 +327,20 @@ export const agentProfileSchema = z
 
 export type AgentProfile = z.infer<typeof agentProfileSchema>;
 export type AgentProfileInput = z.input<typeof agentProfileSchema>;
+
+/** Normalize custom_args (deduplicating Antigravity leading `acp` and omitting empty arrays). */
+export function normalizeAgentProfile<T extends Pick<AgentProfile, 'provider' | 'custom_args'>>(
+  profile: T,
+): T {
+  if (profile.custom_args === undefined) return profile;
+  const normalized = normalizeCustomArgsForProvider(profile.provider, profile.custom_args);
+  if (normalized.length === 0) {
+    const copy = { ...profile };
+    delete copy.custom_args;
+    return copy;
+  }
+  return { ...profile, custom_args: normalized };
+}
 
 export const agentProfileUpdateSchema = z
   .object({

@@ -895,12 +895,13 @@ test('Antigravity 3-tier subagent policy enforces live hook guardrails, splits s
   const db = new DatabaseSync(':memory:');
   const nodes = new Nodes(db);
   t.after(() => { nodes.close(); db.close(); });
+  const agyBinary = process.platform === 'win32' ? 'C:\\Antigravity\\agy.exe' : '/usr/local/bin/agy';
   const baseProfile = {
     id: 'agy-1',
     name: 'Antigravity',
     node_id: 'local',
     provider: 'antigravity' as const,
-    executable: process.execPath,
+    executable: agyBinary,
   };
   const meta = {
     revision: 1,
@@ -1054,12 +1055,13 @@ test('Antigravity web_search hot-switches live via policy file, fails closed whe
     updated_at: '2026-12-20T00:00:00Z',
     archived_at: null,
   };
+  const agyExecutable = process.platform === 'win32' ? 'C:\\Antigravity\\agy.exe' : '/usr/local/bin/agy';
   const agyOff = previewAgentProfile(
-    { ...agentProfileSchema.parse({ id: 'agy-ws', name: 'Antigravity', node_id: 'local', provider: 'antigravity', executable: process.execPath, web_search: 'disabled' }), ...meta },
+    { ...agentProfileSchema.parse({ id: 'agy-ws', name: 'Antigravity', node_id: 'local', provider: 'antigravity', executable: agyExecutable, web_search: 'disabled' }), ...meta },
     nodes,
   );
   const agyLive = previewAgentProfile(
-    { ...agentProfileSchema.parse({ id: 'agy-ws', name: 'Antigravity', node_id: 'local', provider: 'antigravity', executable: process.execPath, web_search: 'live' }), ...meta },
+    { ...agentProfileSchema.parse({ id: 'agy-ws', name: 'Antigravity', node_id: 'local', provider: 'antigravity', executable: agyExecutable, web_search: 'live' }), ...meta },
     nodes,
   );
   assert.notEqual(agyOff.runtime_hash, agyLive.runtime_hash);

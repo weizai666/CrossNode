@@ -9,6 +9,8 @@ import { minimaxDataDirectory } from '../../agent-host/src/minimax-account.ts';
 import { zcodeDataDirectory } from '../../agent-host/src/zcode-account.ts';
 import { grokHomeDirectory } from '../../agent-host/src/grok-account.ts';
 import { piAgentDirectory } from '../../agent-host/src/pi-runtime.ts';
+import { isBareCommandName, normalizeCustomArgsForProvider } from '../../agent-host/src/agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from '../../agent-host/src/executable-path.ts';
 
 export type AgentIdentityContext = {
   executable?: (profile: AgentProfile) => string | undefined;
@@ -19,9 +21,15 @@ export function agentConnectionIdentity(profile: AgentProfile, context: AgentIde
   const local = profile.node_id === 'local';
   // Compare the same effective executable used by launches after a managed update.
   // The resolver preserves existing, ambiguous, remote and custom paths; stored profiles stay unchanged.
-  const executable = resolveAgentExecutable(profile) ?? context.executable?.(profile);
+  const rawExecutable = resolveAgentExecutable(profile) ?? context.executable?.(profile);
+  const resolvedBare =
+    local && rawExecutable && isBareCommandName(rawExecutable)
+      ? resolveLocalExecutablePathSync(rawExecutable, { provider: profile.provider })
+      : null;
+  const executable = resolvedBare?.found ? resolvedBare.executable : rawExecutable;
+  const isRemoteBare = !local && !!executable && isBareCommandName(executable);
   // A draft with an unresolved command is not enough evidence to merge two Agents.
-  if (!executable || !(path.isAbsolute(executable) || /^[A-Za-z]:[\\/]/.test(executable)))
+  if (!executable || (!isRemoteBare && !(path.isAbsolute(executable) || /^[A-Za-z]:[\\/]/.test(executable))))
     return null;
   const windows = /^[A-Za-z]:[\\/]/.test(executable) || (local && process.platform === 'win32');
   const flavor = windows ? path.win32 : path.posix;
@@ -130,11 +138,11 @@ export function agentConnectionIdentity(profile: AgentProfile, context: AgentIde
           }
         : { kind: 'dsh', provider: profile.dsh?.provider ?? 'deepseek-official' };
   }
-  const normalizedExecutable = location(executable);
+  const normalizedExecutable = isRemoteBare ? (windows ? executable.toLowerCase() : executable) : location(executable);
   // Managed Claude Code version paths and their stable launcher identify the
   // same installation, matching runtime-compatibility and agent-account.
   const managedClaude =
-    profile.provider === 'claude' && !profile.executable_args.length
+    profile.provider === 'claude' && !profile.executable_args.length && !isRemoteBare
       ? managedAgentInstallation('claude', normalizedExecutable)
       : undefined;
   const canonicalExecutable = managedClaude
@@ -142,11 +150,13 @@ export function agentConnectionIdentity(profile: AgentProfile, context: AgentIde
       ? managedClaude.stableExecutable.toLowerCase()
       : managedClaude.stableExecutable
     : normalizedExecutable;
+  const customArgs = normalizeCustomArgsForProvider(profile.provider, profile.custom_args);
   return canonical({
     node_id: profile.node_id,
     provider: profile.provider,
     executable: canonicalExecutable,
     executable_args: profile.executable_args.map(location),
+    ...(customArgs.length ? { custom_args: customArgs } : {}),
     authentication: auth,
     environment_keys: profile.environment_keys
       .map((key) => (windows ? key.toUpperCase() : key))

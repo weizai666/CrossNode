@@ -16,6 +16,8 @@ import {
   antigravityAdvertisedCommandSchema,
   type AntigravityAdvertisedCommand,
 } from './antigravity-slash-commands.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 export const catalogProfileSchema = z
   .object({
@@ -361,6 +363,12 @@ export async function readLocalModelCatalog(
     );
   }
   if (!profile.executable) return emptyModelCatalog(profile.provider, 'EXECUTABLE_REQUIRED');
+  let resolvedExecutable = profile.executable;
+  if (isBareCommandName(resolvedExecutable)) {
+    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: profile.provider });
+    if (!found.found) return emptyModelCatalog(profile.provider, 'EXECUTABLE_UNAVAILABLE');
+    resolvedExecutable = found.executable;
+  }
   if (profile.native_config && profile.native_config.kind !== profile.provider)
     return emptyModelCatalog(profile.provider, 'NATIVE_CONFIG_INVALID');
   if (profile.provider === 'dsh' && profile.native_config?.kind === 'dsh') {
@@ -420,7 +428,7 @@ export async function readLocalModelCatalog(
     profile.provider === 'claude' ? await mergeClaudeSettingsSafeEnvFromDisk(env) : env;
   const yaml = profile.provider === 'dsh' ? await import('yaml') : undefined;
   return new Promise((resolve) => {
-    const child = spawn(profile.executable!, args, {
+    const child = spawn(resolvedExecutable, args, {
       env: effectiveEnv,
       cwd: os.tmpdir(),
       shell: false,

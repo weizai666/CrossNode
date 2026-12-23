@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process';
 import { acpSelectChoices } from './acp-config-options.ts';
+import { isBareCommandName, isValidAntigravityExecutable } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -195,6 +197,19 @@ export async function readAntigravityModelCatalog(
   const executableArgs = profile.executable_args ?? [];
   if (executableArgs.some(arg => BLOCKED_ARG_PATTERN.test(arg)))
     return emptyModelCatalog('antigravity', 'NATIVE_CONFIG_INVALID');
+  let resolvedExecutable = profile.executable;
+  if (isBareCommandName(resolvedExecutable)) {
+    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: 'antigravity' });
+    if (!found.found) {
+      return emptyModelCatalog(
+        'antigravity',
+        found.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID' ? 'NATIVE_CONFIG_INVALID' : 'EXECUTABLE_UNAVAILABLE',
+      );
+    }
+    resolvedExecutable = found.executable;
+  }
+  if (!isValidAntigravityExecutable(resolvedExecutable, executableArgs))
+    return emptyModelCatalog('antigravity', 'NATIVE_CONFIG_INVALID');
 
   let tempRoot: string | undefined;
   try {
@@ -209,7 +224,7 @@ export async function readAntigravityModelCatalog(
       : (probeSignal: AbortSignal) => probeAntigravityService(5000, undefined, probeSignal));
     signal?.throwIfAborted();
     const startedAt = Date.now();
-    const child = spawn(profile.executable, [...executableArgs, 'acp', '--gemini-dir', policy.geminiDir,
+    const child = spawn(resolvedExecutable, [...executableArgs, 'acp', '--gemini-dir', policy.geminiDir,
       '--app-data-dir', policy.appDataDir, '--include-default-customizations=false', '--disable-telemetry'], {
       cwd: tempRoot, env, shell: false, windowsHide: true, detached: process.platform !== 'win32', stdio: ['pipe', 'pipe', 'pipe'],
     });

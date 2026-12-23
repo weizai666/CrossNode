@@ -2,6 +2,9 @@ import * as fs from 'node:fs/promises';
 import { z } from 'zod';
 import { createAntigravityRuntime } from './antigravity-runtime.ts';
 import { agentEnvironment } from './runtime-settings.ts';
+import { customArgsSchema } from './profile.ts';
+import { isBareCommandName, isValidAntigravityExecutable, validateCustomArgs } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 const safeNativeId = z
   .string()
@@ -15,6 +18,7 @@ export const antigravityForkInputSchema = z
   .object({
     executable: z.string().min(1).max(2048),
     executable_args: z.array(z.string().max(1024)).max(16).default([]),
+    custom_args: customArgsSchema.optional(),
     runtime_directory: z.string().min(1).max(2048),
     source_native_session_id: safeNativeId,
     native_config: z
@@ -73,12 +77,36 @@ export async function materializeLocalAntigravityFork(
     controller.abort();
   }, input.timeout_ms);
 
+  let resolvedExecutable = input.executable;
+  if (isBareCommandName(resolvedExecutable)) {
+    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: 'antigravity' });
+    if (!found.found) {
+      throw Object.assign(
+        new Error('Antigravity executable was not found on PATH.'),
+        { code: found.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID' ? 'INVALID_CONFIG' : 'EXECUTABLE_UNAVAILABLE' },
+      );
+    }
+    resolvedExecutable = found.executable;
+  }
+  if (!isValidAntigravityExecutable(resolvedExecutable, input.executable_args)) {
+    throw Object.assign(new Error('Antigravity must run using the official agy executable.'), {
+      code: 'INVALID_CONFIG',
+    });
+  }
+  const checkedCustomArgs = validateCustomArgs('antigravity', input.custom_args);
+  if (!checkedCustomArgs.valid) {
+    throw Object.assign(
+      new Error(checkedCustomArgs.reason ?? 'Invalid Antigravity custom arguments.'),
+      { code: 'INVALID_CONFIG' },
+    );
+  }
   let runtime: Awaited<ReturnType<typeof createAntigravityRuntime>> | undefined;
   let succeeded = false;
   try {
     runtime = await createAntigravityRuntime({
-      executable: input.executable,
+      executable: resolvedExecutable,
       executableArgs: input.executable_args,
+      ...(checkedCustomArgs.normalized.length ? { customArgs: checkedCustomArgs.normalized } : {}),
       cwd: input.runtime_directory,
       mcpServers: [],
       env: agentEnvironment(input.environment_keys),

@@ -33,6 +33,7 @@ import type { NativeApprovalHandler } from './native-controls.ts';
 import type { NativeForkSpec } from './native-fork.ts';
 import type { MinimaxNativeMetadata } from './native-metadata.ts';
 import { hasCrossnodePromptContext, normalizeNativeTitle } from './native-title.ts';
+import { validateCustomArgs } from './agent-custom-args.ts';
 import {
   awaitInterjectionReceipt,
   rejectedInterjection,
@@ -96,6 +97,7 @@ export interface MinimaxNativeConfig {
 export interface MinimaxRuntimeOptions {
   executable: string;
   executableArgs?: string[];
+  customArgs?: string[];
   cwd: string;
   imageOutputDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -726,6 +728,10 @@ async function startMinimaxProcess(
   let bridgePrefixes = precomputed.mcpServers
     ? buildBridgePrefixes(precomputed.mcpServers)
     : [];
+  const checkedCustom = validateCustomArgs('minimax', options.customArgs);
+  if (!checkedCustom.valid) {
+    throw makeError('INVALID_CONFIG', checkedCustom.reason ?? 'Invalid MiniMax custom arguments.');
+  }
   // Place `--no-ptc` before `acp` so both mcode <=0.8.2 (root option only) and >=0.8.5 (inherited root option) accept it.
   const acpArgs = [...launch.executableArgs, '--no-ptc', 'acp'];
   if (options.nativeConfig?.profile?.trim()) {
@@ -733,6 +739,9 @@ async function startMinimaxProcess(
   }
   if (options.appendSystemPrompt?.trim()) {
     acpArgs.push('--append-system-prompt', options.appendSystemPrompt.trim());
+  }
+  if (checkedCustom.normalized.length) {
+    acpArgs.push(...checkedCustom.normalized);
   }
 
   options.signal?.throwIfAborted();

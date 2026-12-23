@@ -32,6 +32,12 @@ import {
   providerSupportsPlatform,
   resolveRemoteProviderExecutable,
 } from './provider-capabilities.ts';
+import {
+  isBareCommandName,
+  isValidAntigravityExecutable,
+  validateCustomArgs,
+} from '../../agent-host/src/agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from '../../agent-host/src/executable-path.ts';
 
 /** Read-only launch preview. Does not inspect credentials, launch a model, or alter native settings. */
 export function previewAgentProfile(
@@ -46,14 +52,44 @@ export function previewAgentProfile(
   const targetPlatform = node ? (node.remote_platform ?? 'linux') : process.platform;
   if (!providerSupportsPlatform(profile.provider, targetPlatform))
     fail('AGENT_PLATFORM_UNSUPPORTED', 'This Agent is not supported on the selected runtime node platform.');
-  const executable =
+  const rawExecutable =
     (options.resolveExecutable === false ? profile.executable : resolveAgentExecutable(profile)) ??
     resolveRemoteProviderExecutable(profile.provider, node);
   const absoluteOnNode = (value: string) => node
     ? node.remote_platform === 'windows' ? /^[A-Za-z]:[\\/]/.test(value) && path.win32.isAbsolute(value) : path.posix.isAbsolute(value)
     : path.isAbsolute(value);
-  if (!executable || !absoluteOnNode(executable))
-    fail('INVALID_CONFIG', 'Configure an absolute Agent executable on the selected runtime node.');
+  let executable = rawExecutable;
+  if (!executable) {
+    fail('INVALID_CONFIG', 'Configure an Agent executable or command name on the selected runtime node.');
+  }
+  if (profile.provider === 'antigravity' && !isValidAntigravityExecutable(executable, profile.executable_args)) {
+    fail('INVALID_CONFIG', 'Antigravity must run using the official agy executable.');
+  }
+  const checkedCustomArgs = validateCustomArgs(profile.provider, profile.custom_args);
+  if (!checkedCustomArgs.valid) {
+    fail('INVALID_CONFIG', checkedCustomArgs.reason ?? 'Invalid custom arguments for this Agent provider.');
+  }
+  if (!absoluteOnNode(executable)) {
+    if (!isBareCommandName(executable)) {
+      fail('INVALID_CONFIG', 'Configure an absolute Agent executable or bare command name on the selected runtime node.');
+    }
+    if (!node) {
+      const resolved = resolveLocalExecutablePathSync(executable, { provider: profile.provider });
+      if (!resolved.found) {
+        if (resolved.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID') {
+          fail('INVALID_CONFIG', 'Antigravity must run using the official agy executable.');
+        }
+        fail(
+          'EXECUTABLE_UNAVAILABLE',
+          `Could not find "${executable}" on PATH. Configure an absolute path or install it on PATH.`,
+        );
+      }
+      executable = resolved.executable;
+    }
+  }
+  if (profile.provider === 'antigravity' && !isValidAntigravityExecutable(executable, profile.executable_args)) {
+    fail('INVALID_CONFIG', 'Antigravity must run using the official agy executable.');
+  }
   if (node?.remote_platform === 'windows' && /\.(?:cmd|bat|ps1)$/i.test(executable))
     fail('INVALID_CONFIG', 'Windows command wrappers cannot be launched directly. Discover the Agent to resolve its Node executable and verified JavaScript entry.');
   if (
@@ -497,8 +533,14 @@ export async function probeAgentProfile(
     };
   }
   const node = nodes.config(profile.node_id);
+  const remoteIsBare = isBareCommandName(preview.executable);
   let command = node.remote_platform === 'windows'
-    ? remoteCommand(node, ['-e', `const cp=require('node:child_process');const p=${JSON.stringify(preview.executable)};const a=${JSON.stringify([...preview.executable_args, '--version'])};const r=cp.spawnSync(p,a,{stdio:'inherit',windowsHide:true,shell:false});process.exit(r.status===null?1:r.status);`])
+    ? remoteCommand(node, [
+        '-e',
+        remoteIsBare
+          ? `const cp=require('node:child_process'),fs=require('node:fs'),path=require('node:path');const name=${JSON.stringify(preview.executable)};const exts=(process.env.PATHEXT||'.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean);const dirs=(process.env.PATH||process.env.Path||'').split(';').filter(Boolean);let target=null;for(const d of dirs){for(const e of (/\\.[A-Za-z0-9]{1,8}$/.test(name)?['']:['.exe',...exts])){const c=path.join(d,e?name+e.toLowerCase():name);if(fs.existsSync(c)&&fs.statSync(c).isFile()){target=c;break;}}if(target)break;}if(!target)process.exit(1);if(${JSON.stringify(profile.provider)}==='antigravity'&&!/^agy(?:\\.exe)?$/i.test(path.basename(target)))process.exit(1);const r=cp.spawnSync(target,${JSON.stringify([...preview.executable_args, '--version'])},{stdio:'inherit',windowsHide:true,shell:false});process.exit(r.status===null?1:r.status);`
+          : `const cp=require('node:child_process');const p=${JSON.stringify(preview.executable)};const a=${JSON.stringify([...preview.executable_args, '--version'])};const r=cp.spawnSync(p,a,{stdio:'inherit',windowsHide:true,shell:false});process.exit(r.status===null?1:r.status);`,
+      ])
     : 'exec ' +
     (node.execution_user && node.execution_user !== node.username
       ? 'runuser -u ' + shellQuote(node.execution_user) + ' -- '

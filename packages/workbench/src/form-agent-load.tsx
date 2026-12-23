@@ -286,13 +286,14 @@ export function AgentLoaderEditor({
     delete next.model_provider;
     delete next.reasoning_effort;
     delete next.subagent_policy;
-    // Editing the connection keeps the new-conversation defaults chosen on the profile.
+    // Editing the connection keeps the new-conversation defaults and custom args chosen on the profile.
     if (profile && profile.provider === next.provider) {
       if (profile.model) next.model = profile.model;
       if (profile.model && profile.model_provider) next.model_provider = profile.model_provider;
       if (profile.reasoning_effort) next.reasoning_effort = profile.reasoning_effort;
       if (profile.provider === "antigravity" && profile.subagent_policy)
         next.subagent_policy = profile.subagent_policy;
+      if (profile.custom_args?.length) next.custom_args = profile.custom_args;
     }
     void action
       .run(

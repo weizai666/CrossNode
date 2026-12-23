@@ -4,6 +4,8 @@ import { execFile } from 'node:child_process';
 import { resolveAgentExecutableUpdate } from './agent-executable-update.ts';
 import { resolveZcodeLaunchExecutable } from './zcode-credentials.ts';
 import { resolvePiLaunchExecutable } from './pi-launch.ts';
+import { isBareCommandName, isValidAntigravityExecutable } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 async function isRegularFile(target: string): Promise<boolean> {
   try {
@@ -86,6 +88,11 @@ try {
     value.length <= 4096 &&
     !/[\x00-\x1f\x7f]/.test(value) &&
     path.isAbsolute(value);
+  const validExecutable = (value: unknown): value is string =>
+    typeof value === 'string' &&
+    value.length <= 4096 &&
+    !/[\x00-\x1f\x7f]/.test(value) &&
+    (path.isAbsolute(value) || isBareCommandName(value));
   if (
     !input ||
     typeof input !== 'object' ||
@@ -94,13 +101,24 @@ try {
       (key) => !['provider', 'executable', 'executable_args'].includes(key),
     ) ||
     !['claude', 'codex', 'dsh', 'antigravity', 'minimax', 'zcode', 'grok', 'pi'].includes(input.provider) ||
-    !absolute(input.executable) ||
+    !validExecutable(input.executable) ||
     !Array.isArray(input.executable_args) ||
     input.executable_args.length > 1 ||
     input.executable_args.some((value: unknown) => !absolute(value) || !/\.[cm]?js$/i.test(value))
   )
     throw new Error('Invalid version input.');
-  const selected = await resolveAgentExecutableUpdate(input);
+  let resolvedExecutable = input.executable;
+  if (!path.isAbsolute(resolvedExecutable)) {
+    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: input.provider });
+    if (!found.found) throw new Error('Agent executable not found on PATH.');
+    resolvedExecutable = found.executable;
+  }
+  if (
+    input.provider === 'antigravity' &&
+    !isValidAntigravityExecutable(resolvedExecutable, input.executable_args)
+  )
+    throw new Error('Invalid Antigravity executable.');
+  const selected = await resolveAgentExecutableUpdate({ ...input, executable: resolvedExecutable });
   const launch =
     input.provider === 'minimax' && /\.cmd$/i.test(selected.executable)
       ? await resolveMinimaxCmdLaunch(selected.executable, input.executable_args)

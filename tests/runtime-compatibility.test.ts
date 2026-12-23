@@ -26,7 +26,7 @@ function snapshot(
     name: 'Agent',
     node_id: 'local',
     provider,
-    executable: 'C:/fixture/agent.exe',
+    executable: provider === 'antigravity' ? 'C:/fixture/agy.exe' : 'C:/fixture/agent.exe',
     model: 'fixture-model',
     ...(provider === 'dsh'
       ? {

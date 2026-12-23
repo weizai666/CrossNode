@@ -1,11 +1,17 @@
 import { z } from 'zod';
 import path from 'node:path';
 import { fail } from '../../contracts/src/index.ts';
-import { agentProfileSchema, antigravitySubagentPolicySchema, nativeConfigSchema } from './profile.ts';
+import {
+  agentProfileSchema,
+  antigravitySubagentPolicySchema,
+  customArgsSchema,
+  nativeConfigSchema,
+} from './profile.ts';
 import type { AgentProfile } from './profile.ts';
+import { normalizeCustomArgsForProvider } from './agent-custom-args.ts';
 import { swarmRuntimeControlsSchema } from './swarm-controls.ts';
 
-/** Only these settings are compiled into an Agent launch; no arbitrary native flags. */
+/** Only these settings are compiled into an Agent launch; custom_args are validated per provider. */
 export const runtimeSettingsSchema = z
   .object({
     web_search: z.enum(['disabled', 'cached', 'live']).default('disabled'),
@@ -18,6 +24,7 @@ export const runtimeSettingsSchema = z
     environment_keys: z.array(z.string()).max(64).default([]),
     native_config: nativeConfigSchema.optional(),
     model_provider: agentProfileSchema.shape.model_provider,
+    custom_args: customArgsSchema.optional(),
     dsh: z
       .object({
         home: z.string().min(1),
@@ -34,6 +41,7 @@ export type RuntimeSettings = z.infer<typeof runtimeSettingsSchema>;
 
 export function runtimeSettings(profile: AgentProfile): RuntimeSettings {
   const { web_search, reasoning_effort, max_turns, environment_keys, dsh, native_config } = profile;
+  const customArgs = normalizeCustomArgsForProvider(profile.provider, profile.custom_args);
   return runtimeSettingsSchema.parse({
     web_search,
     reasoning_effort,
@@ -44,6 +52,7 @@ export function runtimeSettings(profile: AgentProfile): RuntimeSettings {
     ...(native_config === undefined ? {} : { native_config }),
     ...(profile.model_provider === undefined ? {} : { model_provider: profile.model_provider }),
     ...(profile.subagent_policy === undefined ? {} : { subagent_policy: profile.subagent_policy }),
+    ...(customArgs.length === 0 ? {} : { custom_args: customArgs }),
   });
 }
 
