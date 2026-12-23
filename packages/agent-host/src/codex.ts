@@ -44,7 +44,7 @@ import { CodexMcpOAuth } from './codex-mcp-oauth.ts';
 import { codexNativeTurnError } from './codex-native-error.ts';
 import {CodexGoalExecution} from './codex-goal.ts';
 import {terminateOwned} from './owned-process.ts';
-import {codexPermissionPlan,codexPermissionThreadParams,codexPermissionTurnParams,confirmCodexPermissions,
+import {codexWorkspaceRoots,codexPermissionPlan,codexPermissionThreadParams,codexPermissionTurnParams,confirmCodexPermissions,
   matchesCodexPermissions,readCodexPermissionDefault,type CodexPermissionConfirmation,type CodexPermissionPlan} from './codex-native-permissions.ts';
 import type {CodexNativeGoalResult} from '../../contracts/src/codex-native-goal.ts';
 import type {NativeMcpOAuthResult} from '../../contracts/src/native-mcp-oauth.ts';
@@ -192,6 +192,7 @@ export interface CodexRuntimeOptions {
   executableArgs?: string[];
   customArgs?: string[];
   cwd: string;
+  additionalDirectories?: string[];
   /** Coordinator-owned runtime directory where output image sidecars are staged. */
   imageOutputDir?: string;
   model?: string;
@@ -447,6 +448,7 @@ async function bootCodexRuntime(
   let effectiveModel = options.model;
   let confirmedPermissions:CodexPermissionConfirmation|undefined;
   let permissionBaseline:CodexPermissionConfirmation|undefined;
+  let configuredWritableRoots: string[] = [];
   let permissionPlan=initialPermissions;
   let permissionChange:{plan:CodexPermissionPlan;observed:boolean;notify:()=>void}|undefined;
   let permissionProbe=false;
@@ -1474,10 +1476,11 @@ async function bootCodexRuntime(
         try{permissionBaseline=await readCodexPermissionDefault((method,params)=>rpc(method,params,8000),{cwd:options.cwd,model:effectiveModel,signal:turnOptions.signal});}
         finally{permissionProbe=false;}
       }
-      const permissions = codexPermissionPlan(
-        turnOptions.nativeControls ?? options.nativeControls,
-        mode,
-        permissionBaseline,
+      const permissions = codexWorkspaceRoots(
+        codexPermissionPlan(selectedControls, mode, permissionBaseline),
+        mode === 'plan' ? undefined : options.additionalDirectories,
+        confirmedPermissions,
+        configuredWritableRoots,
       );
       if (turnOptions.nativeControls && !options.nativeControls)
         throw new Error('Native permissions require a native-enabled runtime.');
@@ -1956,6 +1959,9 @@ async function bootCodexRuntime(
         if (typeof read.config?.service_tier === 'string') configuredServiceTier = read.config.service_tier;
       }
 
+      const configuredRoots = read.config?.sandbox_workspace_write?.writable_roots;
+      configuredWritableRoots = Array.isArray(configuredRoots)
+        ? configuredRoots.filter((root): root is string => typeof root === 'string') : [];
       let threadToolSupport: CodexThreadToolSupport = {
         resume_dynamic_tools: false,
         fork_dynamic_tools: false,

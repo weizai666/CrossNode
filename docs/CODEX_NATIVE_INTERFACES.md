@@ -1,5 +1,7 @@
 # Codex 官方 SDK / App Server 接口与 Crossnode 适配档案
 
+2026-12-23 多文件夹项目。已核对本机 0.180.0 导出的 App Server schema。`workspaceWrite` 使用 `config/read` 返回的 `sandbox_workspace_write.writable_roots` 或新读取的默认权限，加上本回合获准的附加路径。恢复线程报告的旧目录只用于检测权限收窄。撤销路径时，在发送输入前通过 `thread/settings/update` 确认新的 `sandboxPolicy.writableRoots`。保留命名 profile、只读与规划模式，未增加协议方法。详见[覆盖记录](PROJECT_ROOTS_NATIVE_COVERAGE.md)。
+
 ### 2026-12-13 Windows Store 更新与默认目录续接
 
 - [官方配置参考](https://developers.openai.com/codex/config-reference/)将 `notify` 定义为命令。用户层若指向 WindowsApps 下固定包身份、架构和内部路径的 Codex 通知程序，且执行文件存在、真实路径一致，仅把包版本移出绑定，使用独立 v3 摘要。保留参数、其他命令、MCP、权限、命名覆盖层和未知字段。其他配置继续使用 v2。

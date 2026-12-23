@@ -158,6 +158,60 @@ test('all projects retain the same running-operation removal check and failed re
   }
 });
 
+test('linked folders survive registration, live edits, closed edits and restore, without reserving another project’s primary', async t => {
+  const f = await setup(t);
+  const root = path.join(f.directory, 'third');
+  const other = path.join(f.directory, 'other');
+  await fs.mkdir(root);
+  await fs.mkdir(other);
+  const id = 'third';
+  const args = { project_id: id };
+  const get = () => f.call('projects.get', args);
+  await f.call('projects.register', { id, root, name: id, extra_roots: [f.secondRoot] });
+  assert.deepEqual((await get()).roots, [
+    { path: root, primary: true, git: null }, { path: f.secondRoot, primary: false, git: null },
+  ]);
+  await assert.rejects(f.call('projects.remove_root', { ...args, root }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(f.call('projects.add_root', { ...args, root: f.secondRoot }), { code: 'INVALID_CONFIG' });
+  await f.call('projects.add_root', { ...args, root: other });
+  assert.deepEqual(f.backend.requireOpen(id).config.workspace.extra_roots, [f.secondRoot, other]);
+  const projects = await f.call('projects.list');
+  assert.deepEqual(projects.find((p: {id: string}) => p.id === id).roots, (await get()).roots);
+  await f.restart();
+  assert.equal((await get()).open, false);
+  await fs.rmdir(other);
+  const removed = await f.call('projects.remove_root', { ...args, root: other });
+  assert.equal(removed.open, false);
+  assert.equal(removed.roots.length, 2);
+  await fs.mkdir(other);
+  assert.equal((await f.call('projects.add_root', { ...args, root: other })).open, false);
+  await f.call('projects.open', args);
+  assert.deepEqual(f.backend.requireOpen(id).config.workspace.extra_roots, [f.secondRoot, other]);
+  await f.call('projects.remove', args);
+  await assert.rejects(f.call('projects.remove_root', { ...args, root: other }), { code: 'NOT_FOUND' });
+  await fs.rmdir(other);
+  const restored = await f.call('projects.register', { id: 'renamed', name: 'Restore', root });
+  assert.equal(restored.id, id);
+  assert.equal((await get()).roots.length, 3);
+  assert.equal((await get()).roots[2].missing, true);
+  await f.restart();
+  await f.call('projects.open', args);
+  assert.equal((await get()).roots[2].missing, true);
+  const replacement = path.join(f.directory, 'replacement');
+  await fs.mkdir(replacement);
+  await f.call('projects.add_root', { ...args, root: replacement });
+  assert.deepEqual(f.backend.requireOpen(id).config.workspace.extra_roots, [f.secondRoot, other, replacement]);
+  await f.call('projects.remove', args);
+  const unlinked = await f.call('projects.remove_root', { ...args, root: other });
+  assert.equal(unlinked.open, false);
+  assert.equal(unlinked.roots.length, 3);
+  await assert.rejects(get(), { code: 'NOT_FOUND' });
+  await f.call('projects.register', { id: 'restored', name: 'Restore', root });
+  assert.deepEqual(f.backend.requireOpen(id).config.workspace.extra_roots, [f.secondRoot, replacement]);
+  await f.call('projects.remove_root', { ...args, root: f.secondRoot });
+  assert.equal(await fs.readFile(path.join(f.secondRoot, 'preserved.txt'), 'utf8'), 'Keep this project.');
+});
+
 test('application shutdown retains the selected project while removal clears its restore route', async (t) => {
   const f = await setup(t);
   const route = { project_id: 'second', view: 'sessions' as const, item: 'last-conversation' };

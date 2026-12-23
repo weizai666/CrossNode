@@ -35,6 +35,7 @@ export function claudePermissionMode(controls?: NativeControls): ClaudeNativePer
 
 export function claudeLaunchSpec(options: {
   mcpConfig: string;
+  additionalDirectories?: string[];
   model?: string;
   resume?: string;
   reasoningEffort?: string;
@@ -109,6 +110,7 @@ export function claudeLaunchSpec(options: {
           '--restricted',
           ...(options.connectionTest ? ['--permission-prompts', 'none'] : ['--permission-prompt-tool=stdio']),
         ]),
+    ...(native && options.additionalDirectories?.length ? ['--add-dir', ...options.additionalDirectories] : []),
     '--strict-mcp-config',
     '--mcp-config',
     options.mcpConfig,

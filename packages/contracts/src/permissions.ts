@@ -47,6 +47,7 @@ export function permissionCanUseNodeCommand(grant: Pick<Grant, 'permission_mode'
 export interface TurnWorkspaceContext {
   project_name: string;
   workspace_root?: string;
+  extra_roots?: string[];
   execution_node_platform: string;
   agent_host_is_remote: boolean;
   agent_cwd_is_workspace: boolean;
@@ -75,6 +76,7 @@ export function turnPermissionContext(
         ? {
             project_name: workspace.project_name,
             ...(workspace.workspace_root ? { workspace_root: workspace.workspace_root } : {}),
+            ...(workspace.extra_roots?.length ? { extra_roots: workspace.extra_roots } : {}),
             execution_node_platform: workspace.execution_node_platform,
             agent_host_is_remote: workspace.agent_host_is_remote,
             agent_cwd_is_workspace: workspace.agent_cwd_is_workspace,
@@ -85,6 +87,9 @@ export function turnPermissionContext(
         : {}),
     }) +
     workspaceGuidance +
+    (workspace?.extra_roots?.length && canExecute
+      ? '\nUse commands_exec with absolute paths for extra_roots. Crossnode file tools are scoped to workspace_root.'
+      : '') +
     '\nFor background commands, poll commands_status(wait_ms:30000) and read commands_output from saved cursors when results are needed. Reuse the original operation_id to read prior command output on this branch.' +
     (canExecute
       ? '\nExecute task commands directly via commands_exec without asking for chat approval; missing command profiles do not restrict commands_exec.'

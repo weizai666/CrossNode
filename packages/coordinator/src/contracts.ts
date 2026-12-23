@@ -20,6 +20,7 @@ import { permissionModeSchema, approvalTools } from '../../contracts/src/permiss
 import { teamPermissionProcedures } from './team-permissions.ts';
 import {
   commandProfileSchema,
+  extraRootsSchema,
   id,
   invokeSchema,
   visualOriginSchema,
@@ -565,8 +566,20 @@ export const procedures = {
     .strict(),
   'projects.list': z.object({}).strict(),
   'projects.register': z
-    .object({ id, name: z.string().trim().min(1).max(100), root: z.string().min(1) })
+    .object({ id, name: z.string().trim().min(1).max(100), root: z.string().min(1), extra_roots: extraRootsSchema.optional() })
     .strict(),
+  'projects.add_root': project.extend({ root: z.string().min(1) }),
+  'projects.remove_root': project.extend({ root: z.string().min(1) }),
+  'projects.clone': z.object({
+    url: z.string().min(1),
+    parent_dir: z.string().min(1),
+    directory_name: z.string().min(1).optional(),
+    id: id.optional(),
+    name: z.string().trim().min(1).max(100).optional(),
+    project_id: id.optional(),
+    clone_id: id.optional(),
+  }).strict().refine(p => Boolean(p.id) !== Boolean(p.project_id), 'Provide either id or project_id.'),
+  'projects.clone_cancel': z.object({ clone_id: id }).strict(),
   'projects.ensure_scratch': z.object({}).strict(),
   'projects.open': project,
   'projects.get': project,

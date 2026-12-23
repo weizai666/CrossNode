@@ -13,6 +13,7 @@ export type { WorkbenchWsClientOptions, WsTransportStats } from './ws.ts';
 export type {
   RpcData,
   ProjectSummary,
+  ProjectRoot,
   Session,
   Task,
   Artifact,

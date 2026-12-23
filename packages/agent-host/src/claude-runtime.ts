@@ -54,6 +54,7 @@ export interface ClaudeRuntimeOptions {
   executableArgs?: string[];
   customArgs?: string[];
   cwd: string;
+  additionalDirectories?: string[];
   imageOutputDir?: string;
   mcpConfig: string;
   model?: string;
@@ -239,6 +240,7 @@ export async function createClaudeRuntime(options: ClaudeRuntimeOptions, transpo
   const expectedSessionId=nativeFork?.expectedChildSessionId??resume;
   const spec = claudeLaunchSpec({
     mcpConfig: options.mcpConfig,
+    additionalDirectories: options.additionalDirectories,
     model: options.model,
     resume,
     reasoningEffort: options.reasoningEffort,

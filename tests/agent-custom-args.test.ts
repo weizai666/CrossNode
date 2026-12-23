@@ -537,9 +537,12 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   );
 
   // 2. Session spawn puts `acp` first, isolation flags next, deduplicated customArgs AFTER `acp`
+  const additionalDirectories = [path.join(dir, 'extra one'), path.join(dir, 'extra two')];
+  await Promise.all(additionalDirectories.map(directory => fs.mkdir(directory)));
   const rt = await createAntigravityRuntime({
     executable: process.execPath,
     executableArgs: [fakeAgy],
+    additionalDirectories,
     customArgs: ['acp', '--agent', 'custom-worker'],
     cwd,
     mcpServers: [],
@@ -550,6 +553,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   assert.equal(sessionArgv[0], 'acp');
   assert.equal(sessionArgv.filter((a) => a === 'acp').length, 1);
   assert.deepEqual(sessionArgv.slice(-2), ['--agent', 'custom-worker']);
+  assert.deepEqual(sessionArgv.slice(-6, -2), additionalDirectories.flatMap(root => ['--add-dir', root]));
 
   // 3. Non-session probes (version, account, model catalog) NEVER receive custom_args
   const profile = agentProfileSchema.parse({
@@ -574,6 +578,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   const accountArgv = JSON.parse(await fs.readFile(argvLog, 'utf8')) as string[];
   assert.equal(accountArgv[0], 'acp');
   assert.equal(accountArgv.includes('--agent'), false);
+  assert.equal(accountArgv.includes('--add-dir'), false);
 
   const catalog = await readAntigravityModelCatalog(profile);
   assert.equal(catalog.models.length, 1);

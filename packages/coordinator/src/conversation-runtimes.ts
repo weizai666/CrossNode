@@ -413,6 +413,7 @@ interface TurnTransfer {
 }
 interface ConversationRun {
   conversationId: string;
+  nativeExtraRoots?: string[];
   retainOnDisconnect?: boolean;
   args: SessionInput;
   host: Host;
@@ -461,6 +462,7 @@ async function runtimeCommandJson(
   add('prompt', options.prompt);
   add('mode', args.work_mode);
   add('native_controls', args.native_controls);
+  add('native_extra_roots', options.nativeExtraRoots);
   add('dsh_control_intent', args.dsh_control_intent);
   add('dsh_control_requested', args.dsh_control_requested);
   add('dsh_native_plan', args.dsh_native_plan);
@@ -2951,6 +2953,8 @@ export class ConversationRuntimes {
         : {};
     const codexRoute = this.codexRoute?.(profile);
     const runtimeBinding = {
+        // Never reuse a resident session or speculative starter with obsolete folders.
+        ...(options.nativeExtraRoots ? { native_extra_roots: options.nativeExtraRoots } : {}),
         ...(codexRoute ? {codexRoute} : {}),
         directory: options.directory,
         runtime: profile.runtime_hash,

@@ -187,12 +187,23 @@ export type {
   MemoryStatusChangeResult,
   MemoryUpsertResult,
 };
+export type ProjectRoot = {
+  path: string;
+  primary: boolean;
+  missing?: boolean;
+  git: {
+    remote_url: string | null;
+    provider: 'github' | 'gitlab' | 'gitee' | 'bitbucket' | 'other' | null;
+    repo: string | null;
+  } | null;
+};
 export type ProjectSummary = {
   id: string;
   name: string;
   /** Used for conversations started without choosing a folder; named "No folder". */
   no_folder?: boolean;
   root: string;
+  roots: ProjectRoot[];
   node_id: string;
   open: boolean;
   created_at: string;
@@ -589,6 +600,10 @@ type KnownResults = {
   'backups.restore': Awaited<ReturnType<Backups['restore']>>;
   'projects.list': ProjectSummary[];
   'projects.register': { id: string; root: string; open: boolean };
+  'projects.add_root': ProjectSummary;
+  'projects.remove_root': ProjectSummary;
+  'projects.clone': ProjectSummary | { id: string; root: string; open: boolean };
+  'projects.clone_cancel': { cancelled: boolean };
   'projects.ensure_scratch': { id: string; root: string; open: boolean };
   'projects.inspect': WorkspaceSnapshot;
   'projects.open': WorkspaceSnapshot;

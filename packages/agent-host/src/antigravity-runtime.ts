@@ -258,6 +258,7 @@ export interface AntigravityRuntimeOptions {
   executable: string;
   executableArgs?: string[];
   customArgs?: string[];
+  additionalDirectories?: string[];
   cwd: string;
   imageOutputDir?: string;
   env?: NodeJS.ProcessEnv;
@@ -1005,6 +1006,7 @@ async function startAntigravityProcess(
     policy.appDataDir,
     '--include-default-customizations=false',
     '--disable-telemetry',
+    ...(options.additionalDirectories ?? []).flatMap(root => ['--add-dir', root]),
     ...validatedLaunch.customArgs,
   ];
   // Final spawn invariant: Antigravity must always launch via `agy acp ...`.
@@ -2760,6 +2762,8 @@ export async function createAntigravityRuntime(options: AntigravityRuntimeOption
     cwd: options.cwd,
     ownedServerNames,
   });
+  for (const cwd of options.additionalDirectories ?? [])
+    await assertAntigravityMcpIsolation({ geminiDir: policy.geminiDir, cwd, ownedServerNames });
   const [environment] = await Promise.all([
     prepareAntigravityChildEnvironment(options.cwd, options.env ?? process.env, {}, { policy }),
     prepareAntigravityCrossnodeHook(options.cwd, ownedServerNames, hookOptions(options, policy)),

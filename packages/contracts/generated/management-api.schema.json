@@ -326,6 +326,10 @@
           "sessions.events",
           "projects.list",
           "projects.register",
+          "projects.add_root",
+          "projects.remove_root",
+          "projects.clone",
+          "projects.clone_cancel",
           "projects.ensure_scratch",
           "projects.open",
           "projects.get",
@@ -18165,12 +18169,112 @@
         "root": {
           "type": "string",
           "minLength": 1
+        },
+        "extra_roots": {
+          "maxItems": 15,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "required": [
         "id",
         "name",
         "root"
+      ],
+      "additionalProperties": false
+    },
+    "projects.add_root": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "project_id",
+        "root"
+      ],
+      "additionalProperties": false
+    },
+    "projects.remove_root": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "project_id",
+        "root"
+      ],
+      "additionalProperties": false
+    },
+    "projects.clone": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1
+        },
+        "parent_dir": {
+          "type": "string",
+          "minLength": 1
+        },
+        "directory_name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "project_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "clone_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "required": [
+        "url",
+        "parent_dir"
+      ],
+      "additionalProperties": false
+    },
+    "projects.clone_cancel": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "clone_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "required": [
+        "clone_id"
       ],
       "additionalProperties": false
     },

@@ -1,5 +1,7 @@
 # DeepSeek 官方原生接口与 Crossnode 接入档案
 
+2026-12-23 多文件夹项目。本机 DSH 0.3.0-rc.4 版本已核对。第 3 节所列协议只确认单工作目录，未核实可保留主目录并同时授予多个目录的公开入口。保持 `initialize.cwd` 和恢复身份，附加目录由 Crossnode 授权上下文及可执行命令覆盖。见[覆盖缺口](PROJECT_ROOTS_NATIVE_COVERAGE.md)。
+
 2026-12-12 首发优化。远端受管 Linux 节点可复用按摘要校验的两个只读检查程序。每次提交仍用当前配置及历史续接证据重新验证。Harness 返回当前 messageId 后记录接收，只有对应的持久事件才作为开工证据。未改 Harness 方法或授权范围。见[测试与边界](AGENT_STARTUP_ROUNDS_1_2.md)。
 
 2026-11-13 执行审批移除：原生approval/request通过现有Host授权回执自动回应；user-question/ask仍为真实问题通道，取消、sandbox和会话身份继续沿原协议。见 [执行审批移除](EXECUTION_APPROVAL_REMOVAL_20261113.md)。

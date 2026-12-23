@@ -20,6 +20,14 @@
         "root": {
           "type": "string",
           "minLength": 1
+        },
+        "extra_roots": {
+          "maxItems": 15,
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
         }
       },
       "required": [

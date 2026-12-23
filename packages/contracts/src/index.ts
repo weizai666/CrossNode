@@ -758,11 +758,13 @@ export const grantSchema = z
   .strict();
 export type Grant = z.infer<typeof grantSchema>;
 
+export const MAX_EXTRA_ROOTS = 15;
+export const extraRootsSchema = z.array(z.string().min(1)).max(MAX_EXTRA_ROOTS);
 export const hostConfigSchema = z
   .object({
     protocol_version: z.literal(PROTOCOL_VERSION),
     node_id: id,
-    workspace: z.object({ id, root: z.string().min(1) }).strict(),
+    workspace: z.object({ id, root: z.string().min(1), extra_roots: extraRootsSchema.optional() }).strict(),
     state_dir: z.string().min(1),
     port: z.number().int().min(0).max(65535).default(0),
     acknowledge_p0_limits: z.boolean().optional(),

@@ -1,5 +1,7 @@
 # 覆盖报告与已知缺口
 
+2026-12-23 多文件夹。本机 agy 1.6.3 帮助确认可重复 `--add-dir`。已接本机会话启动，未放行原生文件工具。追加模拟 ACP 进程参数回归，真实模型与工具访问尚待验证。见[项目目录覆盖报告](../PROJECT_ROOTS_NATIVE_COVERAGE.md)。
+
 [返回总档案](../ANTIGRAVITY_NATIVE_INTERFACES.md)。快照日期 2026-11-10。
 
 后续运行证据（2026-11-11）：[初次 Windows ACP 1.5.4 验收](../ANTIGRAVITY_ACP_ACCEPTANCE_20261111.md) 为 10/12；两项桥接缺口随后已完成真实 Host/MCP/图片验证，见[后续接入范围与验收](../ANTIGRAVITY_BRIDGE_ACCEPTANCE_20261111.md)。下文“本轮”指原始资料采集；coverage.json 的 runtime_acceptance=false 仅表示档案静态校验，不覆盖后续真实分项结果。远端、macOS 与 Hook 正对照不足仍分别保留边界。
