@@ -6,6 +6,8 @@ import { pathToFileURL } from 'node:url';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { test, type TestContext } from 'node:test';
+import { enableAntigravityNodeHarnessForFile } from './helpers/antigravity-node-harness.ts';
+enableAntigravityNodeHarnessForFile();
 import { setTimeout as delay } from 'node:timers/promises';
 import { classifyAntigravityAcpVersion, isAntigravitySteeringVersion, createAntigravityRuntime, formatAntigravityAnswers, prepareAntigravityCrossnodePolicy, prepareAntigravityChildEnvironment } from '../packages/agent-host/src/antigravity-runtime.ts';
 import type { AntigravityRuntimeOptions } from '../packages/agent-host/src/antigravity-runtime.ts';

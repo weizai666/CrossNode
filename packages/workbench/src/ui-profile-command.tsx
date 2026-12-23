@@ -46,7 +46,7 @@ function nodeDefaultExecutable(
 export function validateCommandInput(
   provider: Profile['provider'],
   rawExecutable: string,
-  hasNodeWrapper: boolean,
+  _hasNodeWrapper = false,
 ): string | null {
   const trimmed = rawExecutable.trim();
   if (!trimmed) return null;
@@ -56,7 +56,7 @@ export function validateCommandInput(
       'Enter an absolute path or bare command name without spaces or flags',
     );
   }
-  if (provider === 'antigravity' && !hasNodeWrapper && !isAntigravityBinaryName(trimmed)) {
+  if (provider === 'antigravity' && !isAntigravityBinaryName(trimmed)) {
     return agentT(
       'Antigravity 命令必须为 agy（或 agy / agy.exe 的绝对路径）',
       'Antigravity command must be "agy" (or an absolute path to agy / agy.exe)',
@@ -94,9 +94,15 @@ export function validateArgsText(
   }
   const checked = validateCustomArgs(provider, parsed.args);
   if (!checked.valid) {
-    const localized =
-      provider === 'antigravity'
-        ? checked.blockedArg && !checked.blockedArg.startsWith('-')
+    let localized: string;
+    if (checked.blockedArg === '--') {
+      localized = agentT(
+        '自定义参数不能包含 "--"（选项终止符），以免干扰受管启动参数',
+        'Custom arguments cannot contain "--" (end-of-options separator)',
+      );
+    } else if (provider === 'antigravity') {
+      localized =
+        checked.blockedArg && !checked.blockedArg.startsWith('-')
           ? agentT(
               'Antigravity 必须以 "agy acp" 启动，不能在 acp 前添加或替换子命令 "{0}"',
               'Antigravity must run as "agy acp"; positional subcommand "{0}" is not allowed',
@@ -106,12 +112,25 @@ export function validateArgsText(
               'Antigravity 不允许覆盖协议或隔离标志 "{0}"',
               'Antigravity does not allow overriding protocol or isolation flag "{0}"',
               { 0: checked.blockedArg ?? '' },
-            )
-        : agentT(
-            '不允许覆盖受管协议或隔离标志 "{0}"',
-            checked.reason ?? 'Disallowed protocol or isolation flag "{0}"',
-            { 0: checked.blockedArg ?? '' },
-          );
+            );
+    } else if (checked.blockedArg && !checked.blockedArg.startsWith('-')) {
+      localized = agentT(
+        '不允许添加或替换子命令 "{0}"',
+        checked.reason ?? 'Positional subcommand "{0}" is not allowed',
+        { 0: checked.blockedArg },
+      );
+    } else if (checked.blockedArg) {
+      localized = agentT(
+        '不允许覆盖受管协议或隔离标志 "{0}"',
+        checked.reason ?? 'Disallowed protocol or isolation flag "{0}"',
+        { 0: checked.blockedArg },
+      );
+    } else {
+      localized = agentT(
+        '自定义参数不符合要求',
+        checked.reason ?? 'Invalid custom arguments',
+      );
+    }
     return {
       args: checked.normalized,
       error: localized,
@@ -178,11 +197,12 @@ export function ProfileCommandEditor({
     normalizedExec !== savedExecutable ||
     JSON.stringify(argsCheck.args) !== JSON.stringify(savedArgs);
 
-  const resetExecutable = hasNodeWrapper
-    ? savedExecutable
-    : remote && nodeDefault
-      ? ''
-      : DEFAULT_PROVIDER_COMMAND[profile.provider];
+  const resetExecutable =
+    hasNodeWrapper && !isAntigravity
+      ? savedExecutable
+      : remote && nodeDefault
+        ? ''
+        : DEFAULT_PROVIDER_COMMAND[profile.provider];
   const canReset = normalizedExec !== resetExecutable || argsText.trim().length > 0;
 
   const handleReset = () => {
@@ -203,6 +223,7 @@ export function ProfileCommandEditor({
     } = profile;
     const nextProfile: Params<'agent_profiles.update'>['profile'] = {
       ...base,
+      ...(isAntigravity ? { executable_args: [] } : {}),
       ...(normalizedExec ? { executable: normalizedExec } : {}),
       ...(argsCheck.args.length ? { custom_args: argsCheck.args } : {}),
     };

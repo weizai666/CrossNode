@@ -59,6 +59,9 @@ export function claudeLaunchSpec(options: {
   const customHasSkipPermissions = customArgs.some((arg) =>
     /^--(?:dangerously-skip-permissions|allow-dangerously-skip-permissions)(?:=|$)/.test(arg),
   );
+  const customHasDangerousSkip = customArgs.some((arg) =>
+    /^--dangerously-skip-permissions(?:=|$)/.test(arg),
+  );
   const native = claudeUsesNativeControls(options.nativeControls) && !options.connectionTest;
   const nativeMode = !options.connectionTest ? claudePermissionMode(options.nativeControls) : undefined;
   if (native) assertClaudeExecutionPermission(nativeMode!, options.executionUid);
@@ -93,7 +96,9 @@ export function claudeLaunchSpec(options: {
     '--include-partial-messages',
     ...(native
       ? [
-          ...(customHasPermissionMode ? [] : ['--permission-mode', nativeMode!]),
+          ...(customHasPermissionMode || customHasDangerousSkip
+            ? []
+            : ['--permission-mode', nativeMode!]),
           '--permission-prompt-tool=stdio',
           // This only enables switching to bypass; it does not activate bypass.
           ...(options.executionUid === 0 || customHasSkipPermissions

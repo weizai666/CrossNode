@@ -5,6 +5,8 @@ import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
+import { enableAntigravityNodeHarnessForFile } from './helpers/antigravity-node-harness.ts';
+enableAntigravityNodeHarnessForFile();
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   AntigravitySubagentTracker,

@@ -4,6 +4,8 @@ import { nativeAgentEnvironment } from './native-config.ts';
 import { runtimeSettings } from './runtime-settings.ts';
 import { resolveAgentExecutableUpdate } from './agent-executable-update.ts';
 import { queryCodexNativeAccount } from './native-diagnostics.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 const label = z.string().min(1).max(320).refine(value => !/[\x00-\x1f\x7f]/.test(value));
 export const codexAccountSchema = z.object({
@@ -92,9 +94,16 @@ export class CodexAccountReader {
  * cannot start/resume a thread, send a prompt, or force token renewal. */
 export async function readCodexAccount(profile:AgentProfile,signal?:AbortSignal):Promise<CodexAccount>{
   if(profile.provider!=='codex')return {...unavailableCodexAccount('PROVIDER_UNSUPPORTED'),status:'unsupported'};
+  if(!profile.executable)return unavailableCodexAccount('EXECUTABLE_REQUIRED');
+  let resolvedExecutable=profile.executable;
+  if(isBareCommandName(resolvedExecutable)){
+    const found=resolveLocalExecutablePathSync(resolvedExecutable,{provider:'codex'});
+    if(!found.found)return unavailableCodexAccount('EXECUTABLE_UNAVAILABLE');
+    resolvedExecutable=found.executable;
+  }
   try {
     const environment=await nativeAgentEnvironment('codex',runtimeSettings(profile));
-    const executable=await resolveAgentExecutableUpdate({provider:'codex',executable:profile.executable!,executable_args:profile.executable_args});
+    const executable=await resolveAgentExecutableUpdate({provider:'codex',executable:resolvedExecutable,executable_args:profile.executable_args});
     return await queryCodexNativeAccount({executable:executable.executable,executableArgs:profile.executable_args,
       environment,nativeConfig:profile.native_config,signal},projectCodexAccount,unavailableCodexAccount);
   }catch{return unavailableCodexAccount('ACCOUNT_ENVIRONMENT_UNAVAILABLE');}

@@ -6,6 +6,8 @@ import { nativeAgentEnvironment } from './native-config.ts';
 import { runtimeSettings } from './runtime-settings.ts';
 import { resolveAgentExecutableUpdate } from './agent-executable-update.ts';
 import { redactClaudeAuthStatus } from './native-diagnostics.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 const label = z.string().min(1).max(320).refine(value => !/[\x00-\x1f\x7f]/.test(value));
 export const claudeAccountSchema = z.object({
@@ -42,9 +44,16 @@ export function projectClaudeAccount(value: unknown, exitCode: number, environme
 
 export async function readClaudeAccount(profile: AgentProfile, signal?:AbortSignal): Promise<ClaudeAccount> {
   if (profile.provider !== 'claude') return {...unavailableClaudeAccount('PROVIDER_UNSUPPORTED'), status:'unsupported'};
+  if (!profile.executable) return unavailableClaudeAccount('EXECUTABLE_REQUIRED');
+  let resolvedExecutable = profile.executable;
+  if (isBareCommandName(resolvedExecutable)) {
+    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: 'claude' });
+    if (!found.found) return unavailableClaudeAccount('EXECUTABLE_UNAVAILABLE');
+    resolvedExecutable = found.executable;
+  }
   try {
     const environment = { ...(await nativeAgentEnvironment('claude', runtimeSettings(profile))), DISABLE_AUTOUPDATER: '1' };
-    const executable = await resolveAgentExecutableUpdate({provider:'claude', executable:profile.executable!, executable_args:profile.executable_args});
+    const executable = await resolveAgentExecutableUpdate({provider:'claude', executable:resolvedExecutable, executable_args:profile.executable_args});
     return await new Promise(resolve => {
       execFile(executable.executable, [...profile.executable_args, 'auth', 'status'], {
         env:environment, cwd:os.tmpdir(), windowsHide:true, encoding:'utf8', timeout:10000, maxBuffer:65536,signal,

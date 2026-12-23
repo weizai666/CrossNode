@@ -21,6 +21,8 @@ import {
 } from './model-catalog.ts';
 import { terminateOwned } from './owned-process.ts';
 import { agentEnvironment } from './runtime-settings.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 type ObjectValue = Record<string, unknown>;
 const record = (value: unknown): value is ObjectValue =>
@@ -215,7 +217,12 @@ export async function readGrokModelCatalog(
   signal?: AbortSignal,
 ): Promise<ModelCatalog> {
   if (signal?.aborted) return emptyModelCatalog('grok', 'CANCELLED');
-  const executable = profile.executable?.trim() || 'grok';
+  let executable = profile.executable?.trim() || 'grok';
+  if (isBareCommandName(executable)) {
+    const found = resolveLocalExecutablePathSync(executable, { provider: 'grok' });
+    if (!found.found) return emptyModelCatalog('grok', 'EXECUTABLE_UNAVAILABLE');
+    executable = found.executable;
+  }
   const nativeConfig: GrokNativeConfig | undefined =
     profile.native_config?.kind === 'grok' ? profile.native_config : undefined;
   const baseEnv = agentEnvironment(profile.environment_keys ?? []);

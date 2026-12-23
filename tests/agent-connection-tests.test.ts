@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { enableAntigravityNodeHarnessForTest } from './helpers/antigravity-node-harness.ts';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
@@ -82,6 +83,7 @@ if (process.argv.includes('--version')) {
 }
 
 for (const version of ['1.5.27', '1.6.0']) test('Antigravity CLI check annotates only newer versions: ' + version, async t => {
+  enableAntigravityNodeHarnessForTest(t);
   const f = await setup(t);
   await fs.writeFile(f.draft.executable_args[0], `
     import { createInterface } from 'node:readline';

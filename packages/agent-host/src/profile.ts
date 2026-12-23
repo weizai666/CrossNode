@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { id } from '../../contracts/src/index.ts';
 import { modelIdentifierSchema } from '../../contracts/src/model-identifier.ts';
 import {
+  isNodeWrapperHarness,
   isValidAntigravityExecutable,
   MAX_CUSTOM_ARG_LENGTH,
   MAX_CUSTOM_ARGS,
@@ -230,6 +231,16 @@ export const agentProfileSchema = z
         message: 'DSH settings are only valid for DeepseekHarness.',
       });
     if (profile.provider === 'antigravity') {
+      if (
+        profile.executable_args.length > 0 &&
+        !isNodeWrapperHarness(profile.executable, profile.executable_args)
+      )
+        context.addIssue({
+          code: 'custom',
+          path: ['executable_args'],
+          message:
+            'Antigravity does not allow Node entry scripts; it must run directly via the official agy executable.',
+        });
       if (!isValidAntigravityExecutable(profile.executable, profile.executable_args))
         context.addIssue({
           code: 'custom',

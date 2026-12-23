@@ -76,9 +76,7 @@ test('native authorization returns immediately and records permission only, neve
 
 test('Antigravity supports Host permission scopes, Plan restoration, and workbench picker helpers',async t=>{
   const s=await setup(t),project_id=s.fixture.config.workspace.id;
-  const agyEntry=path.join(path.dirname(s.fixture.config.workspace.root),'never-launch-agy.mjs');
-  await fs.writeFile(agyEntry,'throw new Error("No model should launch");');
-  await s.call('agent_profiles.create',{id:'agy-agent',name:'Antigravity Agent',provider:'antigravity',node_id:'local',executable:process.execPath,executable_args:[agyEntry],web_search:'disabled'});
+  await s.call('agent_profiles.create',{id:'agy-agent',name:'Antigravity Agent',provider:'antigravity',node_id:'local',executable:'agy',web_search:'disabled'});
   const caps=await s.call('agent_profiles.controls',{agent_profile_id:'agy-agent'});
   assert.equal(caps.provider,'antigravity');
   assert.deepEqual(caps.permissions.map((p:any)=>p.id),['read_only','default','plan','full_access']);

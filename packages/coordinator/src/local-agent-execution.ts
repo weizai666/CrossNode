@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import { fail } from '../../contracts/src/index.ts';
 import { isPossibleProviderCommand } from '../../agent-host/src/runtime-recovery-probe.ts';
+import { ANTIGRAVITY_NODE_HARNESS_TEST_ENV } from '../../agent-host/src/agent-custom-args.ts';
 import { dshHomeProfilePrefix } from '../../agent-host/src/runtime-lease.ts';
 import { windowsExecution, windowsExecutorPath } from '../../p0-host/src/windows-executor.ts';
 import { isProtectedRuntime, protectedLauncherPath } from '../../platform/src/protected-runtime.ts';
@@ -21,15 +22,19 @@ export const localAgentSupervisorPath = () =>
  * EOF/SIGTERM before the bounded group-kill fallback. No shell is involved. */
 export function localAgentExecution(executable: string, args: string[], cwd: string,
   env: NodeJS.ProcessEnv, collect: Collect) {
+  const childEnv =
+    process.env[ANTIGRAVITY_NODE_HARNESS_TEST_ENV] === '1'
+      ? { ...env, [ANTIGRAVITY_NODE_HARNESS_TEST_ENV]: '1' }
+      : env;
   if (process.platform === 'win32') {
-    const result = windowsExecution(executable, args, cwd, env, collect);
+    const result = windowsExecution(executable, args, cwd, childEnv, collect);
     return Object.assign(result, {
       stop() { if (!result.child.stdin.writableEnded) result.child.stdin.end('C'); } });
   }
   if (!['darwin', 'linux'].includes(process.platform) || !path.isAbsolute(executable))
     fail('UNSUPPORTED', 'Local Agent execution requires an absolute executable on a supported platform.');
   const child: ChildProcessWithoutNullStreams = spawn(executable, args, {
-    cwd, env, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
+    cwd, env: childEnv, shell: false, detached: true, stdio: ['pipe', 'pipe', 'pipe'],
   });
   const result = { child, exitCode: null as number | null,
     error: null as null | {code: string; message: string} };

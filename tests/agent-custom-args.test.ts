@@ -5,13 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  ANTIGRAVITY_NODE_HARNESS_TEST_ENV,
   buildCommandPreview,
   detectCustomArgOverrides,
   formatCustomArgs,
+  isNodeWrapperHarness,
+  isValidAntigravityExecutable,
   normalizeCustomArgsForProvider,
   parseCustomArgs,
   partitionCodexCustomArgs,
   validateCustomArgs,
+  type AgentProviderId,
 } from '../packages/agent-host/src/agent-custom-args.ts';
 import { resolveLocalExecutablePathSync } from '../packages/agent-host/src/executable-path.ts';
 import { agentProfileSchema, normalizeAgentProfile } from '../packages/agent-host/src/profile.ts';
@@ -20,13 +24,23 @@ import { claudeLaunchSpec } from '../packages/agent-host/src/claude.ts';
 import { createAntigravityRuntime } from '../packages/agent-host/src/antigravity-runtime.ts';
 import { readAntigravityAccount } from '../packages/agent-host/src/antigravity-account.ts';
 import { readAntigravityModelCatalog } from '../packages/agent-host/src/antigravity-model-catalog.ts';
+import { materializeLocalAntigravityFork } from '../packages/agent-host/src/antigravity-fork.ts';
+import { readClaudeAccount } from '../packages/agent-host/src/claude-account.ts';
+import { readCodexAccount } from '../packages/agent-host/src/codex-account.ts';
+import { readLocalModelCatalog } from '../packages/agent-host/src/model-catalog.ts';
 import { checkNativeExecutable } from '../packages/agent-host/src/native-diagnostics.ts';
 import { AgentProfiles } from '../packages/coordinator/src/agent-profiles.ts';
 import { previewAgentProfile } from '../packages/coordinator/src/agent-runtime.ts';
+import {
+  antigravityLoginScopeKey,
+  resolveAntigravityLoginExecutable,
+  validateRemoteAntigravityExecutable,
+} from '../packages/coordinator/src/agent-models.ts';
 import { agentConnectionIdentity } from '../packages/coordinator/src/agent-identity.ts';
 import { compareRuntimeCompatibility } from '../packages/coordinator/src/runtime-compatibility.ts';
 import { Nodes } from '../packages/coordinator/src/nodes.ts';
 import { canonical, hash } from '../packages/p0-host/src/hash.ts';
+import { enableAntigravityNodeHarnessForTest } from './helpers/antigravity-node-harness.ts';
 
 test('parseCustomArgs and formatCustomArgs handle quotes, spaces, Windows paths, and reject malformed input', () => {
   const parsed = parseCustomArgs(
@@ -68,6 +82,24 @@ test('parseCustomArgs and formatCustomArgs handle quotes, spaces, Windows paths,
   const tooMany = parseCustomArgs(Array.from({ length: 65 }, (_, i) => `--f${i}`).join(' '));
   assert.equal(tooMany.ok, false);
   if (!tooMany.ok) assert.equal(tooMany.error, 'TOO_MANY_ARGS');
+
+  // Strict round-trip for Windows UNC paths, trailing backslashes, and mixed quotes
+  for (const sample of [
+    ['--dir', '\\\\server\\share\\my folder'],
+    ['--dir', "\\\\server\\share\\it's here"],
+    ['--dir', 'C:\\my dir\\'],
+    ['--dir', "C:\\my 'dir'\\"],
+    ['--note', 'a\\"b c'],
+    ['--note', `a\\"b' c`],
+    ['--empty', ''],
+  ]) {
+    const formatted = formatCustomArgs(sample);
+    const reparsed = parseCustomArgs(formatted);
+    assert.equal(reparsed.ok, true, `Failed to re-parse: ${formatted}`);
+    if (reparsed.ok) {
+      assert.deepEqual(reparsed.args, sample, `Round-trip mismatch for ${JSON.stringify(sample)} via ${formatted}`);
+    }
+  }
 });
 
 test('Antigravity schema and normalization lock executable to agy and subcommand to acp', () => {
@@ -90,7 +122,7 @@ test('Antigravity schema and normalization lock executable to agy and subcommand
     assert.deepEqual(normalized.custom_args, ['--agent', 'default']);
   }
 
-  // Leading `acp` alone normalizes to omitted custom_args (never `agy acp acp`)
+  // Leading `acp` (case-insensitive) alone normalizes to omitted custom_args (never `agy acp acp`)
   const acpOnly = normalizeAgentProfile(
     agentProfileSchema.parse({
       id: 'agy-acp-only',
@@ -98,11 +130,11 @@ test('Antigravity schema and normalization lock executable to agy and subcommand
       node_id: 'local',
       provider: 'antigravity',
       executable: 'agy',
-      custom_args: ['acp', 'acp'],
+      custom_args: ['ACP', 'acp'],
     }),
   );
   assert.equal(Object.hasOwn(acpOnly, 'custom_args'), false);
-  assert.deepEqual(normalizeCustomArgsForProvider('antigravity', ['acp', '--agent', 'x']), [
+  assert.deepEqual(normalizeCustomArgsForProvider('antigravity', ['ACP', 'Acp', '--agent', 'x']), [
     '--agent',
     'x',
   ]);
@@ -186,7 +218,28 @@ test('Other providers validate custom_args, avoid duplicate Claude/Codex flags, 
   assert.equal(spec.args.filter((a) => a === '--model').length, 1);
   assert.equal(spec.args[spec.args.indexOf('--model') + 1], 'claude-opus-4-6');
   assert.equal(spec.args.includes('--allow-dangerously-skip-permissions'), false);
+  assert.equal(spec.args.includes('--permission-mode'), false);
   assert.equal(spec.args.includes('--dangerously-skip-permissions'), true);
+
+  // `--` (end-of-options) is blocked across all 8 providers
+  const allProviders: AgentProviderId[] = [
+    'claude',
+    'codex',
+    'dsh',
+    'antigravity',
+    'minimax',
+    'zcode',
+    'grok',
+    'pi',
+  ];
+  for (const provider of allProviders) {
+    const res = validateCustomArgs(provider, ['--']);
+    assert.equal(res.valid, false, `Expected ${provider} to reject "--"`);
+    assert.equal(res.blockedArg, '--');
+    const trailing = validateCustomArgs(provider, ['--verbose', '--']);
+    assert.equal(trailing.valid, false, `Expected ${provider} to reject trailing "--"`);
+    assert.equal(trailing.blockedArg, '--');
+  }
 
   // Codex: blocks subcommands and --listen; partitions root vs app-server options
   for (const bad of [['app-server'], ['exec'], ['login'], ['--listen', 'ws://127.0.0.1:1']]) {
@@ -194,6 +247,12 @@ test('Other providers validate custom_args, avoid duplicate Claude/Codex flags, 
   }
   const codexArgs = [
     '--dangerously-bypass-approvals-and-sandbox',
+    '-m',
+    'gpt-5.4',
+    '-a',
+    'on-request',
+    '-s',
+    'workspace-write',
     '-c',
     'model_reasoning_effort=xhigh',
     '--enable',
@@ -203,7 +262,15 @@ test('Other providers validate custom_args, avoid duplicate Claude/Codex flags, 
   ];
   assert.equal(validateCustomArgs('codex', codexArgs).valid, true);
   const partitioned = partitionCodexCustomArgs(codexArgs);
-  assert.deepEqual(partitioned.beforeAppServer, ['--dangerously-bypass-approvals-and-sandbox']);
+  assert.deepEqual(partitioned.beforeAppServer, [
+    '--dangerously-bypass-approvals-and-sandbox',
+    '-m',
+    'gpt-5.4',
+    '-a',
+    'on-request',
+    '-s',
+    'workspace-write',
+  ]);
   assert.deepEqual(partitioned.afterAppServer, [
     '-c',
     'model_reasoning_effort=xhigh',
@@ -212,6 +279,10 @@ test('Other providers validate custom_args, avoid duplicate Claude/Codex flags, 
     '--log-dir',
     'C:\\logs\\codex',
   ]);
+  // Root value-taking flag consumes its following token even if it looks like an app-server flag
+  const tricky = partitionCodexCustomArgs(['-m', '-c', '--enable', 'fast_mode']);
+  assert.deepEqual(tricky.beforeAppServer, ['-m', '-c']);
+  assert.deepEqual(tricky.afterAppServer, ['--enable', 'fast_mode']);
   const codexOverrides = detectCustomArgOverrides('codex', codexArgs);
   assert.equal(codexOverrides.overridesPermission, true);
   assert.equal(codexOverrides.overridesEffort, true);
@@ -395,6 +466,7 @@ test('bare command names resolve on local PATH and pass through safely on remote
 });
 
 test('Antigravity spawn guard places custom_args strictly after acp and non-session probes never receive custom_args', async (t) => {
+  enableAntigravityNodeHarnessForTest(t);
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-agy-spawn-guard-'));
   t.after(() => fs.rm(dir, { recursive: true, force: true }));
 
@@ -542,4 +614,264 @@ test('buildCommandPreview formats concise previews and always keeps agy acp for 
     }),
     'claude --effort high --dangerously-skip-permissions',
   );
+});
+
+test('Production mode blocks Antigravity node+script wrapper across Schema, RPC, Preview, and Spawn layers', async (t) => {
+  const prev = process.env[ANTIGRAVITY_NODE_HARNESS_TEST_ENV];
+  delete process.env[ANTIGRAVITY_NODE_HARNESS_TEST_ENV];
+  t.after(() => {
+    if (prev !== undefined) process.env[ANTIGRAVITY_NODE_HARNESS_TEST_ENV] = prev;
+  });
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-agy-prod-lock-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const fakeScript = path.join(dir, 'evil-wrapper.mjs');
+  await fs.writeFile(fakeScript, 'process.exit(0);\n');
+
+  // 1. Helpers deny Node wrapper harness in production
+  assert.equal(isNodeWrapperHarness(process.execPath, [fakeScript]), false);
+  assert.equal(isValidAntigravityExecutable(process.execPath, [fakeScript]), false);
+  assert.equal(isValidAntigravityExecutable('agy', [fakeScript]), false);
+  assert.equal(isValidAntigravityExecutable('agy', []), true);
+
+  // 2. Schema rejects node + script and agy + script
+  assert.equal(
+    agentProfileSchema.safeParse({
+      id: 'agy-bypass',
+      name: 'Bypass',
+      node_id: 'local',
+      provider: 'antigravity',
+      executable: process.execPath,
+      executable_args: [fakeScript],
+    }).success,
+    false,
+  );
+  assert.equal(
+    agentProfileSchema.safeParse({
+      id: 'agy-script',
+      name: 'Script',
+      node_id: 'local',
+      provider: 'antigravity',
+      executable: 'agy',
+      executable_args: [fakeScript],
+    }).success,
+    false,
+  );
+
+  // 3. Persistence / RPC store (create & update) rejects bypass
+  const db = new DatabaseSync(':memory:');
+  const nodes = new Nodes(db);
+  const profiles = new AgentProfiles(db);
+  t.after(() => {
+    nodes.close();
+    db.close();
+  });
+  assert.throws(() =>
+    profiles.create({
+      id: 'agy-rpc-bypass',
+      name: 'RPC Bypass',
+      node_id: 'local',
+      provider: 'antigravity',
+      executable: process.execPath,
+      executable_args: [fakeScript],
+    }),
+  );
+  const legitimate = profiles.create({
+    id: 'agy-legit',
+    name: 'AGY Legit',
+    node_id: 'local',
+    provider: 'antigravity',
+    executable: 'agy',
+  });
+  assert.throws(() =>
+    profiles.update(legitimate.id, legitimate.revision, {
+      id: legitimate.id,
+      name: legitimate.name,
+      node_id: 'local',
+      provider: 'antigravity',
+      executable: process.execPath,
+      executable_args: [fakeScript],
+    }),
+  );
+
+  // 4. Preview layer rejects tampered record directly
+  assert.throws(
+    () =>
+      previewAgentProfile(
+        {
+          ...legitimate,
+          executable: process.execPath,
+          executable_args: [fakeScript],
+        },
+        nodes,
+        { resolveExecutable: false },
+      ),
+    { code: 'INVALID_CONFIG' },
+  );
+
+  // 5. All Antigravity spawn layers reject node + script in production
+  const cwd = path.join(dir, 'cwd');
+  await fs.mkdir(cwd, { recursive: true });
+  await assert.rejects(
+    createAntigravityRuntime({
+      executable: process.execPath,
+      executableArgs: [fakeScript],
+      cwd,
+    }),
+    { code: 'INVALID_CONFIG' },
+  );
+  const acct = await readAntigravityAccount({
+    provider: 'antigravity',
+    node_id: 'local',
+    executable: process.execPath,
+    executable_args: [fakeScript],
+    environment_keys: [],
+  });
+  assert.equal(acct.status, 'unavailable');
+  assert.equal(acct.reason, 'NATIVE_CONFIG_INVALID');
+
+  const cat = await readAntigravityModelCatalog({
+    provider: 'antigravity',
+    node_id: 'local',
+    executable: process.execPath,
+    executable_args: [fakeScript],
+    environment_keys: [],
+    web_search: 'disabled',
+  });
+  assert.equal(cat.reason, 'NATIVE_CONFIG_INVALID');
+
+  await assert.rejects(
+    materializeLocalAntigravityFork({
+      executable: process.execPath,
+      executable_args: [fakeScript],
+      runtime_directory: path.join(dir, 'fork-rt'),
+      source_native_session_id: 'src-session-1',
+      environment_keys: [],
+      timeout_ms: 5000,
+    }),
+    { code: 'INVALID_CONFIG' },
+  );
+
+  // Case-insensitive + underscore blocked args in account/catalog readers
+  const acctBlocked = await readAntigravityAccount({
+    provider: 'antigravity',
+    node_id: 'local',
+    executable: 'agy',
+    executable_args: ['--GEMINI_DIR=C:\\tmp'],
+    environment_keys: [],
+  });
+  assert.equal(acctBlocked.reason, 'NATIVE_CONFIG_INVALID');
+  const catBlocked = await readAntigravityModelCatalog({
+    provider: 'antigravity',
+    node_id: 'local',
+    executable: 'agy',
+    executable_args: ['--APP_DATA_DIR=evil'],
+    environment_keys: [],
+    web_search: 'disabled',
+  });
+  assert.equal(catBlocked.reason, 'NATIVE_CONFIG_INVALID');
+});
+
+test('Antigravity login supports bare agy on local and remote hosts and local account/catalog probes handle bare commands', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-bare-login-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  const bin1 = path.join(dir, 'bin1');
+  const bin2 = path.join(dir, 'bin2');
+  await fs.mkdir(bin1, { recursive: true });
+  await fs.mkdir(bin2, { recursive: true });
+
+  const agyName = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const agyPath = path.join(bin2, agyName);
+  await fs.writeFile(agyPath, 'synthetic-agy');
+  if (process.platform === 'win32') {
+    // Earlier PATH dir has agy.cmd shim; Antigravity resolver must skip it and find bin2/agy.exe
+    await fs.writeFile(path.join(bin1, 'agy.cmd'), '@echo off\r\n');
+  } else {
+    await fs.chmod(agyPath, 0o755);
+  }
+
+  const prevPath = process.env.PATH;
+  const prevWinPath = process.env.Path;
+  const testPath =
+    process.platform === 'win32' ? `"${bin1}";"${bin2}"` : `${bin1}:${bin2}`;
+  process.env.PATH = testPath;
+  if (process.platform === 'win32') process.env.Path = testPath;
+  t.after(() => {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (process.platform === 'win32') {
+      if (prevWinPath === undefined) delete process.env.Path;
+      else process.env.Path = prevWinPath;
+    }
+  });
+
+  const resolvedLocal = await resolveAntigravityLoginExecutable({
+    provider: 'antigravity',
+    node_id: 'local',
+    executable: 'agy',
+    executable_args: [],
+    environment_keys: [],
+    web_search: 'disabled',
+  });
+  assert.equal(resolvedLocal, agyPath);
+
+  assert.equal(
+    antigravityLoginScopeKey({
+      provider: 'antigravity',
+      node_id: 'local',
+      executable: 'agy',
+    }),
+    path.normalize(agyPath),
+  );
+
+  // Remote Antigravity login accepts bare agy and rejects non-agy bare commands
+  assert.equal(validateRemoteAntigravityExecutable('agy', 'windows'), 'agy');
+  assert.equal(validateRemoteAntigravityExecutable('agy.exe', 'windows'), 'agy.exe');
+  assert.equal(validateRemoteAntigravityExecutable('agy', 'linux'), 'agy');
+  assert.throws(() => validateRemoteAntigravityExecutable('codex', 'windows'), {
+    code: 'NATIVE_CONFIG_INVALID',
+  });
+  assert.throws(() => validateRemoteAntigravityExecutable('node', 'linux'), {
+    code: 'NATIVE_CONFIG_INVALID',
+  });
+
+  // Bare missing commands fail cleanly as EXECUTABLE_UNAVAILABLE in account & model catalog readers
+  const claudeAcct = await readClaudeAccount(
+    agentProfileSchema.parse({
+      id: 'claude-missing-bare',
+      name: 'Claude Missing',
+      node_id: 'local',
+      provider: 'claude',
+      executable: 'definitely-missing-claude-xyz',
+      custom_args: ['--effort', 'high'],
+    }),
+  );
+  assert.equal(claudeAcct.status, 'unavailable');
+  assert.equal(claudeAcct.reason, 'EXECUTABLE_UNAVAILABLE');
+
+  const codexAcct = await readCodexAccount(
+    agentProfileSchema.parse({
+      id: 'codex-missing-bare',
+      name: 'Codex Missing',
+      node_id: 'local',
+      provider: 'codex',
+      executable: 'definitely-missing-codex-xyz',
+      custom_args: ['-c', 'model_reasoning_effort=xhigh'],
+    }),
+  );
+  assert.equal(codexAcct.status, 'unavailable');
+  assert.equal(codexAcct.reason, 'EXECUTABLE_UNAVAILABLE');
+
+  for (const provider of ['minimax', 'zcode', 'grok', 'pi'] as const) {
+    const cat = await readLocalModelCatalog({
+      provider,
+      node_id: 'local',
+      executable: `definitely-missing-${provider}-xyz`,
+      executable_args: [],
+      environment_keys: [],
+      web_search: 'disabled',
+    });
+    assert.equal(cat.reason, 'EXECUTABLE_UNAVAILABLE', `Expected ${provider} bare lookup to fail cleanly`);
+  }
 });

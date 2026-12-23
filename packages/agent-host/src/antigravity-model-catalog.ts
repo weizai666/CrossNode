@@ -41,7 +41,7 @@ const effortId = /^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/;
 const label = (value: unknown, fallback: string) =>
   typeof value === 'string' && value.length > 0 && value.length <= 200 && !/[\x00-\x1f\x7f]/.test(value) ? value : fallback;
 const BLOCKED_ARG_PATTERN =
-  /^--(?:dangerously-skip-permissions|gemini-dir|app-data-dir|include-default-customizations|config|permission|mode)(?:=|$)/;
+  /^--(?:dangerously-skip-permissions|gemini[-_]dir|app[-_]data[-_]dir|include[-_]default[-_]customizations|disable[-_]telemetry|config|permission|permission[-_]mode|mode)(?:=|$)/i;
 const MAX_FRAME_BYTES = 1024 * 1024;
 /** Per-model thought-level reads share this budget; models left unread keep the session-wide list. */
 const THOUGHT_LEVEL_BUDGET_MS = 6000;

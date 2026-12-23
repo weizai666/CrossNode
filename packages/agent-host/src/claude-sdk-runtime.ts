@@ -67,6 +67,7 @@ export async function prepareClaudeSdkRuntime(options:ClaudeRuntimeOptions,
       const customOverrides=detectCustomArgOverrides('claude',customArgs);
       const customHasPermissionMode=customArgs.some(arg=>/^--permission-mode(?:=|$)/.test(arg));
       const customHasSkipPermissions=customArgs.some(arg=>/^--(?:dangerously-skip-permissions|allow-dangerously-skip-permissions)(?:=|$)/.test(arg));
+      const customHasDangerousSkip=customArgs.some(arg=>/^--dangerously-skip-permissions(?:=|$)/.test(arg));
       const filterConflictingSdkArgs=(sdkArgs:readonly string[])=>{
         if(!customArgs.length)return [...sdkArgs];
         const out:string[]=[];
@@ -80,7 +81,7 @@ export async function prepareClaudeSdkRuntime(options:ClaudeRuntimeOptions,
             if(arg==='--effort')i++;
             continue;
           }
-          if(customHasPermissionMode&&(arg==='--permission-mode'||arg.startsWith('--permission-mode='))){
+          if((customHasPermissionMode||customHasDangerousSkip)&&(arg==='--permission-mode'||arg.startsWith('--permission-mode='))){
             if(arg==='--permission-mode')i++;
             continue;
           }

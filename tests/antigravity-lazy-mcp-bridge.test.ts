@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import { enableAntigravityNodeHarnessForTest } from './helpers/antigravity-node-harness.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -660,7 +661,8 @@ test('Antigravity MCP collision guardrail blocks colliding names/prefixes while 
   }
 });
 
-test('createAntigravityRuntime blocks spawn before exec on colliding external MCP names', async () => {
+test('createAntigravityRuntime blocks spawn before exec on colliding external MCP names', async (t) => {
+  enableAntigravityNodeHarnessForTest(t);
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-agy-spawn-guard-'));
   try {
     const geminiDir = path.join(dir, '.gemini');

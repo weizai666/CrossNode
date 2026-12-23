@@ -6,6 +6,8 @@ import { RuntimeBridgeGate } from './runtime-bridge-gate.ts';
 import { RuntimeShutdownInbox } from './runtime-shutdown.ts';
 import { nativeAgentEnvironment } from './native-config.ts';
 import { nodeChildEnvironment } from './runtime-settings.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 import {
   CompactReceiptCollector,
   compactReceiptFilename,
@@ -122,9 +124,21 @@ async function main(): Promise<void> {
     const environment = input.runtime
       ? await nativeAgentEnvironment('claude', input.runtime)
       : nodeChildEnvironment();
+    let resolvedExecutable = input.executable;
+    if (isBareCommandName(resolvedExecutable)) {
+      const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: 'claude' });
+      if (!found.found) {
+        throw Object.assign(
+          new Error(`Could not find "${resolvedExecutable}" on PATH.`),
+          { code: 'EXECUTABLE_UNAVAILABLE' },
+        );
+      }
+      resolvedExecutable = found.executable;
+    }
     runtime = await createClaudeRuntime({
-      executable: input.executable,
+      executable: resolvedExecutable,
       executableArgs: input.executable_args,
+      customArgs: input.runtime?.custom_args,
       cwd: input.native_cwd,
       mcpConfig: gate.mcpConfig,
       env: environment,

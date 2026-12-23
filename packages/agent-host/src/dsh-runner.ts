@@ -14,6 +14,8 @@ import { dshControlIntentSchema } from './dsh-control-state.ts';
 import { nativeApprovalBroker } from './native-approval.ts';
 import { nativeUserInputBroker } from './native-user-input.ts';
 import { BridgeClient } from '../../mcp-bridge/src/client.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 
 const input = z
   .object({
@@ -74,9 +76,21 @@ try {
   if (!input.runtime.dsh) throw Object.assign(new Error('A controlled DSH profile is required.'), {code: 'INVALID_CONFIG'});
   const mcp = JSON.parse(await fs.readFile(input.mcp_config,'utf8'));
   const bridge = new BridgeClient(JSON.parse(await fs.readFile(mcp.mcpServers.crossnode.env.CROSSNODE_BRIDGE_CONFIG,'utf8')));
+  let resolvedExecutable = input.executable;
+  if (isBareCommandName(resolvedExecutable)) {
+    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: 'dsh' });
+    if (!found.found) {
+      throw Object.assign(
+        new Error(`Could not find "${resolvedExecutable}" on PATH.`),
+        { code: 'EXECUTABLE_UNAVAILABLE' },
+      );
+    }
+    resolvedExecutable = found.executable;
+  }
   const result = await runDsh({
-    executable: input.executable,
+    executable: resolvedExecutable,
     executableArgs: input.executable_args,
+    customArgs: input.runtime.custom_args,
     cwd: input.native_cwd ?? path.dirname(input.mcp_config),
     imageOutputDir: path.dirname(input.mcp_config),
     mode: input.mode,

@@ -70,8 +70,8 @@ test('agent-test-runner prepares default ~/.gemini before nativeAgentEnvironment
     t.after(() => fs.rm(workDir, { recursive: true, force: true }).catch(() => {}));
 
     const runnerPath = path.resolve('packages/agent-host/src/agent-test-runner.ts');
-    const fakeExe = path.join(workDir, 'fake-agy.cmd');
-    await fs.writeFile(fakeExe, '@echo off\r\nexit /b 1\r\n');
+    const fakeExe = path.join(workDir, 'agy.exe');
+    await fs.writeFile(fakeExe, 'not-a-real-binary');
 
     const runTestRunner = async (
       homeDir: string,

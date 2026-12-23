@@ -4,6 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
+import { enableAntigravityNodeHarnessForFile } from './helpers/antigravity-node-harness.ts';
+enableAntigravityNodeHarnessForFile();
 import {
   createAntigravityRuntime,
   verifyAntigravityTranscriptTurnDone,

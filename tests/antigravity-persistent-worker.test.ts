@@ -1,4 +1,5 @@
 import {test} from 'node:test';
+import {enableAntigravityNodeHarnessForTest} from './helpers/antigravity-node-harness.ts';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -11,6 +12,7 @@ import {controlFilename} from '../packages/agent-host/src/runtime-control.ts';
 
 test('Antigravity worker keeps project cwd private, reuses exact context and fences stale native stop',
   {skip:process.platform!=='win32',timeout:20000},async t=>{
+  enableAntigravityNodeHarnessForTest(t);
   const directory=await fs.mkdtemp(path.join(os.tmpdir(),'crossnode-agy-worker-'));
   const cli=path.join(directory,'fixture.mjs'),command=path.join(directory,'command.json'),boot=path.join(directory,'boot.json');
   const mcp=path.join(directory,'mcp.json'),bridge=path.join(directory,'bridge.json'),token=path.join(directory,'token');

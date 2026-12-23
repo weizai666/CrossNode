@@ -3,6 +3,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test, type TestContext } from 'node:test';
+import { enableAntigravityNodeHarnessForFile } from './helpers/antigravity-node-harness.ts';
+enableAntigravityNodeHarnessForFile();
 import { antigravityAccount, antigravityModels, applyAntigravityAvailableModels, readAntigravityModelCatalog } from '../packages/agent-host/src/antigravity-model-catalog.ts';
 import { readAntigravityAccount } from '../packages/agent-host/src/antigravity-account.ts';
 import { modelCatalogSchema, readLocalModelCatalog, type CatalogProfile } from '../packages/agent-host/src/model-catalog.ts';

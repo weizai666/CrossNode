@@ -328,47 +328,55 @@ export async function readLocalModelCatalog(
   options: { configOnly?: boolean } = {},
 ): Promise<ModelCatalog> {
   signal?.throwIfAborted();
+  let resolvedProfile = profile;
+  if (profile.executable && isBareCommandName(profile.executable)) {
+    const found = resolveLocalExecutablePathSync(profile.executable, { provider: profile.provider });
+    if (!found.found) {
+      return emptyModelCatalog(
+        profile.provider,
+        found.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID'
+          ? 'NATIVE_CONFIG_INVALID'
+          : 'EXECUTABLE_UNAVAILABLE',
+      );
+    }
+    resolvedProfile = { ...profile, executable: found.executable };
+  }
   // Antigravity only advertises selectable models through ACP session/new
   // configOptions; read them from a throwaway, prompt-free context.
-  if (profile.provider === 'antigravity') {
+  if (resolvedProfile.provider === 'antigravity') {
     const { readAntigravityModelCatalog } = await import('./antigravity-model-catalog.ts');
-    return readAntigravityModelCatalog(profile, timeoutMs, signal);
+    return readAntigravityModelCatalog(resolvedProfile, timeoutMs, signal);
   }
-  if (profile.provider === 'minimax') {
+  if (resolvedProfile.provider === 'minimax') {
     const { readMinimaxModelCatalog } = await import('./minimax-model-catalog.ts');
-    return readMinimaxModelCatalog(profile, timeoutMs, signal);
+    return readMinimaxModelCatalog(resolvedProfile, timeoutMs, signal);
   }
-  if (profile.provider === 'zcode') {
+  if (resolvedProfile.provider === 'zcode') {
     const { readZcodeModelCatalog } = await import('./zcode-model-catalog.ts');
-    return readZcodeModelCatalog(profile, { timeoutMs, signal, probeServer: !options.configOnly });
+    return readZcodeModelCatalog(resolvedProfile, { timeoutMs, signal, probeServer: !options.configOnly });
   }
-  if (profile.provider === 'grok') {
+  if (resolvedProfile.provider === 'grok') {
     const { readGrokModelCatalog } = await import('./grok-model-catalog.ts');
-    return readGrokModelCatalog(profile, signal);
+    return readGrokModelCatalog(resolvedProfile, signal);
   }
-  if (profile.provider === 'pi') {
-    if (!profile.executable) return emptyModelCatalog('pi', 'EXECUTABLE_REQUIRED');
-    if (profile.native_config && profile.native_config.kind !== 'pi')
+  if (resolvedProfile.provider === 'pi') {
+    if (!resolvedProfile.executable) return emptyModelCatalog('pi', 'EXECUTABLE_REQUIRED');
+    if (resolvedProfile.native_config && resolvedProfile.native_config.kind !== 'pi')
       return emptyModelCatalog('pi', 'NATIVE_CONFIG_INVALID');
     const { readPiModelCatalog } = await import('./pi-model-catalog.ts');
     return readPiModelCatalog(
       {
-        executable: profile.executable,
-        executable_args: profile.executable_args,
-        environment_keys: profile.environment_keys,
-        native_config: profile.native_config?.kind === 'pi' ? profile.native_config : undefined,
+        executable: resolvedProfile.executable,
+        executable_args: resolvedProfile.executable_args,
+        environment_keys: resolvedProfile.environment_keys,
+        native_config: resolvedProfile.native_config?.kind === 'pi' ? resolvedProfile.native_config : undefined,
         timeout_ms: timeoutMs,
       },
       signal,
     );
   }
-  if (!profile.executable) return emptyModelCatalog(profile.provider, 'EXECUTABLE_REQUIRED');
-  let resolvedExecutable = profile.executable;
-  if (isBareCommandName(resolvedExecutable)) {
-    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: profile.provider });
-    if (!found.found) return emptyModelCatalog(profile.provider, 'EXECUTABLE_UNAVAILABLE');
-    resolvedExecutable = found.executable;
-  }
+  if (!resolvedProfile.executable) return emptyModelCatalog(resolvedProfile.provider, 'EXECUTABLE_REQUIRED');
+  const resolvedExecutable = resolvedProfile.executable;
   if (profile.native_config && profile.native_config.kind !== profile.provider)
     return emptyModelCatalog(profile.provider, 'NATIVE_CONFIG_INVALID');
   if (profile.provider === 'dsh' && profile.native_config?.kind === 'dsh') {

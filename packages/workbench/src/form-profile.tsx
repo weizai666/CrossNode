@@ -170,11 +170,13 @@ function configProblems(d: Draft): string[] {
   if (
     d.provider === "antigravity" &&
     d.executable.trim() &&
-    !d.executable_arg.trim() &&
     !isAntigravityBinaryName(d.executable.trim())
   )
     out.push(agentT("Antigravity 命令必须为 agy（或 agy / agy.exe 的绝对路径）", 'Antigravity command must be "agy" (or an absolute path to agy / agy.exe)'));
+  if (d.provider === "antigravity" && d.executable_arg.trim())
+    out.push(agentT("Antigravity 不支持 Node 入口脚本，必须直接通过 agy 启动", "Antigravity does not allow Node entry scripts; it must run directly via agy"));
   if (
+    d.provider !== "antigravity" &&
     d.executable_arg &&
     !(
       isAbsolutePath(d.executable_arg) &&
@@ -350,7 +352,12 @@ function toProfile(d: Draft): Params<"agent_profiles.create"> {
     node_id: d.node_id,
     provider: d.provider,
     ...(d.executable.trim() ? { executable: d.executable.trim() } : {}),
-    executable_args: d.executable_arg.trim() ? [d.executable_arg.trim()] : [],
+    executable_args:
+      d.provider === "antigravity"
+        ? []
+        : d.executable_arg.trim()
+          ? [d.executable_arg.trim()]
+          : [],
     ...(() => {
       const checked = validateArgsText(d.provider, d.custom_args);
       return !checked.error && checked.args.length ? { custom_args: checked.args } : {};
@@ -528,7 +535,7 @@ function AdvancedProfileEditor({
       ...(!profile && d.web_search ? { web_search: d.web_search } : {}),
       node_id: d.node_id,
       executable: d.executable,
-      executable_arg: d.executable_args[0] ?? "",
+      executable_arg: d.provider === "antigravity" ? "" : (d.executable_args[0] ?? ""),
       name: draft.name || d.name,
       id: profile || draft.id ? draft.id : candidate.candidate_id,
     });
@@ -568,15 +575,19 @@ function AdvancedProfileEditor({
     );
     if (!selected || selected.cancelled || !selected.path) return;
     const file = selected.path;
-    setDraft((d) =>
-      script || /\.(?:js|mjs|cjs)$/i.test(file)
+    setDraft((d) => {
+      if (d.provider === "antigravity") {
+        // Antigravity must never be routed through a Node JS wrapper script.
+        return { ...d, executable: file, executable_arg: "" };
+      }
+      return script || /\.(?:js|mjs|cjs)$/i.test(file)
         ? { ...d, executable: selected.node_executable, executable_arg: file }
         : {
             ...d,
             executable: selected.executable ?? file,
             executable_arg: selected.executable_args[0] ?? "",
-          },
-    );
+          };
+    });
   };
   const testProblem = bindingProblem ?? configProblems(resolved)[0] ?? null;
   const testProfile = toDraftProfile(resolved);

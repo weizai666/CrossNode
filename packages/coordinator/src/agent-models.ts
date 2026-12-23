@@ -64,13 +64,26 @@ export function validateRemoteAntigravityExecutable(
   executable: string | undefined,
   remotePlatform: 'linux' | 'windows' = 'windows',
 ): string {
+  if (!executable || UNSAFE_REMOTE_AGY_PATH.test(executable)) {
+    fail(
+      'EXECUTABLE_UNAVAILABLE',
+      remotePlatform === 'windows'
+        ? 'Choose the Antigravity CLI program on the remote Windows host first.'
+        : 'Choose the Antigravity CLI program on the remote host first.',
+    );
+  }
+  if (isBareCommandName(executable)) {
+    const valid =
+      remotePlatform === 'windows'
+        ? /^agy(?:\.exe)?$/i.test(executable)
+        : executable === 'agy';
+    if (!valid) {
+      fail('NATIVE_CONFIG_INVALID', 'Sign-in is only offered for the Antigravity CLI (agy).');
+    }
+    return executable;
+  }
   if (remotePlatform === 'windows') {
-    if (
-      !executable ||
-      !/^[A-Za-z]:[\\/]/.test(executable) ||
-      !path.win32.isAbsolute(executable) ||
-      UNSAFE_REMOTE_AGY_PATH.test(executable)
-    ) {
+    if (!/^[A-Za-z]:[\\/]/.test(executable) || !path.win32.isAbsolute(executable)) {
       fail('EXECUTABLE_UNAVAILABLE', 'Choose the Antigravity CLI program on the remote Windows host first.');
     }
     if (!/^agy(?:\.exe)?$/i.test(path.win32.basename(executable))) {
@@ -78,7 +91,7 @@ export function validateRemoteAntigravityExecutable(
     }
     return path.win32.normalize(executable);
   }
-  if (!executable || !path.posix.isAbsolute(executable) || UNSAFE_REMOTE_AGY_PATH.test(executable)) {
+  if (!path.posix.isAbsolute(executable)) {
     fail('EXECUTABLE_UNAVAILABLE', 'Choose the Antigravity CLI program on the remote host first.');
   }
   if (path.posix.basename(executable) !== 'agy') {
@@ -97,13 +110,20 @@ export function antigravityLoginScopeKey(
 ): string | undefined {
   if (profile.provider !== 'antigravity') return undefined;
   if (profile.node_id === 'local') {
-    return profile.executable ? path.normalize(profile.executable) : undefined;
+    if (!profile.executable) return undefined;
+    if (isBareCommandName(profile.executable)) {
+      const found = resolveLocalExecutablePathSync(profile.executable, { provider: 'antigravity' });
+      if (found.found) return path.normalize(found.executable);
+    }
+    return path.normalize(profile.executable);
   }
   if (!profile.executable) return undefined;
   const isWindows = remotePlatform === 'windows';
-  const normalized = isWindows
-    ? path.win32.normalize(profile.executable).toLowerCase()
-    : path.posix.normalize(profile.executable);
+  const normalized = isBareCommandName(profile.executable)
+    ? (isWindows ? profile.executable.toLowerCase() : profile.executable)
+    : isWindows
+      ? path.win32.normalize(profile.executable).toLowerCase()
+      : path.posix.normalize(profile.executable);
   const native = profile.native_config?.kind === 'antigravity' ? profile.native_config : undefined;
   const appDir = native?.app_data_dir ?? 'crossnode';
   const geminiDir = native?.gemini_dir
@@ -117,7 +137,19 @@ export async function resolveAntigravityLoginExecutable(profile: CatalogProfile)
     fail('INVALID_REQUEST', 'Sign-in is only offered for Antigravity CLI.');
   if (profile.node_id !== 'local')
     fail('AGENT_PLATFORM_UNSUPPORTED', 'Antigravity CLI sign-in runs on this computer only.');
-  return profile.executable ?? (await quotaExecutable(profile));
+  const raw = profile.executable ?? (await quotaExecutable(profile));
+  if (!raw) return undefined;
+  if (isBareCommandName(raw)) {
+    const found = resolveLocalExecutablePathSync(raw, { provider: 'antigravity' });
+    if (!found.found) {
+      if (found.reason === 'ANTIGRAVITY_EXECUTABLE_INVALID') {
+        fail('NATIVE_CONFIG_INVALID', 'Sign-in is only offered for the Antigravity CLI (agy).');
+      }
+      fail('EXECUTABLE_UNAVAILABLE', 'The Antigravity CLI program was not found on PATH.');
+    }
+    return found.executable;
+  }
+  return raw;
 }
 
 const REMOTE_AGY_LOGIN_EVAL = [
@@ -125,7 +157,25 @@ const REMOTE_AGY_LOGIN_EVAL = [
   "import * as fs from 'node:fs';",
   "import * as os from 'node:os';",
   "import * as path from 'node:path';",
-  "const [exe, appDir, explicitGeminiDir, forceSshFallback] = process.argv.slice(1);",
+  "const [rawExe, appDir, explicitGeminiDir, forceSshFallback] = process.argv.slice(1);",
+  "let exe = rawExe;",
+  "if (!path.isAbsolute(exe)) {",
+  "  const pathValue = process.platform === 'win32' ? (process.env.PATH || process.env.Path || '') : (process.env.PATH || '');",
+  "  const dirs = pathValue.split(path.delimiter).map(s => s.trim().replace(/^\"+|\"+$/g, '')).filter(Boolean);",
+  "  const names = process.platform === 'win32' ? (/\\.exe$/i.test(exe) ? [exe] : [exe + '.exe', exe]) : [exe];",
+  "  let found = null;",
+  "  for (const dir of dirs) {",
+  "    for (const candidateName of names) {",
+  "      const candidate = path.join(dir, candidateName);",
+  "      try {",
+  "        if (fs.existsSync(candidate) && fs.statSync(candidate).isFile() && /^agy(?:\\.exe)?$/i.test(path.basename(candidate))) { found = candidate; break; }",
+  "      } catch {}",
+  "    }",
+  "    if (found) break;",
+  "  }",
+  "  if (!found) { process.stderr.write('Could not find \"' + exe + '\" on PATH.\\n'); process.exit(1); }",
+  "  exe = found;",
+  "}",
   "const home = process.platform === 'win32' ? (process.env.USERPROFILE || process.env.HOME || os.homedir()) : (process.env.HOME || os.homedir());",
   "const geminiDir = explicitGeminiDir || path.join(home, '.gemini');",
   "const nsDir = path.join(geminiDir, appDir || 'crossnode');",

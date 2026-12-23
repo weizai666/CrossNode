@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
+import { enableAntigravityNodeHarnessForTest } from './helpers/antigravity-node-harness.ts';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
@@ -106,6 +107,7 @@ test('readAntigravityQuota rejects blocked CLI flags and reports missing executa
 test(
   'readQuotaProfile and dashboard.profile_quota parse Antigravity JSON /usage output across platforms',
   async (t: TestContext) => {
+    enableAntigravityNodeHarnessForTest(t);
     const directory = await fs.mkdtemp(
       path.join(await fs.realpath(os.tmpdir()), 'crossnode-agy-quota-test-'),
     );

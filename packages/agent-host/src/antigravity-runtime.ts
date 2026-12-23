@@ -944,7 +944,7 @@ function validateAntigravitySessionOptions(options: AntigravityRuntimeOptions): 
 }
 
 function assertValidAntigravityExecutableArgs(executableArgs?: string[]): void {
-  if ((executableArgs ?? []).some(value => /^--(?:dangerously-skip-permissions|gemini[-_]dir|app[-_]data[-_]dir|include[-_]default[-_]customizations|disable[-_]telemetry|config|permission|mode)(?:=|$)/.test(value)))
+  if ((executableArgs ?? []).some(value => /^--(?:dangerously-skip-permissions|gemini[-_]dir|app[-_]data[-_]dir|include[-_]default[-_]customizations|disable[-_]telemetry|config|permission|permission[-_]mode|mode)(?:=|$)/i.test(value)))
     throw error('INVALID_CONFIG', 'Antigravity runtime policy cannot be overridden by executable arguments.');
 }
 

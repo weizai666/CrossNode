@@ -5,10 +5,22 @@ export const MAX_CUSTOM_ARGS = 64;
 export const MAX_CUSTOM_ARG_LENGTH = 2048;
 
 export const BARE_COMMAND_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+export const ANTIGRAVITY_NODE_HARNESS_TEST_ENV = 'CROSSNODE_TEST_ALLOW_ANTIGRAVITY_NODE_HARNESS';
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const ANTIGRAVITY_BINARY_PATTERN = /^agy(?:\.exe)?$/i;
 const NODE_BINARY_PATTERN = /^node(?:\.exe)?$/i;
 const JS_WRAPPER_PATTERN = /\.(?:js|mjs|cjs)$/i;
+
+function isAntigravityNodeHarnessTestEnabled(): boolean {
+  try {
+    return (
+      typeof process !== 'undefined' &&
+      process?.env?.[ANTIGRAVITY_NODE_HARNESS_TEST_ENV] === '1'
+    );
+  } catch {
+    return false;
+  }
+}
 
 export type ParseCustomArgsResult =
   | { ok: true; args: string[] }
@@ -126,7 +138,7 @@ export function formatCustomArgs(args: readonly string[] | undefined): string {
     .map((arg) => {
       if (arg === '') return '""';
       if (!/[\s"']/.test(arg)) return arg;
-      if (!arg.includes('"') && !arg.endsWith('\\')) return `"${arg}"`;
+      if (!arg.includes('"') && !arg.includes('\\')) return `"${arg}"`;
       if (!arg.includes("'")) return `'${arg}'`;
       const escaped = arg.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       return `"${escaped}"`;
@@ -149,15 +161,16 @@ export function isAntigravityBinaryName(executable: string): boolean {
 }
 
 /**
- * Isolated test harnesses invoke fake ACP servers via `node <script.mjs>` where
- * `executable_args` carries the single absolute JS wrapper script. The UI never
- * exposes `executable_args` for Antigravity, so user-configured profiles always
- * pass through `isAntigravityBinaryName`.
+ * Isolated fake-ACP test harnesses invoke `node <script.mjs>` via
+ * `executable_args`. In production and in the browser UI this is strictly
+ * disabled; it is enabled only when `CROSSNODE_TEST_ALLOW_ANTIGRAVITY_NODE_HARNESS=1`
+ * is explicitly set by a test process.
  */
 export function isNodeWrapperHarness(
   executable: string | undefined,
   executableArgs?: readonly string[],
 ): boolean {
+  if (!isAntigravityNodeHarnessTestEnabled()) return false;
   if (!executable || !executableArgs || executableArgs.length !== 1) return false;
   return (
     NODE_BINARY_PATTERN.test(executableBasename(executable)) &&
@@ -169,15 +182,16 @@ export function isValidAntigravityExecutable(
   executable: string | undefined,
   executableArgs?: readonly string[],
 ): boolean {
-  if (!executable) return true;
-  if (isAntigravityBinaryName(executable)) return true;
+  const hasExecutableArgs = Boolean(executableArgs && executableArgs.length > 0);
+  if (!executable) return !hasExecutableArgs;
+  if (isAntigravityBinaryName(executable)) return !hasExecutableArgs;
   return isNodeWrapperHarness(executable, executableArgs);
 }
 
 /**
  * Strip provider-owned leading protocol subcommand duplicates when normalizing
- * user input (for Antigravity, any leading `acp` tokens are stripped so the
- * spawned argv is always `agy acp ...`, never `agy acp acp ...`).
+ * user input (for Antigravity, any leading `acp` tokens are stripped
+ * case-insensitively so the spawned argv is always `agy acp ...`).
  */
 export function normalizeCustomArgsForProvider(
   provider: AgentProviderId,
@@ -186,7 +200,7 @@ export function normalizeCustomArgsForProvider(
   if (!args || args.length === 0) return [];
   const next = [...args];
   if (provider === 'antigravity') {
-    while (next.length > 0 && next[0] === 'acp') {
+    while (next.length > 0 && next[0]!.toLowerCase() === 'acp') {
       next.shift();
     }
   }
@@ -294,6 +308,18 @@ export function validateCustomArgs(
   const normalized = normalizeCustomArgsForProvider(provider, rawArgs);
   if (normalized.length === 0) {
     return { valid: true, normalized: [] };
+  }
+
+  for (const arg of normalized) {
+    if (arg === '--') {
+      return {
+        valid: false,
+        normalized,
+        blockedArg: '--',
+        reason:
+          'Custom arguments cannot contain "--" (end-of-options separator) because it interferes with managed CLI arguments.',
+      };
+    }
   }
 
   if (provider === 'antigravity') {
@@ -565,6 +591,25 @@ export function detectCustomArgOverrides(
 
 const CODEX_APP_SERVER_ONLY_VALUE_FLAGS = new Set(['--log-dir', '--startup-client-info']);
 const CODEX_APP_SERVER_ONLY_BOOL_FLAGS = new Set(['--analytics-default-enabled']);
+const CODEX_ROOT_VALUE_FLAGS = new Set([
+  '-m',
+  '--model',
+  '-a',
+  '--ask-for-approval',
+  '-s',
+  '--sandbox',
+  '-p',
+  '--profile',
+  '-C',
+  '--cd',
+  '--add-dir',
+  '-i',
+  '--image',
+  '--local-provider',
+  '--remote',
+  '--remote-auth-token-env',
+  '--env',
+]);
 
 /**
  * Partition Codex custom args into root options (before `app-server`, e.g.
@@ -603,6 +648,9 @@ export function partitionCodexCustomArgs(args: readonly string[] | undefined): {
       continue;
     }
     beforeAppServer.push(arg);
+    if (CODEX_ROOT_VALUE_FLAGS.has(arg) && i + 1 < args.length) {
+      beforeAppServer.push(args[++i]!);
+    }
   }
   return { beforeAppServer, afterAppServer };
 }

@@ -13,6 +13,8 @@ import { nativeControlsSchema } from './native-controls.ts';
 import { nativeApprovalBroker } from './native-approval.ts';
 import { nativeUserInputBroker } from './native-user-input.ts';
 import { nativeElicitationBroker } from './native-elicitation.ts';
+import { isBareCommandName } from './agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from './executable-path.ts';
 const input = z
   .object({
     provider: z.literal('codex'),
@@ -70,10 +72,22 @@ try {
     JSON.parse(await fs.readFile(mcp.mcpServers.crossnode.env.CROSSNODE_BRIDGE_CONFIG, 'utf8')),
   );
   phase = 'preparing_agent';
+  let resolvedExecutable = input.executable;
+  if (isBareCommandName(resolvedExecutable)) {
+    const found = resolveLocalExecutablePathSync(resolvedExecutable, { provider: 'codex' });
+    if (!found.found) {
+      throw Object.assign(
+        new Error(`Could not find "${resolvedExecutable}" on PATH.`),
+        { code: 'EXECUTABLE_UNAVAILABLE' },
+      );
+    }
+    resolvedExecutable = found.executable;
+  }
   const result = await runCodex({
-    executable: input.executable,
+    executable: resolvedExecutable,
     respectSystemProxy: input.codex_system_proxy,
     executableArgs: input.executable_args,
+    customArgs: input.runtime?.custom_args,
     cwd: input.native_cwd ?? path.dirname(input.mcp_config),
     imageOutputDir: path.dirname(input.mcp_config),
     mode: input.mode,

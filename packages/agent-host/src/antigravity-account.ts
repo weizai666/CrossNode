@@ -33,7 +33,7 @@ const label = z
   .max(320)
   .refine((value) => !/[\x00-\x1f\x7f]/.test(value));
 const BLOCKED_ARG_PATTERN =
-  /^--(?:dangerously-skip-permissions|gemini-dir|app-data-dir|include-default-customizations|config|permission|mode)(?:=|$)/;
+  /^--(?:dangerously-skip-permissions|gemini[-_]dir|app[-_]data[-_]dir|include[-_]default[-_]customizations|disable[-_]telemetry|config|permission|permission[-_]mode|mode)(?:=|$)/i;
 const MAX_FRAME_BYTES = 1024 * 1024;
 const EPHEMERAL_SESSION_ID_PATTERN = /^[a-zA-Z0-9_-]{8,128}$/;
 

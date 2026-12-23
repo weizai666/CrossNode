@@ -6,6 +6,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
+import { enableAntigravityNodeHarnessForFile } from './helpers/antigravity-node-harness.ts';
+enableAntigravityNodeHarnessForFile();
 import { DatabaseSync } from 'node:sqlite';
 import { durableJournalFilename, durableLeaseDigest } from '../packages/agent-host/src/durable-runtime.ts';
 import { runtimeShutdownFilename } from '../packages/agent-host/src/runtime-shutdown.ts';

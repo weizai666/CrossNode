@@ -60,6 +60,8 @@ import { readAgentModels, closeAgentModelCatalogs, observeAgentModelCatalogs,
   seedAgentModelCatalog, modelCatalogKey, invalidateAgentModelCatalog, catalogLookupProfile, openAgentLogin,
   resolveAntigravityLoginExecutable, antigravityLoginScopeKey, prepareRemoteAntigravityLogin } from './agent-models.ts';
 import { AntigravityLoginSessionManager } from '../../agent-host/src/antigravity-login.ts';
+import { isBareCommandName } from '../../agent-host/src/agent-custom-args.ts';
+import { resolveLocalExecutablePathSync } from '../../agent-host/src/executable-path.ts';
 import {
   availableAntigravityAccount,
   unauthenticatedAntigravityAccount,
@@ -320,12 +322,19 @@ export class Backend {
   }
   private normalizeAntigravityExecutable(nodeId: string, value: string): string {
     if (nodeId === 'local') {
-      return process.platform === 'win32' ? path.win32.normalize(value).toLowerCase() : path.normalize(value);
+      let resolved = value;
+      if (isBareCommandName(resolved)) {
+        const found = resolveLocalExecutablePathSync(resolved, { provider: 'antigravity' });
+        if (found.found) resolved = found.executable;
+      }
+      return process.platform === 'win32'
+        ? path.win32.normalize(resolved).toLowerCase()
+        : path.normalize(resolved);
     }
     if (this.remotePlatformOf(nodeId) === 'windows') {
-      return path.win32.normalize(value).toLowerCase();
+      return isBareCommandName(value) ? value.toLowerCase() : path.win32.normalize(value).toLowerCase();
     }
-    return path.posix.normalize(value);
+    return isBareCommandName(value) ? value : path.posix.normalize(value);
   }
   /** Strictly passive read of Antigravity ACP advertised commands; never spawns `agy` or calls `session/new`. */
   async readAntigravityCommandSupport(
@@ -2323,9 +2332,15 @@ export class Backend {
     if (this.closing || profile.provider !== 'antigravity') return;
     const key = agentAccountScope(profile, this.nodes);
     this.agentAccounts.record(key, unauthenticatedAntigravityAccount('AUTHENTICATION_REQUIRED'));
-    const normalized = profile.executable ? path.normalize(profile.executable) : null;
+    const normalized = profile.executable
+      ? this.normalizeAntigravityExecutable(profile.node_id, profile.executable)
+      : null;
     for (const candidate of this.antigravityProfilesMatching(
-      (p) => p.node_id === profile.node_id && (!normalized || !p.executable || path.normalize(p.executable) === normalized),
+      (p) =>
+        p.node_id === profile.node_id &&
+        (!normalized ||
+          !p.executable ||
+          this.normalizeAntigravityExecutable(p.node_id, p.executable) === normalized),
     )) {
       const candidateKey = agentAccountScope(candidate, this.nodes);
       if (candidateKey !== key) {

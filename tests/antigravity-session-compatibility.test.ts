@@ -7,6 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
+import { enableAntigravityNodeHarnessForFile } from './helpers/antigravity-node-harness.ts';
+enableAntigravityNodeHarnessForFile();
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { createAntigravityRuntime } from '../packages/agent-host/src/antigravity-runtime.ts';
@@ -1107,14 +1109,14 @@ test('prepareRemoteAntigravityLogin falls back from Windows logon exit 197 to SS
     db.close();
   });
 
-  // Reject non-absolute Linux/Windows paths and non-agy binaries, while accepting remote Linux agy.
+  // Reject relative paths with slashes and non-agy binaries, while accepting bare `agy` and absolute `agy` paths.
   assert.throws(
     () =>
       prepareRemoteAntigravityLogin(
         {
           node_id: 'linux-node',
           provider: 'antigravity',
-          executable: 'agy',
+          executable: './agy',
           executable_args: [],
           web_search: 'disabled',
           environment_keys: [],
@@ -1123,6 +1125,12 @@ test('prepareRemoteAntigravityLogin falls back from Windows logon exit 197 to SS
       ),
     { code: 'EXECUTABLE_UNAVAILABLE' },
   );
+  assert.throws(
+    () => validateRemoteAntigravityExecutable('bash', 'linux'),
+    { code: 'NATIVE_CONFIG_INVALID' },
+  );
+  assert.equal(validateRemoteAntigravityExecutable('agy', 'linux'), 'agy');
+  assert.equal(validateRemoteAntigravityExecutable('agy', 'windows'), 'agy');
   assert.throws(
     () => validateRemoteAntigravityExecutable('/usr/bin/bash', 'linux'),
     { code: 'NATIVE_CONFIG_INVALID' },
@@ -1219,7 +1227,7 @@ test('prepareRemoteAntigravityLogin falls back from Windows logon exit 197 to SS
         {
           node_id: 'win-node',
           provider: 'antigravity',
-          executable: 'agy.exe',
+          executable: 'bin\\agy.exe',
           executable_args: [],
           web_search: 'disabled',
           environment_keys: [],
@@ -1228,6 +1236,7 @@ test('prepareRemoteAntigravityLogin falls back from Windows logon exit 197 to SS
       ),
     { code: 'EXECUTABLE_UNAVAILABLE' },
   );
+  assert.equal(validateRemoteAntigravityExecutable('agy.exe', 'windows'), 'agy.exe');
 
   const attempts: Array<{ useWindowsLogon?: boolean; forceSshArg: string }> = [];
   const writtenStdin: string[] = [];

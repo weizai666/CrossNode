@@ -239,7 +239,7 @@ test('silent Swarm coordinator questions appear in the host conversation and rej
     name: 'Swarm question profile',
     node_id: 'local',
     provider: 'antigravity',
-    executable: process.execPath,
+    executable: 'agy',
     web_search: 'disabled',
   });
   await call('conversations.create', {

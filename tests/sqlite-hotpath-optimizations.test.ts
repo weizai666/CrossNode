@@ -368,8 +368,7 @@ test('readAntigravityCommandSupport and readDshCommandSupport use indexed bounde
     name: 'Agy Fast',
     provider: 'antigravity',
     node_id: 'local',
-    executable: process.execPath,
-    executable_args: [entry],
+    executable: 'agy',
     web_search: 'disabled',
   });
 

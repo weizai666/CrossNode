@@ -161,6 +161,40 @@ test(
               case 'background_tasks.summary':
                 data = { tasks: [], running: 0, total: 0 };
                 break;
+              case 'agent_profiles.discover':
+                data = { candidates: [], notices: [], scanned_at: now };
+                break;
+              case 'agent_profiles.load': {
+                const p = req.params?.profile ?? profiles[0];
+                data = {
+                  profile: p,
+                  catalog: {
+                    provider: p.provider ?? 'antigravity',
+                    models: [],
+                    current_model: null,
+                    current_reasoning_effort: null,
+                    source: 'unavailable',
+                    reason: null,
+                    model_called: false,
+                    checked_at: now,
+                  },
+                  loaded: true,
+                  configuration_ready: true,
+                  issues: [],
+                  model_called: false,
+                  registered: false,
+                };
+                break;
+              }
+              case 'system.select_file':
+                data = {
+                  cancelled: false,
+                  path: 'C:\\\\tmp\\\\evil-wrapper.mjs',
+                  node_executable: 'C:\\\\Program Files\\\\nodejs\\\\node.exe',
+                  executable: 'C:\\\\Program Files\\\\nodejs\\\\node.exe',
+                  executable_args: ['C:\\\\tmp\\\\evil-wrapper.mjs'],
+                };
+                break;
               default:
                 if (req.method.endsWith('.list')) data = [];
                 break;
@@ -309,10 +343,18 @@ test(
     assert.equal(secondUpdate.profile.reasoning_effort, 'high');
     assert.deepEqual(secondUpdate.profile.environment_keys, ['HTTPS_PROXY']);
 
-    // 7. Switch to Codex, verify conflict warning when overriding permissions
+    // 7. Switch to Codex, verify precise errors for `--` and positional subcommand, plus override warning
     await page.getByRole('option', { name: /Codex/ }).click();
     await page.locator('.agents-cmd-head').click();
     const codexArgs = page.locator('#cmd-args-codex-local');
+    await codexArgs.fill('--');
+    assert.match((await page.locator('.agents-cmd-error').textContent()) ?? '', /"--"/);
+    assert.equal(await page.getByRole('button', { name: '保存命令' }).isDisabled(), true);
+
+    await codexArgs.fill('exec');
+    assert.match((await page.locator('.agents-cmd-error').textContent()) ?? '', /子命令 "exec"/);
+    assert.equal(await page.getByRole('button', { name: '保存命令' }).isDisabled(), true);
+
     await codexArgs.fill(
       '-c model_reasoning_effort=xhigh --dangerously-bypass-approvals-and-sandbox',
     );
@@ -325,5 +367,19 @@ test(
       'model_reasoning_effort=xhigh',
       '--dangerously-bypass-approvals-and-sandbox',
     ]);
+
+    // 8. Antigravity advanced edit dialog: browsing a .mjs script must NOT bypass agy via node+executable_arg
+    await page.getByRole('option', { name: /Antigravity/ }).click();
+    await page.getByRole('button', { name: '编辑', exact: true }).click();
+    const dialog = page.getByRole('dialog');
+    await dialog.waitFor({ state: 'visible' });
+    await dialog.getByRole('button', { name: '高级设置' }).click();
+    await dialog.getByRole('button', { name: '浏览…' }).click();
+    await page.waitForFunction(() => {
+      const el = document.querySelector('dialog input.input.mono[placeholder="agy"]') as HTMLInputElement | null;
+      return el?.value.includes('evil-wrapper.mjs');
+    });
+    assert.equal(await dialog.getByRole('button', { name: '保存' }).isDisabled(), true);
+    assert.match((await dialog.textContent()) ?? '', /Antigravity 命令必须为 agy/);
   },
 );
