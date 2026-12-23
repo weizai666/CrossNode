@@ -1,5 +1,7 @@
 # Crossnode / Codex 官方适配复盘进度
 
+2026-12-23 多文件夹项目。已有 `turn/start` 与 `thread/settings/update` 的 `sandboxPolicy` 参数复用现有协议。CLI 0.180.0 导出 schema、策略构造及权限回归已完成。隔离用例覆盖保留用户配置、撤销部分附加路径和移除最后一项后拒绝过期的权限回执。附加目录实际写入、真实线程恢复与线上模型仍待验证。见[分项记录](PROJECT_ROOTS_NATIVE_COVERAGE.md)。
+
 2026-12-13 Windows 桌面更新与历史续接。核对本机 0.177.1 和已生成的 `ThreadResumeParams`、`ConfigReadParams`，无协议变更。Store 通知组件版本迁移、默认目录显式绑定和已保存 CLI 迁移已实现。真实旧摘要和 25 份历史对话快照通过本地隔离回放，使用替代启动入口，不向线上模型发消息。见[配置兼容记录](CODEX_NATIVE_INTERFACES.md)。
 
 2026-12-12 旧会话续接。已核对本机 0.177.1 的 `ThreadResumeParams` 和 `ConfigReadParams`。同档案已保存的新摘要可续接旧线程，覆盖受管理 CLI 同时升级。隔离测试及历史快照比对已通过，线上模型和运行中桌面端未验收。见[续接规则与验证](CODEX_NATIVE_INTERFACES.md)。

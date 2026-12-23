@@ -5,10 +5,13 @@ import path from 'node:path';
 import { randomBytes, createHash } from 'node:crypto';
 import { Host } from '../../p0-host/src/host.ts';
 import { LocalControl } from '../../p0-host/src/control.ts';
-import { Files, relativePath, inside } from '../../p0-host/src/files.ts';
+import { Files, relativePath } from '../../p0-host/src/files.ts';
+import { missingWorkspaceRoot, validateWorkspaceRoots } from '../../p0-host/src/workspace-roots.ts';
+import { checkProjectStorage } from './project-roots.ts';
 import { tokenHash, hash, canonical } from '../../p0-host/src/hash.ts';
 import {
   hostConfigSchema,
+  MAX_EXTRA_ROOTS,
   fail,
   publicError,
   CrossnodeError,
@@ -35,7 +38,6 @@ import {
 } from './file-preview-read.ts';
 import { externalCapabilities, openProjectFileExternally } from './file-open-external.ts';
 import { NO_FOLDER_NAME, NO_FOLDER_PROJECT_ID } from './no-folder-project.ts';
-import type { AgentProfile, AgentProfileRecord } from '../../agent-host/src/profile.ts';
 import {
   markRequestRejected,
   requestErrorOutcome,
@@ -43,6 +45,13 @@ import {
 } from '../../contracts/src/request-outcome.ts';
 
 const DEFAULT_PROJECT_COMMAND_SLOTS = 6;
+
+function saveProjectConfig(backend: Backend, config: HostConfig) {
+  const id = config.workspace.id;
+  const host = backend.hosts.get(id);
+  if (host) backend.save(host, config);
+  else backend.db.prepare('UPDATE projects SET config_json=? WHERE id=?').run(JSON.stringify(config), id);
+}
 
 export async function dispatchProjectProcedure(
   backend: Backend,
@@ -69,28 +78,55 @@ export async function dispatchProjectProcedure(
     // original identity and history.
     return dispatchProjectProcedure(backend, 'projects.register', { id, name: NO_FOLDER_NAME, root }, requestId);
   }
+  if (method === 'projects.clone_cancel') return backend.projectClones.cancel(p.clone_id);
+  if (method === 'projects.clone') {
+    return backend.projectClones.run(backend, p, (method, params) =>
+      dispatchProjectProcedure(backend, method, params, requestId));
+  }
+  if (method === 'projects.add_root' || method === 'projects.remove_root') {
+    let parsed: HostConfig;
+    try {
+      const id = p.project_id;
+      const removed = backend.isProjectRemoved(id);
+      if (removed && method === 'projects.add_root')
+        fail('NOT_FOUND', 'Open the removed project before adding folders.');
+      const current = backend.config(id);
+      const { root, extra_roots = [] } = current.workspace;
+      let extras: string[];
+      if (method === 'projects.add_root') {
+        if (extra_roots.length >= MAX_EXTRA_ROOTS) fail('INVALID_ARGUMENT', 'Remove a folder before adding more than 15 extra folders.');
+        extras = await validateWorkspaceRoots(root, current.state_dir, [p.root], extra_roots);
+        await checkProjectStorage(backend, extras);
+      } else {
+        // Unlink by stored path even if the folder has moved or disappeared.
+        if (!path.isAbsolute(p.root)) fail('INVALID_ARGUMENT', 'Specify the absolute path of an extra folder.');
+        if (!path.relative(root, p.root)) fail('INVALID_ARGUMENT', 'The primary folder cannot be removed. Choose an extra folder.');
+        const selected = extra_roots.find(directory => path.relative(directory, p.root) === '');
+        if (!selected) fail('NOT_FOUND', 'Choose a folder currently associated with this project.');
+        if (removed && !missingWorkspaceRoot(selected))
+          fail('NOT_FOUND', 'Restore the project before unlinking an available folder.');
+        extras = extra_roots.filter(directory => directory !== selected);
+      }
+      // Validation can yield while the Host renews grants. Keep the latest grants.
+      const latest = backend.config(id);
+      parsed = hostConfigSchema.parse({ ...latest, workspace: { ...latest.workspace, extra_roots: extras } });
+    } catch (error) {
+      markRequestRejected(error);
+      throw error;
+    }
+    saveProjectConfig(backend, parsed);
+    return backend.project(p.project_id, { includeRemoved: method === 'projects.remove_root' });
+  }
   if (method === 'projects.register') {
     let files: Files;
+    let extras: string[] | undefined;
     let restoredId: string | undefined;
     try {
       if (backend.db.prepare('SELECT 1 FROM projects WHERE id=?').get(p.id) && !backend.isProjectRemoved(p.id))
         fail('VERSION_CONFLICT', 'Project ID is already registered.');
       files = await Files.open(p.root);
-      for (const vaultRoot of [
-        backend.nodes.credentialVault!.directory,
-        path.join(backend.connectionServiceDirectory, 'ssh-credentials'),
-      ])
-        if (inside(files.root, vaultRoot) || inside(vaultRoot, files.root))
-          fail('SCOPE_DENIED', 'A project must not expose local saved SSH authentication storage.');
-      for (const row of backend.db.prepare('SELECT config_json FROM agent_profile_revisions').all()) {
-        const profile = JSON.parse(String(row.config_json)) as AgentProfile;
-        for (const location of await backend.agentStoragePaths(profile))
-          if (inside(files.root, location) || inside(location, files.root))
-            fail(
-              'SCOPE_DENIED',
-              'A project must not expose native Agent configuration or history, including archived references.',
-            );
-      }
+      if (p.extra_roots) extras = await validateWorkspaceRoots(files.root, path.join(backend.root, p.id), p.extra_roots);
+      await checkProjectStorage(backend, [files.root, ...(extras ?? [])]);
       for (const row of backend.db.prepare('SELECT id,config_json FROM projects').all()) {
         const cfg = hostConfigSchema.parse(JSON.parse(String(row.config_json)));
         if (backend.isProjectRemoved(String(row.id))) {
@@ -110,7 +146,8 @@ export async function dispatchProjectProcedure(
     if (restoredId) {
       // Folder selection is the explicit restore action. Keep the original
       // identity, name and state instead of creating a second project history.
-      await backend.openNew(restoredId);
+      const host = await backend.openNew(restoredId, extras);
+      if (extras) backend.save(host, host.config);
       backend.db.prepare('DELETE FROM project_removals WHERE project_id=?').run(restoredId);
       return { id: restoredId, root: files.root, open: true };
     }
@@ -120,7 +157,7 @@ export async function dispatchProjectProcedure(
     const config: HostConfig = {
       protocol_version: '0.1',
       node_id: 'local-' + p.id,
-      workspace: { id: p.id, root: files.root },
+      workspace: { id: p.id, root: files.root, ...(extras ? { extra_roots: extras } : {}) },
       state_dir: state,
       port: 0,
       grants: [],
@@ -190,14 +227,7 @@ export async function dispatchProjectProcedure(
       markRequestRejected(error);
       throw error;
     }
-    const openHost = backend.hosts.get(p.project_id);
-    if (openHost) {
-      backend.save(openHost, parsed);
-    } else {
-      backend.db
-        .prepare('UPDATE projects SET config_json=? WHERE id=?')
-        .run(JSON.stringify(parsed), p.project_id);
-    }
+    saveProjectConfig(backend, parsed);
     return backend.project(p.project_id);
   }
   const host =

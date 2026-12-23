@@ -90,6 +90,34 @@ export function codexPermissionPlan(controls?:NativeControls,mode:'default'|'pla
     :{kind:'legacy',selection,sandbox:baseline.sandbox,sandboxPolicy:baseline.sandboxPolicy,exactSandbox:true,...approval};
 }
 
+/** A profile and sandboxPolicy are mutually exclusive in the App Server.
+ * Do not substitute a legacy policy for a selected native profile. */
+export function codexWorkspaceRoots(
+  plan: CodexPermissionPlan,
+  directories: string[] = [],
+  confirmed?: CodexPermissionConfirmation,
+  configuredRoots: string[] = [],
+): CodexPermissionPlan {
+  if (plan.kind !== 'legacy' || plan.sandboxPolicy?.type !== 'workspaceWrite') return plan;
+  const current = confirmed?.sandboxPolicy.type === 'workspaceWrite' && !confirmed.activePermissionProfile
+    ? confirmed.sandboxPolicy : undefined;
+  // A resumed thread can still report folders injected on an earlier turn.
+  // Keep its network/temp flags, but take roots only from the fresh default
+  // probe (exactSandbox) or config/read plus this turn's project grant.
+  const policy = sandboxSchema.parse(plan.exactSandbox ? plan.sandboxPolicy : current ?? plan.sandboxPolicy);
+  if (policy.type !== 'workspaceWrite') return plan;
+  const baseline = plan.exactSandbox ? policy.writableRoots : configuredRoots;
+  const writableRoots = [...new Set([...baseline, ...directories])];
+  const narrowing = current?.writableRoots.some(root => !writableRoots.includes(root));
+  if (!narrowing && !writableRoots.length) return plan;
+  return {
+    ...plan,
+    sandboxPolicy: { ...policy, writableRoots },
+    // Require thread/settings/update confirmation before model input on revocation.
+    ...(narrowing ? { exactSandbox: true } : {}),
+  };
+}
+
 export function codexPermissionThreadParams(plan:CodexPermissionPlan):Record<string,unknown> {
   const approval=plan.approvalPolicy===undefined?{}:{approvalPolicy:plan.approvalPolicy};
   if(plan.kind==='profile')return{permissions:plan.profileId,...approval};

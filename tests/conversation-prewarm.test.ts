@@ -623,6 +623,26 @@ test('local non-Claude prewarm (codex, antigravity, grok, minimax) works for fre
   }
 });
 
+test('a local resident keeps unchanged directories and retires when the project drops one', async t => {
+  const f = await fixture(t);
+  const root = f.host.config.state_dir;
+  const profile = { ...f.profile, node_id: 'local', executable: process.execPath,
+    runtime: { web_search: 'disabled', environment_keys: [] } };
+  const host = { ...f.host, files: { root } };
+  const send = async (id: string, nativeExtraRoots?: string[]) =>
+    f.send(id, root, { host, profile, nativeExtraRoots, resume: 'initial-chat',
+      args: { id, provider: 'claude', node_id: 'local', grant_id: id, native_controls: controls } });
+  const roots = [path.join(root, 'extra')];
+  await send('one', roots);
+  assert.deepEqual(f.commands[0].input.native_extra_roots, roots);
+  await send('two', roots);
+  assert.equal(f.starts.length, 1);
+  await send('three');
+  assert.equal(f.starts.length, 2);
+  assert.equal(f.closes.length, 1);
+  assert.equal(f.commands[2].input.native_extra_roots, undefined);
+});
+
 test('backend prepares local codex/grok/antigravity/minimax for fresh and idle-resume while skipping active residents', async () => {
   for (const provider of ['codex', 'antigravity', 'grok', 'minimax','zcode'] as const) {
     const profile = {
@@ -631,7 +651,7 @@ test('backend prepares local codex/grok/antigravity/minimax for fresh and idle-r
         name: provider,
         provider,
         node_id: 'local',
-        executable: process.execPath,
+        executable: provider === 'antigravity' ? 'agy' : process.execPath,
       }),
       revision: 1,
       created_at: 'now',

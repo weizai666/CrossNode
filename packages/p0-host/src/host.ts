@@ -23,13 +23,14 @@ import type { RegisterElicitationCompletion } from '../../contracts/src/elicitat
 import { validateElicitationAnswer } from './elicitation-validation.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
-import { Files, decodeTextBytes, inside, type MutationAccessOptions } from './files.ts';
+import { Files, decodeTextBytes, type MutationAccessOptions } from './files.ts';
 import {
   HostCheckouts,
   PRIMARY_CHECKOUT_ID,
   type CheckoutExecutionContext,
 } from './checkouts.ts';
 import { Store } from './store.ts';
+import { isWorkspaceJailed, projectExtraRoots, validateWorkspaceRoots } from './workspace-roots.ts';
 import type { ApprovalEnvelope, ExternalWritePreviewFile, RevocationReason } from './store.ts';
 import { Commands } from './commands.ts';
 import { detectSandboxCapabilities, sandboxModeForGrant, type SandboxCapabilities } from './sandbox.ts';
@@ -71,9 +72,6 @@ interface RunningCommandMeta {
 const UNATTENDED_SWARM_APPROVAL_DENIED =
   'Unattended Swarm worker cannot request interactive user approval; report the blocker to @coordinator on the Swarm board.';
 
-function isWorkspaceJailed(grant: Grant): boolean {
-  return grant.workspace_jailed === true && grant.id !== 'local-owner';
-}
 function isUnattendedSwarmWorker(grant: Grant): boolean {
   return grant.swarm?.unattended === true && grant.id !== 'local-owner';
 }
@@ -227,11 +225,8 @@ export class Host {
     const files = await Files.open(config.workspace.root, {
       allowProjectEnvFiles: () => Boolean(config.allow_project_env_files),
     });
-    if (
-      inside(files.root, path.resolve(config.state_dir)) ||
-      inside(path.resolve(config.state_dir), files.root)
-    )
-      fail('INVALID_CONFIG', 'State and workspace must be separate, non-overlapping directories.');
+    const extras = await validateWorkspaceRoots(files.root, path.resolve(config.state_dir), [], config.workspace.extra_roots);
+    if (config.workspace.extra_roots) config.workspace.extra_roots = extras;
     const state = await fs.lstat(config.state_dir);
     if (
       !state.isDirectory() ||
@@ -745,7 +740,10 @@ export class Host {
         mode: sandboxMode,
         workspaceRoot: ctx.root,
         stateDir: this.config.state_dir,
-        extraWritableRoots: jailed ? undefined : this.config.sandbox_writable_paths,
+        extraWritableRoots: jailed ? undefined : [
+          ...(this.config.sandbox_writable_paths ?? []),
+          ...projectExtraRoots(this.config, ctx.grant),
+        ],
       },
       extraEnv,
     );
@@ -1762,6 +1760,8 @@ export class Host {
           },
           project_name: this.resolvedProjectName(),
           workspace_root: ctx.root,
+          ...(!isWorkspaceJailed(grant) && this.config.workspace.extra_roots?.length
+            ? { extra_roots: projectExtraRoots(this.config, grant) } : {}),
           ...(ctx.kind !== 'primary' ? { primary_workspace_root: this.config.workspace.root } : {}),
           ...(ctx.subproject_prefix
             ? { worktree_root: ctx.worktree_root, subproject_prefix: ctx.subproject_prefix }

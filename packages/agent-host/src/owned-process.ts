@@ -1,5 +1,5 @@
 import {execFile} from 'node:child_process';
-import type {ChildProcessWithoutNullStreams} from 'node:child_process';
+import type {ChildProcess} from 'node:child_process';
 import path from 'node:path';
 
 export interface TerminateOwnedOptions {
@@ -13,21 +13,21 @@ export interface TerminateOwnedOptions {
 }
 
 export async function terminateOwned(
-  child: ChildProcessWithoutNullStreams,
+  child: ChildProcess,
   options?: TerminateOwnedOptions,
 ): Promise<void> {
   if (!child.pid) {
-    child.stdin.destroy();
+    child.stdin?.destroy();
     return;
   }
   if (child.exitCode !== null || child.signalCode !== null) {
-    child.stdin.destroy();
+    child.stdin?.destroy();
     return;
   }
   const gracefulMs = options?.gracefulMs ?? 0;
   if (gracefulMs > 0 && !options?.signal?.aborted) {
     try {
-      if (!child.stdin.destroyed && !child.stdin.writableEnded) {
+      if (child.stdin && !child.stdin.destroyed && !child.stdin.writableEnded) {
         child.stdin.end();
       }
     } catch {
@@ -57,7 +57,7 @@ export async function terminateOwned(
       child.once('close', onExit);
     });
     if (exited || child.exitCode !== null || child.signalCode !== null) {
-      child.stdin.destroy();
+      child.stdin?.destroy();
       return;
     }
   }
@@ -67,11 +67,11 @@ export async function terminateOwned(
     } catch {
       /* Already gone. */
     }
-    child.stdin.destroy();
+    child.stdin?.destroy();
     return;
   }
   if (child.exitCode !== null || child.signalCode !== null) {
-    child.stdin.destroy();
+    child.stdin?.destroy();
     return;
   }
   const system = process.env.SystemRoot ?? process.env.SYSTEMROOT;
@@ -94,6 +94,6 @@ export async function terminateOwned(
   }
   // Keep the parent alive until its owned tree has been terminated. Closing
   // stdin first races app-server exit and leaves inherited child pipes open.
-  child.stdin.destroy();
+  child.stdin?.destroy();
 }
 

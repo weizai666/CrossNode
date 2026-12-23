@@ -26,6 +26,7 @@ import { dshPlanAdmission } from './dsh-plan-admission.ts';
 import { fail, id, publicError } from '../../contracts/src/index.ts';
 import { canonical, hash } from '../../p0-host/src/hash.ts';
 import type { Host } from '../../p0-host/src/host.ts';
+import { projectExtraRoots } from '../../p0-host/src/workspace-roots.ts';
 import type { CheckoutLeases } from './checkout-leases.ts';
 import { PRIMARY_CHECKOUT_ID } from './checkout-status-cache.ts';
 import { localAgentExecution, observePosixRuntime } from './local-agent-execution.ts';
@@ -3953,7 +3954,14 @@ export class Sessions {
         args.provider !== 'pi' &&
         Boolean(args.native_controls) &&
         args.native_controls?.permission_mode !== 'crossnode_read_only';
+      const extraRoots = projectExtraRoots(host.config, turnGrant);
+      // Only Host-derived local project paths belong on native launch channels.
+      const nativeExtraRoots = !agentHostIsRemote && !legacyPlan && !args.control &&
+        turnGrant.permission_mode !== 'read_only' && turnGrant.modes.includes('edit') &&
+        ((agentCwdIsWorkspace && (args.provider === 'codex' || args.provider === 'claude')) ||
+          args.provider === 'antigravity') && extraRoots.length ? extraRoots : undefined;
       const permissionContext = turnPermissionContext(turnGrant, {
+        extra_roots: extraRoots,
         project_name: host.resolvedProjectName(),
         ...(activeWorkspaceRoot ? { workspace_root: activeWorkspaceRoot } : {}),
         execution_node_platform: process.platform,
@@ -4032,6 +4040,7 @@ export class Sessions {
         const contextReady=performance.now();
         try { await this.conversationRuntimes.run({
           retainOnDisconnect: !!conversationId,
+          nativeExtraRoots,
           conversationId: runtimeKey,
           args,
           host,
@@ -4161,6 +4170,7 @@ export class Sessions {
             native_goal_action: args.native_goal_action,
             dsh_native_plan: args.dsh_native_plan,
             native_cwd: runtimeCheckout?.code_root ?? host.files.root,
+            native_extra_roots: nativeExtraRoots,
             execution_node: args.node_id,
             mode: args.work_mode,
             prompt:

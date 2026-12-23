@@ -18,6 +18,8 @@ import { readRemoteBundleBytes } from '../../platform/src/protected-runtime.ts';
 import { buildBackendCapabilities } from './backend-capabilities.ts';
 import { dispatchManagementProcedure } from './backend-dispatch.ts';
 import { dispatchProjectProcedure } from './backend-dispatch-project.ts';
+import { checkProjectStorage, projectRoots, workspacePaths } from './project-roots.ts';
+import { ProjectClones } from './project-clone.ts';
 import { materializeAntigravityFork } from './antigravity-eager-fork.ts';
 import { Host } from '../../p0-host/src/host.ts';
 import { LocalControl } from '../../p0-host/src/control.ts';
@@ -428,6 +430,15 @@ export class Backend {
   root: string;
   db: DatabaseSync;
   hosts = new Map<string, Host>();
+  readonly projectClones = new ProjectClones();
+
+  // Only publication belongs on the mutation queue. Network transfers and
+  // cancellation stay responsive while unrelated projects are being edited.
+  publishClone<T>(commit: () => Promise<T>): Promise<T> {
+    const publishing = Promise.all([this.queue, ...this.sendLanes.values()]).then(commit);
+    this.queue = publishing.then(() => {}, () => {});
+    return publishing;
+  }
   primary: string;
   private readonly bootstrapHost: Host;
   private readonly startup: Promise<void>;
@@ -2646,6 +2657,8 @@ export class Backend {
         'system.events',
         'projects.list',
         'projects.get',
+        'projects.clone',
+        'projects.clone_cancel',
         'projects.inspect',
         'nodes.list',
         'nodes.telemetry.get',
@@ -2840,6 +2853,9 @@ export class Backend {
             'scheduler.configure',
             'scheduler.limit.set',
             'projects.register',
+            'projects.add_root',
+            'projects.remove_root',
+            'projects.clone',
             'projects.ensure_scratch',
             'projects.remove',
             'projects.update_settings',
@@ -3308,8 +3324,8 @@ export class Backend {
       created_at: String(e.created_at),
     }));
   }
-  project(id: string) {
-    this.assertProjectListed(id);
+  project(id: string, options: { includeRemoved?: boolean } = {}) {
+    if (!options.includeRemoved) this.assertProjectListed(id);
     const row = this.db.prepare('SELECT name,created_at FROM projects WHERE id=?').get(id);
     const cfg = this.config(id);
     const gitSummary = this.checkoutStatusCache.getPrimaryBatch([id]).get(id) ?? null;
@@ -3319,6 +3335,7 @@ export class Backend {
       name: String(row!.name),
       no_folder: id === NO_FOLDER_PROJECT_ID,
       root: cfg.workspace.root,
+      roots: projectRoots(cfg.workspace),
       node_id: cfg.node_id,
       open: this.hosts.has(id),
       created_at: String(row!.created_at),
@@ -3345,6 +3362,7 @@ export class Backend {
         name: String(row.name),
         no_folder: id === NO_FOLDER_PROJECT_ID,
         root: cfg.workspace.root,
+        roots: projectRoots(cfg.workspace),
         node_id: cfg.node_id,
         open: this.hosts.has(id),
         created_at: String(row.created_at),
@@ -4122,13 +4140,15 @@ export class Backend {
       this.opening.delete(id);
     }
   }
-  async openNew(id: string) {
+  async openNew(id: string, extraRoots?: string[]) {
     let cfg = this.config(id);
     if (cfg.command_slots === 2) {
       cfg = { ...cfg, command_slots: DEFAULT_PROJECT_COMMAND_SLOTS };
       this.db.prepare('UPDATE projects SET config_json=? WHERE id=?').run(JSON.stringify(cfg), id);
       this.cacheProjectConfig(id, cfg);
     }
+    if (extraRoots) cfg = { ...cfg, workspace: { ...cfg.workspace, extra_roots: extraRoots } };
+    if (cfg.workspace.extra_roots?.length) await checkProjectStorage(this, cfg.workspace.extra_roots);
     const host = await Host.open(cfg);
     this.boundGrantIds.set(host, new Set(host.config.grants.map((grant) => grant.id)));
     try {
@@ -4336,8 +4356,8 @@ export class Backend {
   async validateAgentStorage(profile: AgentProfile) {
     for (const location of await this.agentStoragePaths(profile))
       for (const row of this.db.prepare('SELECT id FROM projects').all()) {
-        const root = this.config(String(row.id)).workspace.root;
-        if (inside(root, location) || inside(location, root))
+        const roots = workspacePaths(this.config(String(row.id)).workspace);
+        if (roots.some(root => inside(root, location) || inside(location, root)))
           fail(
             'SCOPE_DENIED',
             'Native Agent configuration, credentials and session history must not overlap a registered project.',

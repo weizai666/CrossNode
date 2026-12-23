@@ -95,6 +95,7 @@ export async function prepareClaudeSdkRuntime(options:ClaudeRuntimeOptions,
       const sdkOptions:Options={
         cwd:directory,pathToClaudeCodeExecutable:launch.executable,env:launch.env,
         abortController:transport.controller,settingSources,
+        additionalDirectories:options.additionalDirectories,
         permissionMode:claudePermissionMode(options.nativeControls),
         allowDangerouslySkipPermissions:spec.args.includes('--allow-dangerously-skip-permissions'),
         model:customOverrides.overridesModel?undefined:options.model,
