@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,7 +31,10 @@ import { readCodexAccount } from '../packages/agent-host/src/codex-account.ts';
 import { readLocalModelCatalog } from '../packages/agent-host/src/model-catalog.ts';
 import { checkNativeExecutable } from '../packages/agent-host/src/native-diagnostics.ts';
 import { AgentProfiles } from '../packages/coordinator/src/agent-profiles.ts';
-import { previewAgentProfile } from '../packages/coordinator/src/agent-runtime.ts';
+import {
+  previewAgentProfile,
+  remoteWindowsBareVersionProbeScript,
+} from '../packages/coordinator/src/agent-runtime.ts';
 import {
   antigravityLoginScopeKey,
   resolveAntigravityLoginExecutable,
@@ -874,4 +878,71 @@ test('Antigravity login supports bare agy on local and remote hosts and local ac
     });
     assert.equal(cat.reason, 'EXECUTABLE_UNAVAILABLE', `Expected ${provider} bare lookup to fail cleanly`);
   }
+});
+
+test('remoteWindowsBareVersionProbeScript unwraps %~dp0 shims without cmd.exe and fails closed on non-node .cmd wrappers', async (t) => {
+  const script = remoteWindowsBareVersionProbeScript('codex', 'codex', ['--version']);
+  assert.equal(/ComSpec|cmd\.exe|\/c/i.test(script), false, 'probe script must never fall back to cmd.exe');
+  assert.equal(/shell\s*:\s*true/i.test(script), false, 'probe script must never enable shell');
+
+  if (process.platform !== 'win32') return;
+
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-win-probe-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+
+  // 1. Standard npm shim using `%~dp0\node_modules\pkg\cli.js` (no trailing % after dp0)
+  const shimDir = path.join(dir, 'npm-bin');
+  const pkgDir = path.join(shimDir, 'node_modules', 'pkg');
+  await fs.mkdir(pkgDir, { recursive: true });
+  await fs.writeFile(
+    path.join(pkgDir, 'cli.js'),
+    `if (process.argv.includes('--version')) console.log('codex 9.8.7');\n`,
+  );
+  await fs.writeFile(
+    path.join(shimDir, 'codex.cmd'),
+    `@ECHO off\r\n"%~dp0\\node_modules\\pkg\\cli.js" %*\r\n`,
+  );
+
+  const okShim = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, PATH: `"${shimDir}"`, Path: `"${shimDir}"`, PATHEXT: '.EXE;.CMD;.BAT' },
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(okShim.status, 0, okShim.stderr);
+  assert.match(okShim.stdout, /codex 9\.8\.7/);
+
+  // 2. Non-Node .cmd wrapper must fail closed (exit 1) and never execute its batch commands
+  const badDir = path.join(dir, 'bad-bin');
+  await fs.mkdir(badDir, { recursive: true });
+  const marker = path.join(dir, 'injected.txt');
+  await fs.writeFile(
+    path.join(badDir, 'codex.cmd'),
+    `@ECHO off\r\necho pwned > "${marker}"\r\necho 1.0.0\r\n`,
+  );
+
+  const failClosed = spawnSync(process.execPath, ['-e', script], {
+    env: { ...process.env, PATH: badDir, Path: badDir, PATHEXT: '.EXE;.CMD;.BAT' },
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(failClosed.status, 1);
+  const markerExists = await fs
+    .stat(marker)
+    .then(() => true)
+    .catch(() => false);
+  assert.equal(markerExists, false, 'fail-closed probe must never execute un-unwrappable .cmd via cmd.exe');
+
+  // 3. Earlier un-unwrappable .cmd is skipped so a valid shim in a later PATH dir still succeeds
+  const fallbackRun = spawnSync(process.execPath, ['-e', script], {
+    env: {
+      ...process.env,
+      PATH: `"${badDir}";"${shimDir}"`,
+      Path: `"${badDir}";"${shimDir}"`,
+      PATHEXT: '.EXE;.CMD;.BAT',
+    },
+    encoding: 'utf8',
+    windowsHide: true,
+  });
+  assert.equal(fallbackRun.status, 0, fallbackRun.stderr);
+  assert.match(fallbackRun.stdout, /codex 9\.8\.7/);
 });

@@ -538,7 +538,10 @@ export async function probeAgentProfile(
     ? remoteCommand(node, [
         '-e',
         remoteIsBare
-          ? `const cp=require('node:child_process'),fs=require('node:fs'),path=require('node:path');const name=${JSON.stringify(preview.executable)};const provider=${JSON.stringify(profile.provider)};const extra=${JSON.stringify([...preview.executable_args, '--version'])};const exts=(process.env.PATHEXT||'.EXE;.CMD;.BAT;.COM').split(';').map(s=>s.trim()).filter(Boolean);const dirs=(process.env.PATH||process.env.Path||'').split(';').map(s=>s.trim().replace(/^"+|"+$/g,'')).filter(Boolean);const hasExt=/\\.[A-Za-z0-9]{1,8}$/.test(name);const suffixes=provider==='antigravity'?(hasExt?['']:['.exe','']):(hasExt?['']:['.exe',...exts]);let target=null;for(const d of dirs){for(const e of suffixes){const c=path.join(d,e?name+e.toLowerCase():name);try{if(!fs.existsSync(c)||!fs.statSync(c).isFile())continue;if(provider==='antigravity'&&!/^agy(?:\\.exe)?$/i.test(path.basename(c)))continue;target=c;break;}catch{}}if(target)break;}if(!target)process.exit(1);let spawnBin=target,spawnArgs=extra;if(/\\.(?:cmd|bat)$/i.test(target)){let unwrapped=null;try{const txt=fs.readFileSync(target,'utf8').slice(0,65536);const m=/"%(?:~?dp0|dp0)%\\\\([^"]+\\.(?:js|mjs|cjs))"/i.exec(txt)||/%(?:~?dp0|dp0)%\\\\([^\\s"]+\\.(?:js|mjs|cjs))/i.exec(txt);if(m){const script=path.resolve(path.dirname(target),m[1]);if(fs.existsSync(script)&&fs.statSync(script).isFile())unwrapped=script;}}catch{}if(unwrapped){spawnBin=process.execPath;spawnArgs=[unwrapped,...extra];}else{spawnBin=process.env.ComSpec||'cmd.exe';spawnArgs=['/d','/s','/c',target,...extra];}}const r=cp.spawnSync(spawnBin,spawnArgs,{stdio:'inherit',windowsHide:true,shell:false});process.exit(r.status===null?1:r.status);`
+          ? remoteWindowsBareVersionProbeScript(profile.provider, preview.executable, [
+              ...preview.executable_args,
+              '--version',
+            ])
           : `const cp=require('node:child_process');const p=${JSON.stringify(preview.executable)};const a=${JSON.stringify([...preview.executable_args, '--version'])};const r=cp.spawnSync(p,a,{stdio:'inherit',windowsHide:true,shell:false});process.exit(r.status===null?1:r.status);`,
       ])
     : 'exec ' +
@@ -651,6 +654,52 @@ export async function probeAgentProfile(
       () => finish(false, 'EXECUTABLE_CHECK_FAILED'),
     );
   });
+}
+
+/**
+ * Build the remote Windows Node `-e` version-probe script for bare command names.
+ * Unwraps standard npm `.cmd`/`.bat` shims (`%~dp0` or `%dp0%`) to `node <script>`
+ * and fails closed (exit 1) when a `.cmd`/`.bat` wrapper cannot be safely unwrapped;
+ * never invokes `cmd.exe` or a shell.
+ */
+export function remoteWindowsBareVersionProbeScript(
+  provider: AgentProfileRecord['provider'],
+  name: string,
+  extraArgs: readonly string[],
+): string {
+  return [
+    `const cp=require('node:child_process'),fs=require('node:fs'),path=require('node:path');`,
+    `const name=${JSON.stringify(name)};`,
+    `const provider=${JSON.stringify(provider)};`,
+    `const extra=${JSON.stringify(extraArgs)};`,
+    `const exts=(process.env.PATHEXT||'.EXE;.CMD;.BAT;.COM').split(';').map(s=>s.trim()).filter(Boolean);`,
+    `const dirs=(process.env.PATH||process.env.Path||'').split(';').map(s=>s.trim().replace(/^"+|"+$/g,'')).filter(Boolean);`,
+    `const hasExt=/\\.[A-Za-z0-9]{1,8}$/.test(name);`,
+    `const suffixes=provider==='antigravity'?(hasExt?['']:['.exe','']):(hasExt?['']:['.exe',...exts]);`,
+    `let spawnBin=null,spawnArgs=extra;`,
+    `for(const d of dirs){`,
+    `for(const e of suffixes){`,
+    `const c=path.join(d,e?name+e.toLowerCase():name);`,
+    `try{`,
+    `if(!fs.existsSync(c)||!fs.statSync(c).isFile())continue;`,
+    `if(provider==='antigravity'&&!/^agy(?:\\.exe)?$/i.test(path.basename(c)))continue;`,
+    `if(/\\.(?:cmd|bat)$/i.test(c)){`,
+    `const txt=fs.readFileSync(c,'utf8').slice(0,65536);`,
+    `const m=/"(?:%~dp0|%dp0%)[\\\\/]+([^"]+\\.(?:js|mjs|cjs))"/i.exec(txt)||/(?:%~dp0|%dp0%)[\\\\/]+([^\\s"]+\\.(?:js|mjs|cjs))/i.exec(txt);`,
+    `if(!m)continue;`,
+    `const script=path.resolve(path.dirname(c),m[1]);`,
+    `if(!fs.existsSync(script)||!fs.statSync(script).isFile())continue;`,
+    `spawnBin=process.execPath;spawnArgs=[script,...extra];break;`,
+    `}`,
+    `spawnBin=c;spawnArgs=extra;break;`,
+    `}catch{}`,
+    `}`,
+    `if(spawnBin)break;`,
+    `}`,
+    `if(!spawnBin)process.exit(1);`,
+    `const r=cp.spawnSync(spawnBin,spawnArgs,{stdio:'inherit',windowsHide:true,shell:false});`,
+    `process.exit(r.status===null?1:r.status);`,
+  ].join('');
 }
 
 /** Resolve existing ancestors too, so a not-yet-created state directory cannot hide behind a junction. */
