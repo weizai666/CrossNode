@@ -123,6 +123,8 @@ export interface MutationAccessOptions extends ExternalAccessOptions {
 }
 export interface PreparedChange {
   path: string;
+  root?: string;
+  root_identity?: string;
   before: Buffer | null;
   after: Buffer | null;
   expected: string | null;
@@ -630,6 +632,8 @@ export class Files {
   root: string;
   rootIdentity: string;
   private allowProjectEnvFilesResolver: () => boolean;
+  private extraRoots: readonly string[] = [];
+  private readonly openedRoots = new Map<string, Promise<Files>>();
   constructor(root: string, rootIdentity: string, options: FilesOptions = {}) {
     this.root = root;
     this.rootIdentity = rootIdentity;
@@ -649,6 +653,45 @@ export class Files {
     if (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(resolved, actual) !== '')
       fail('PATH_UNSUPPORTED', 'Workspace root must be a real directory, not a link.');
     return new Files(resolved, identity(stat), options);
+  }
+  /** Per-request view. Never put another grant's roots on a shared checkout. */
+  withExtraRoots(roots: readonly string[] = []): Files {
+    if (!roots.length) return this;
+    const view = new Files(this.root, this.rootIdentity, this.inheritedPolicy());
+    view.extraRoots = roots;
+    return view;
+  }
+  extraRoot(input: string) {
+    return path.isAbsolute(input) ? this.extraRoots.find((root) => inside(root, input)) : undefined;
+  }
+  static async openExtra(root: string, policy: FilesOptions) {
+    try {
+      return await Files.open(root, policy);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT')
+        fail('NOT_FOUND', 'Additional project directory is missing. Reconnect it or update project folders: ' + root);
+      throw error;
+    }
+  }
+  /** Route before considering external access. A missing or unsafe registered
+   * root must never fall through to a more permissive external handler. */
+  async route(input: string): Promise<{ files: Files; path: string; root?: string }> {
+    const root = this.extraRoot(input);
+    if (!root) return { files: this, path: input };
+    let opening = this.openedRoots.get(root);
+    if (!opening) {
+      opening = Files.openExtra(root, this.inheritedPolicy());
+      this.openedRoots.set(root, opening);
+    }
+    return { files: await opening, path: path.relative(root, input).replaceAll('\\', '/'), root };
+  }
+  async verifyExtraRoot(file: { path: string; root?: string; root_identity?: string }) {
+    if (!file.root) return;
+    const target = await this.route(file.path);
+    if (target.root !== file.root)
+      fail('SCOPE_DENIED', 'No files changed. Reattach the original project folder before retrying.');
+    if (file.root_identity && file.root_identity !== target.files.rootIdentity)
+      fail('CHECKOUT_MOVED', 'No files changed. The original project folder has been replaced.');
   }
   setPolicy(options: FilesOptions = {}) {
     const opt = options.allowProjectEnvFiles;
@@ -688,6 +731,10 @@ export class Files {
     allowRoot = false,
     options: { allowInWorkspaceSymlink?: boolean; pathOptions?: RelativePathOptions } = {},
   ): Promise<{ path: string; stat: Stats | null }> {
+    if (this.extraRoot(input)) {
+      const target = await this.route(input);
+      return target.files.resolveVerified(target.path, allowMissing, allowRoot, options);
+    }
     const relative = relativePath(input, allowRoot, options.pathOptions);
     await this.rootCheck();
     let current = this.root;
@@ -818,6 +865,13 @@ export class Files {
     const pathOptions = this.mutationPathOptions();
     if (!path.isAbsolute(input))
       return { external: false, path: relativePath(input, false, pathOptions) };
+    const root = this.extraRoot(input);
+    if (root) {
+      // Keep additional paths absolute in the journal so equal names across
+      // roots share one batch budget and remain distinct on restore.
+      const relative = relativePath(path.relative(root, input), false, pathOptions);
+      return { external: false, path: path.join(root, relative) };
+    }
     if (!options.allowExternal)
       return { external: false, path: relativePath(input, false, pathOptions) };
     const resolved = validateExternalAbsolutePath(input);
@@ -1652,6 +1706,7 @@ export class Files {
     const querySignature = hash(
       canonical({
         base: baseDisplay,
+        root: this.root,
         single: isSingleFile,
         external: isExternal,
         query,
@@ -2152,7 +2207,13 @@ export class Files {
         process.platform === 'win32' ? outcome.value.path.toLowerCase() : outcome.value.path;
       if (seenCanonical.has(canonKey)) fail('INVALID_REQUEST', 'Duplicate file in change set.');
       seenCanonical.add(canonKey);
-      prepared.push(outcome.value);
+      const file = outcome.value;
+      if (!file.external && this.extraRoot(file.path)) {
+        const target = await this.route(file.path);
+        file.root = target.root;
+        file.root_identity = target.files.rootIdentity;
+      }
+      prepared.push(file);
     }
     return prepared;
   }
@@ -2362,8 +2423,10 @@ export class Files {
     expected: string | null,
     bytes: Buffer | null,
     options: MutationAccessOptions = {},
-  ) {
+  ): Promise<void> {
     const target = this.classifyMutationPath(input, options);
+    const routed = await this.route(target.path);
+    if (routed.root) return routed.files.replace(routed.path, expected, bytes, options);
     const created: Array<{ path: string; identity: string }> = [];
     try {
       await this.replaceFile(target, expected, bytes, created, options);
@@ -2631,6 +2694,7 @@ export class Files {
           .run(operationId, file.path);
       const stats = diffLineStats(file.diff);
       applied.push({
+        ...(file.root ? { root: file.root, external: false, root_identity: file.root_identity } : {}),
         path: file.path,
         before_hash: file.expected,
         after_hash: afterHash,

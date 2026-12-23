@@ -718,10 +718,12 @@ export const procedures = {
   }),
   'files.preview': project.extend({
     workspace_id: id.optional(),
+    root: z.string().min(1).max(4096).optional(),
     path: z.string().trim().min(1).max(4096),
   }),
   'files.write': project.extend({
     workspace_id: id.optional(),
+    root: z.string().min(1).max(4096).optional(),
     path: z.string().trim().min(1).max(4096),
     content: z.string().max(2 * 1024 * 1024),
     expected_sha256: z.string().regex(/^sha256:[a-f0-9]{64}$/).nullable(),
@@ -729,20 +731,24 @@ export const procedures = {
   }),
   'files.list': project.extend({
     workspace_id: id.optional(),
+    root: z.string().min(1).max(4096).optional(),
     path: z.string().trim().max(4096).default(''),
   }),
   'files.locate': project.extend({
     workspace_id: id.optional(),
+    root: z.string().min(1).max(4096).optional(),
     name: z.string().trim().min(1).max(255),
   }),
   'files.locate_batch': project.extend({
     workspace_id: id.optional(),
+    root: z.string().min(1).max(4096).optional(),
     names: z.array(z.string().max(255)).min(1).max(100),
     limit: z.number().int().min(1).max(10).optional(),
   }),
   'files.external_capabilities': project,
   'files.open_external': project.extend({
     workspace_id: id.optional(),
+    root: z.string().min(1).max(4096).optional(),
     path: z.string().trim().min(1).max(4096),
     action: z.enum(['default', 'reveal', 'editor']),
     line: z.number().int().min(1).optional(),

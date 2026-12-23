@@ -699,8 +699,9 @@ type KnownResults = {
     execution_node: string;
   };
   'git.commit': Awaited<ReturnType<Workspaces['commitPaths']>>;
-  'files.preview': ProjectFilePreview & { root?: string; execution_node: string };
+  'files.preview': ProjectFilePreview & { root: string; execution_node: string };
   'files.write': {
+    root: string;
     operation_id: string;
     path: string;
     before_sha256: string | null;
@@ -713,10 +714,10 @@ type KnownResults = {
     execution_node: string;
   };
   'files.list': ProjectDirectoryListing & { execution_node: string };
-  'files.locate': Awaited<ReturnType<typeof locateProjectFile>>;
-  'files.locate_batch': Awaited<ReturnType<typeof locateProjectFiles>>;
+  'files.locate': Awaited<ReturnType<typeof locateProjectFile>> & { root: string };
+  'files.locate_batch': Awaited<ReturnType<typeof locateProjectFiles>> & { root: string };
   'files.external_capabilities': Awaited<ReturnType<typeof externalCapabilities>>;
-  'files.open_external': Awaited<ReturnType<typeof openProjectFileExternally>>;
+  'files.open_external': Awaited<ReturnType<typeof openProjectFileExternally>> & { root: string };
   'swarm.start': SwarmSnapshot;
   'swarm.send': SwarmSnapshot;
   'swarm.snapshot': SwarmSnapshot;

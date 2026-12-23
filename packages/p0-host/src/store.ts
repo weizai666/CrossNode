@@ -28,6 +28,8 @@ export type RevocationReason =
   | 'permission_changed';
 export interface ExternalWritePreviewFile {
   path: string;
+  root?: string;
+  root_identity?: string;
   external: boolean;
   created: boolean;
   deleted: boolean;
