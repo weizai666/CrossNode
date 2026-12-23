@@ -3,7 +3,220 @@
  * `src/app.tsx:12` or `D:\repo\docs\a.md`, and Markdown link targets such as `docs/a.md#L3-L9`
  * or `file:///D:/repo/a.md`. Detection is lexical; the Owner preview resolves and authorizes.
  */
-export type FileRef = { path: string; line?: number; endLine?: number };
+export type FileRef = { path: string; root?: string; line?: number; endLine?: number };
+
+export type ProjectRootDescriptor = {
+  path: string;
+  primary?: boolean;
+  missing?: boolean;
+};
+
+export interface MatchedProjectRootPath {
+  /** Exact registered additional root path, or undefined when matched against the primary root. */
+  root?: string;
+  /** Forward-slash path relative to the matched root (or '.' when equal to the root directory). */
+  relativePath: string;
+  matchedRoot: ProjectRootDescriptor;
+}
+
+type ParsedAbsolutePath = {
+  kind: 'win' | 'unc' | 'posix';
+  prefix: string;
+  segments: string[];
+  caseless: boolean;
+};
+
+function parseAbsolutePath(value: string): ParsedAbsolutePath | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const slashed = trimmed.replaceAll('\\', '/');
+  let kind: ParsedAbsolutePath['kind'];
+  let prefix: string;
+  let rest: string;
+  let caseless: boolean;
+
+  const win = /^([A-Za-z]:)(?:\/(.*))?$/.exec(slashed);
+  if (win) {
+    kind = 'win';
+    prefix = win[1].toLowerCase();
+    rest = win[2] ?? '';
+    caseless = true;
+  } else {
+    const unc = /^\/\/([^/]+)\/([^/]+)(?:\/(.*))?$/.exec(slashed);
+    if (unc) {
+      kind = 'unc';
+      prefix = `//${unc[1].toLowerCase()}/${unc[2].toLowerCase()}`;
+      rest = unc[3] ?? '';
+      caseless = true;
+    } else if (slashed.startsWith('/')) {
+      kind = 'posix';
+      prefix = '/';
+      rest = slashed.slice(1);
+      caseless = false;
+    } else {
+      return null;
+    }
+  }
+
+  const segments: string[] = [];
+  for (const part of rest.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (segments.length === 0) return null;
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  return { kind, prefix, segments, caseless };
+}
+
+function sameParsedRoot(a: ParsedAbsolutePath, b: ParsedAbsolutePath): boolean {
+  if (a.kind !== b.kind || a.prefix !== b.prefix || a.segments.length !== b.segments.length) return false;
+  for (let i = 0; i < a.segments.length; i += 1) {
+    const left = a.caseless ? a.segments[i].toLowerCase() : a.segments[i];
+    const right = b.caseless ? b.segments[i].toLowerCase() : b.segments[i];
+    if (left !== right) return false;
+  }
+  return true;
+}
+
+export function isAbsoluteFilePath(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    /^[A-Za-z]:[\\/]/.test(trimmed) ||
+    /^(\\\\|\/\/)[^\\/]+[\\/][^\\/]+/.test(trimmed) ||
+    trimmed.startsWith('/')
+  );
+}
+
+export function fileRefKey(ref: Pick<FileRef, 'path' | 'root'>): string {
+  return `${ref.root ?? ''}\0${ref.path}`;
+}
+
+/**
+ * Internal deduplication key for open file tabs.
+ * Strips the primary-root prefix for key comparison only so `H:\Ledger\src\a.ts` and `src/a.ts`
+ * map to one tab without mutating `ref.path` on chips or `files.preview` requests.
+ */
+export function canonicalFileRefKey(
+  ref: Pick<FileRef, 'path' | 'root'>,
+  roots: readonly ProjectRootDescriptor[],
+): string {
+  if (!ref.root && isAbsoluteFilePath(ref.path) && roots.length > 0) {
+    const matched = matchFilePathToProjectRoot(ref.path, roots);
+    if (matched && !matched.root) {
+      return `\0${matched.relativePath}`;
+    }
+  }
+  return fileRefKey(ref);
+}
+
+export function joinRootDisplayPath(root: string, relativePath: string): string {
+  if (!root || isAbsoluteFilePath(relativePath)) return relativePath || root || '/';
+  const sep = root.includes('\\') && !root.startsWith('/') ? '\\' : '/';
+  const base = root.replace(/[\\/]+$/, '') || sep;
+  if (!relativePath || relativePath === '.') return base;
+  return base + sep + relativePath.replace(/^[\\/]+/, '').replaceAll('/', sep);
+}
+
+/**
+ * Resolves an absolute path against a project's registered roots (primary + additional).
+ * Returns null for relative paths or paths outside all registered roots.
+ */
+export function matchFilePathToProjectRoot(
+  filePath: string,
+  roots: readonly ProjectRootDescriptor[],
+): MatchedProjectRootPath | null {
+  if (!isAbsoluteFilePath(filePath) || roots.length === 0) return null;
+  const candidate = parseAbsolutePath(filePath);
+  if (!candidate) return null;
+
+  let best: { entry: ProjectRootDescriptor; depth: number } | null = null;
+  for (const entry of roots) {
+    const parsedRoot = parseAbsolutePath(entry.path);
+    if (!parsedRoot) continue;
+    if (
+      parsedRoot.kind !== candidate.kind ||
+      parsedRoot.prefix !== candidate.prefix ||
+      candidate.segments.length < parsedRoot.segments.length
+    ) {
+      continue;
+    }
+    let matches = true;
+    for (let i = 0; i < parsedRoot.segments.length; i += 1) {
+      const candSeg = parsedRoot.caseless ? candidate.segments[i].toLowerCase() : candidate.segments[i];
+      const rootSeg = parsedRoot.caseless ? parsedRoot.segments[i].toLowerCase() : parsedRoot.segments[i];
+      if (candSeg !== rootSeg) {
+        matches = false;
+        break;
+      }
+    }
+    if (!matches) continue;
+    if (
+      !best ||
+      parsedRoot.segments.length > best.depth ||
+      (parsedRoot.segments.length === best.depth && entry.primary && !best.entry.primary)
+    ) {
+      best = { entry, depth: parsedRoot.segments.length };
+    }
+  }
+  if (!best) return null;
+  const relativeSegments = candidate.segments.slice(best.depth);
+  return {
+    ...(best.entry.primary ? {} : { root: best.entry.path }),
+    relativePath: relativeSegments.length > 0 ? relativeSegments.join('/') : '.',
+    matchedRoot: best.entry,
+  };
+}
+
+/**
+ * Normalizes a FileRef against the project's registered roots:
+ * - Absolute paths inside an additional root become relative paths with `root` set to the exact registered path.
+ * - Absolute paths inside the primary root (without an explicit `root`) keep their original `path` so
+ *   primary file-chip tooltips and `files.preview` calls remain unchanged.
+ * - Explicit `root` matching the primary root is stripped; explicit `root` matching an extra root is canonicalized.
+ * - Relative paths without `root` and truly external paths are preserved as-is.
+ */
+export function normalizeFileRefForRoots(
+  ref: FileRef,
+  roots: readonly ProjectRootDescriptor[],
+): FileRef {
+  if (roots.length === 0) return ref;
+  if (ref.root) {
+    const parsedExplicit = parseAbsolutePath(ref.root);
+    const matchedEntry = roots.find((entry) => {
+      if (entry.path === ref.root) return true;
+      if (!parsedExplicit) return false;
+      const parsedEntry = parseAbsolutePath(entry.path);
+      return parsedEntry ? sameParsedRoot(parsedExplicit, parsedEntry) : false;
+    });
+    if (matchedEntry) {
+      const inner = isAbsoluteFilePath(ref.path)
+        ? matchFilePathToProjectRoot(ref.path, [matchedEntry])
+        : null;
+      const nextPath = inner ? inner.relativePath : ref.path;
+      if (matchedEntry.primary) {
+        const { root: _drop, ...rest } = ref;
+        return { ...rest, path: nextPath };
+      }
+      return { ...ref, path: nextPath, root: matchedEntry.path };
+    }
+    return ref;
+  }
+  if (isAbsoluteFilePath(ref.path)) {
+    const matched = matchFilePathToProjectRoot(ref.path, roots);
+    if (matched?.root) {
+      const { root: _drop, ...rest } = ref;
+      return {
+        ...rest,
+        path: matched.relativePath,
+        root: matched.root,
+      };
+    }
+  }
+  return ref;
+}
 
 const WORD = String.raw`\p{L}\p{N}\p{M}_`;
 const EXTENSION = String.raw`\.\w[\w.-]*`;

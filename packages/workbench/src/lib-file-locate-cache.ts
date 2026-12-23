@@ -1,9 +1,15 @@
-import { read } from './lib-api.ts';
 import { fileName } from './lib-file-refs.ts';
+import { locateProjectFile, locateProjectFilesBatch } from './lib-project-files.ts';
 
 export type FileLocateScope = {
   projectId: string;
   workspaceId?: string | null;
+  root?: string | null;
+};
+
+export type LocatedFileRef = {
+  path: string;
+  root?: string;
 };
 
 export type FileLocateBatchResponse = {
@@ -38,7 +44,7 @@ type PendingItem = {
 };
 
 type ScopeBucket = {
-  scope: { projectId: string; workspaceId: string | null };
+  scope: { projectId: string; workspaceId: string | null; root?: string };
   entries: Map<string, CacheEntry>;
   inFlight: Map<string, Promise<string[]>>;
   pending: Map<string, PendingItem>;
@@ -53,7 +59,7 @@ const DEFAULT_MAX_ENTRIES_PER_SCOPE = 500;
 const DEFAULT_MAX_BATCH_SIZE = 100;
 
 function scopeKey(scope: FileLocateScope): string {
-  return `${scope.projectId}\0${scope.workspaceId || 'primary'}`;
+  return `${scope.projectId}\0${scope.workspaceId || 'primary'}\0${scope.root || ''}`;
 }
 
 function isBatchUnsupportedError(error: unknown): boolean {
@@ -131,16 +137,63 @@ export class FileLocateCache {
     return promise;
   }
 
-  invalidateMisses(projectId: string, workspaceId?: string | null): void {
-    if (workspaceId !== undefined) {
-      const bucket = this.scopes.get(scopeKey({ projectId, workspaceId }));
+  /**
+   * Pure synchronous lookup across the primary root and registered additional roots in order.
+   * Returns undefined if any higher-priority root has not been cached yet, null if all roots cached a miss.
+   */
+  peekAcrossRoots(
+    scope: { projectId: string; workspaceId?: string | null },
+    extraRoots: readonly string[],
+    name: string,
+  ): LocatedFileRef | null | undefined {
+    const primary = this.peek({ projectId: scope.projectId, workspaceId: scope.workspaceId }, name);
+    if (primary === undefined) return undefined;
+    if (primary.length > 0) return { path: primary[0] };
+    for (const root of extraRoots) {
+      const matches = this.peek({ projectId: scope.projectId, workspaceId: scope.workspaceId, root }, name);
+      if (matches === undefined) return undefined;
+      if (matches.length > 0) return { path: matches[0], root };
+    }
+    return null;
+  }
+
+  /**
+   * Resolves a bare file name across the primary root first, then additional roots in order.
+   * Preserves per-root microtask batching and tolerates failures in individual extra roots.
+   */
+  async locateAcrossRoots(
+    scope: { projectId: string; workspaceId?: string | null },
+    extraRoots: readonly string[],
+    name: string,
+  ): Promise<LocatedFileRef | null> {
+    const primary = await this.locate({ projectId: scope.projectId, workspaceId: scope.workspaceId }, name);
+    if (primary.length > 0) return { path: primary[0] };
+    if (extraRoots.length === 0) return null;
+    const settled = await Promise.allSettled(
+      extraRoots.map((root) => this.locate({ projectId: scope.projectId, workspaceId: scope.workspaceId, root }, name)),
+    );
+    for (let i = 0; i < extraRoots.length; i += 1) {
+      const outcome = settled[i];
+      if (outcome?.status === 'fulfilled' && outcome.value.length > 0) {
+        return { path: outcome.value[0], root: extraRoots[i] };
+      }
+    }
+    return null;
+  }
+
+  invalidateMisses(projectId: string, workspaceId?: string | null, root?: string | null): void {
+    if (workspaceId !== undefined && root !== undefined) {
+      const bucket = this.scopes.get(scopeKey({ projectId, workspaceId, root }));
       if (bucket) this.clearBucketMisses(bucket);
       return;
     }
+    const targetWorkspace = workspaceId !== undefined ? (workspaceId || null) : undefined;
+    const targetRoot = root !== undefined ? (root || undefined) : undefined;
     for (const bucket of this.scopes.values()) {
-      if (bucket.scope.projectId === projectId) {
-        this.clearBucketMisses(bucket);
-      }
+      if (bucket.scope.projectId !== projectId) continue;
+      if (targetWorkspace !== undefined && bucket.scope.workspaceId !== targetWorkspace) continue;
+      if (targetRoot !== undefined && bucket.scope.root !== targetRoot) continue;
+      this.clearBucketMisses(bucket);
     }
   }
 
@@ -190,7 +243,11 @@ export class FileLocateCache {
       return { key, bucket: existing };
     }
     const bucket: ScopeBucket = {
-      scope: { projectId: scope.projectId, workspaceId: scope.workspaceId || null },
+      scope: {
+        projectId: scope.projectId,
+        workspaceId: scope.workspaceId || null,
+        ...(scope.root ? { root: scope.root } : {}),
+      },
       entries: new Map(),
       inFlight: new Map(),
       pending: new Map(),
@@ -340,18 +397,23 @@ export class FileLocateCache {
   }
 }
 
-export const sharedFileLocateCache = new FileLocateCache({
-  locateBatch: (scope, names) =>
-    read('files.locate_batch', {
-      project_id: scope.projectId,
-      ...(scope.workspaceId ? { workspace_id: scope.workspaceId } : {}),
-      names,
-      limit: 1,
-    }),
-  locateSingle: (scope, name) =>
-    read('files.locate', {
-      project_id: scope.projectId,
-      ...(scope.workspaceId ? { workspace_id: scope.workspaceId } : {}),
-      name,
-    }).then((result) => result.matches),
-});
+export const sharedFileLocateCache = new FileLocateCache(
+  {
+    locateBatch: (scope, names) =>
+      locateProjectFilesBatch({
+        project_id: scope.projectId,
+        workspace_id: scope.workspaceId,
+        names,
+        limit: 1,
+        root: scope.root,
+      }),
+    locateSingle: (scope, name) =>
+      locateProjectFile({
+        project_id: scope.projectId,
+        workspace_id: scope.workspaceId,
+        name,
+        root: scope.root,
+      }).then((result) => result.matches),
+  },
+  { maxScopes: 32 },
+);

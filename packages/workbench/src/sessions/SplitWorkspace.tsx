@@ -29,6 +29,7 @@ import {
   type ThreePaneVariant,
 } from '../lib-split-workspace.ts';
 import { animatePaneCell, PANE_MOTION_ID, type PaneGeometry } from '../lib-split-motion.ts';
+import { projectRootsOf } from '../lib-project-roots.ts';
 import type { Profile, Project } from '../lib-types.ts';
 import { Icon } from '../ui-icons.tsx';
 import { Loading } from '../ui-kit.tsx';
@@ -923,6 +924,7 @@ export function SplitWorkspace({
             projectId={paneProject.id}
             target={{ kind: 'conversation', id: pane.conversationId }}
             workspaceId={checkoutId}
+            projectRoots={projectRootsOf(paneProject)}
             active={!isSplit || isDockTarget}
             dockHostRect={dockHostRect}
             dockHostElement={isSplit ? sharedDockHost : null}
