@@ -277,12 +277,14 @@ export async function resolveNodeCommand(
   input: Record<string, unknown>,
   projectRoot: string,
   workspaceJailed = false,
+  files?: import('./files.ts').Files,
 ): Promise<ResolvedNodeCommand> {
   const args = toolSchemas.commands_exec.parse(input);
   let cwd = args.cwd ?? projectRoot;
   if (!path.isAbsolute(cwd)) fail('INVALID_REQUEST','The working directory must be an absolute path on the execution node.');
   if (args.executable.includes('\0') || cwd.includes('\0') || args.args.some(value=>value.includes('\0')))
     fail('INVALID_REQUEST','Executable, directory and arguments cannot contain NUL.');
+  if (files?.extraRoot(cwd)) cwd = await files.resolve(cwd, false, true);
   let realProjectRoot: string | undefined;
   if (workspaceJailed) {
     realProjectRoot = await fs.realpath(projectRoot);

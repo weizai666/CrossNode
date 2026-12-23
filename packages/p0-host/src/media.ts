@@ -14,6 +14,7 @@ type Transform = { max_width?: number; max_height?: number; crop?: Crop; detail?
 type Format = 'png_pipe' | 'jpeg_pipe' | 'webp_pipe' | 'mov' | 'matroska';
 type Source = { path: string; filename: string; handle: fs.FileHandle; stat: Stats; format: Format; files: Files };
 export interface MediaFrame {
+  root?: string; external?: false;
   source_path: string; source_width: number; source_height: number;
   mime_type: 'image/png' | 'image/jpeg'; image_base64: string; bytes: number; sha256: string; width: number; height: number;
   crop?: Crop; resized: boolean; max_width?: number;
@@ -96,7 +97,7 @@ export class Media {
         else if (bytes.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))) format = 'matroska';
       }
       if (!format) fail('UNSUPPORTED_MEDIA_TYPE', video ? 'Use an MP4/MOV or WebM/Matroska video container; playlists are unsupported.' : 'Use a PNG, JPEG or WebP image.');
-      return { path: relativePath(input), filename, handle, stat, format, files };
+      return { path: files.extraRoot(input) ? input : relativePath(input), filename, handle, stat, format, files };
     } catch (error) { await handle.close(); throw error; }
   }
   private async verify(source: Source) {
@@ -223,7 +224,8 @@ export class Media {
     frame: ReturnType<Media['frame']>, encoding: 'original' | 'lossless' | 'jpeg', timestamp?: number, pts?: number, quality?: number): MediaFrame {
     const width = options.crop?.width ?? dimensions.width, height = options.crop?.height ?? dimensions.height;
     const detail = options.detail ?? (options.crop ? 'original' : 'auto');
-    return { ...frame, source_path: source.path, source_width: dimensions.width, source_height: dimensions.height,
+    const root = source.files.extraRoot(source.path);
+    return { ...frame, ...(root ? { root, external: false as const } : {}), source_path: source.path, source_width: dimensions.width, source_height: dimensions.height,
       source_bytes: source.stat.size, original_preserved: true, detail, encoding,
       resized: frame.width !== width || frame.height !== height, scale_x: frame.width / width, scale_y: frame.height / height,
       ...(quality === undefined ? {} : { jpeg_qscale: quality }),

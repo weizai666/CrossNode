@@ -11,4 +11,6 @@
 
 未启用项目隔离的主目录与 worktree 会话共享附加目录，修改会作用于同一组文件。隔离会话（含 Swarm worker）不注入附加目录。已登记的附加目录缺失时保留关联并标为 `missing: true`，不向本次原生进程或命令沙箱授予缺失路径。跨节点会话不把执行节点路径传给原生启动器。只读或规划回合不额外授予原生写权限。已运行的原生进程在当前回合内保留其启动状态，目录变化参与下一轮的常驻进程复用判断，不改写历史会话。尚未领到回合授权的预热进程不接收附加路径。
 
+第二期的 Crossnode 文件工具独立于各家原生启动选项。非隔离回合可在 `workspace_info.extra_roots` 查看目录和缺失状态，使用绝对路径访问附加目录。相对路径仍指向当前 checkout。只读回合可读，编辑权限沿用当前授权。管理端用已登记的完整路径作为 `root`。会话改动按节点、根目录、相对路径区分文件。跨目录撤销会检查原目录身份和文件版本。见 `tests/extra-root-tools.test.ts`、`tests/conversation-changes.test.ts` 和 `tests/local-document-host.test.ts`。
+
 `tests/project-roots.test.ts` 检查目录与凭据隔离、参数和策略。权限与预热回归分别见 `tests/codex-native-permission-selection.test.ts`、`tests/conversation-prewarm.test.ts`，模拟 ACP 进程参数见 `tests/agent-custom-args.test.ts`。本轮没有向线上模型发消息。

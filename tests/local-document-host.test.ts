@@ -99,6 +99,20 @@ test('local PDF reads preserve project scope while existing full access can read
   assert.equal(f.host.store.db.prepare('SELECT COUNT(*) n FROM operations').get()!.n, 0, 'read-only decoding creates no command operation');
 });
 
+test('read-only PDF reads honor additional roots and stop after detaching the root', async t => {
+  const f = await setup(t);
+  const extra = path.join(f.directory, 'documents');
+  await fs.mkdir(extra);
+  const filename = path.join(extra, 'other.pdf');
+  await fs.writeFile(filename, pdf('Additional folder document'));
+  f.host.config.workspace.extra_roots = [extra];
+  const { data } = await f.call({ path: filename, mode: 'text' });
+  assert.match(data.content, /Additional folder document/);
+  assert.equal((data as DocumentReadResult & { external: boolean }).external, false);
+  f.host.config.workspace.extra_roots = [];
+  await assert.rejects(f.call({ path: filename, mode: 'text' }), { code: 'SCOPE_DENIED' });
+});
+
 test('read-only documents_read follows live interjection owners even for a cached PDF', async t => {
   const f = await setup(t);
   const grant = f.host.config.grants[0];

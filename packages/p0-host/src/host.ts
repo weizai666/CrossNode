@@ -30,7 +30,7 @@ import {
   type CheckoutExecutionContext,
 } from './checkouts.ts';
 import { Store } from './store.ts';
-import { isWorkspaceJailed, projectExtraRoots, validateWorkspaceRoots } from './workspace-roots.ts';
+import { isWorkspaceJailed, missingWorkspaceRoot, projectExtraRoots, validateWorkspaceRoots } from './workspace-roots.ts';
 import type { ApprovalEnvelope, ExternalWritePreviewFile, RevocationReason } from './store.ts';
 import { Commands } from './commands.ts';
 import { detectSandboxCapabilities, sandboxModeForGrant, type SandboxCapabilities } from './sandbox.ts';
@@ -365,6 +365,12 @@ export class Host {
     this.checkGrantLifetime(grant);
     return grant;
   }
+  private async toolContext(grant: Grant, checkoutId?: string): Promise<CheckoutExecutionContext> {
+    const ctx = await this.checkouts.resolveContext(grant, checkoutId);
+    return isWorkspaceJailed(grant)
+      ? ctx
+      : { ...ctx, files: ctx.files.withExtraRoots(this.config.workspace.extra_roots) };
+  }
   private grantWithBoundCheckoutLease(grant: Grant): Grant {
     const leaseEpoch = this.sessionCheckoutLeaseEpochs.get(grant.id);
     if (leaseEpoch === undefined || !grant.checkout || grant.checkout.lease_epoch === leaseEpoch) {
@@ -642,15 +648,13 @@ export class Host {
       return this.store.get(operationId, ctx.grant.id);
     } catch (error) {
       if (!(error instanceof CrossnodeError) || error.code !== 'NOT_FOUND') throw error;
-      if (
-        !ctx.grant.modes.includes('edit') ||
-        !this.canReadHistoricalOperation?.(ctx.grant, operationId)
-      ) {
-        throw error;
-      }
+      if (!ctx.grant.modes.includes('edit') || !this.canReadHistoricalOperation) throw error;
       const op = this.store.localGet(operationId);
       const opCheckoutId = op.checkout_id ?? PRIMARY_CHECKOUT_ID;
       if (opCheckoutId !== ctx.checkout_id) throw error;
+      // Historical read access cannot make a command a file operation.
+      if (op.tool !== 'changes_apply') return null;
+      if (!this.canReadHistoricalOperation(ctx.grant, operationId)) throw error;
       return op;
     }
   }
@@ -663,13 +667,13 @@ export class Host {
     const grant = ctx.grant;
     const controlledWrite =
       tool === 'changes_apply' || tool === 'changes_restore' || tool === 'artifacts_save';
+    const restore = tool === 'changes_restore'
+      ? this.resolveRestoreOperation(ctx, String(args.operation_id)) : null;
     const files =
       tool === 'changes_apply'
         ? (args.files as { path: string }[]).map((file) => file.path)
-        : tool === 'changes_restore'
-          ? this.store
-              .changes(this.resolveRestoreOperation(ctx, String(args.operation_id)).id)
-              .map((file) => String(file.path))
+        : restore
+          ? this.store.changes(restore.id).map((file) => String(file.path))
           : tool === 'artifacts_save' && typeof args.path === 'string'
             ? [args.path]
             : [];
@@ -920,10 +924,13 @@ export class Host {
       if (!policy || policy.policy_hash !== envelope.policy.resource_policy_hash)
         fail('VERSION_CONFLICT', 'The assigned MCP tool policy changed.');
     }
-    const ctx = await this.checkouts.resolveContext(
+    const ctx = await this.toolContext(
       this.grantWithBoundCheckoutLease(grant),
       envelope.checkout?.id,
     );
+    for (const file of envelope.preview_files ?? []) {
+      if (file.root) await ctx.files.verifyExtraRoot(file);
+    }
     if (envelope.version === 2) {
       if (
         !envelope.checkout ||
@@ -996,7 +1003,7 @@ export class Host {
         expires_at: new Date(Date.now() + 60000).toISOString(),
       } as Grant);
     const existingEnvelope = this.store.approvalEnvelope(operationId);
-    const ctx = await this.checkouts.resolveContext(
+    const ctx = await this.toolContext(
       this.grantWithBoundCheckoutLease(grant),
       op.checkout_id ?? undefined,
     );
@@ -1021,6 +1028,7 @@ export class Host {
           preview_files: prepared.map((file) => ({
             path: file.path,
             external: Boolean(file.external),
+            ...(file.root ? { root: file.root, root_identity: file.root_identity } : {}),
             created: file.before === null,
             deleted: file.after === null,
             diff: file.diff.slice(0, 12000),
@@ -1037,7 +1045,7 @@ export class Host {
     }
     let resolvedCommand = existingEnvelope?.resolved_command;
     if (op.tool === 'commands_exec' && !resolvedCommand) {
-      const resolved = await resolveNodeCommand(args, ctx.root, isWorkspaceJailed(grant));
+      const resolved = await resolveNodeCommand(args, ctx.root, isWorkspaceJailed(grant), ctx.files);
       resolvedCommand = {
         executable: resolved.profile.executable,
         cwd: resolved.cwd,
@@ -1416,7 +1424,7 @@ export class Host {
     this.checkMode(grant, mode);
     if (grant.permission_mode === 'read_only' && mode !== 'read')
       fail('SCOPE_DENIED', 'This session is read-only.');
-    const ctx = await this.checkouts.resolveContext(
+    const ctx = await this.toolContext(
       this.grantWithBoundCheckoutLease(grant),
       explicitCheckoutId,
     );
@@ -1573,8 +1581,9 @@ export class Host {
           result = await this.scopedResourceTool(grant, request.tool, args, checkDocumentGrant);
         } else {
           const input = String(args.path);
-          const nodeAccess = canReadExternal(grant);
-          const projectPath = path.isAbsolute(input) && nodeAccess ? undefined
+          const root = ctx.files.extraRoot(input);
+          const nodeAccess = !root && canReadExternal(grant);
+          const projectPath = root ? input : path.isAbsolute(input) && nodeAccess ? undefined
             : path.isAbsolute(input) ? path.relative(ctx.root, input) : input;
           const filename = path.isAbsolute(input) && nodeAccess
             ? await fs.realpath(input).catch((error: NodeJS.ErrnoException) => {
@@ -1583,6 +1592,7 @@ export class Host {
             })
             : await ctx.files.resolve(projectPath!);
           result = await this.documents.read({ filename, name: path.basename(filename) }, args, checkDocumentGrant);
+          if (root) result = { ...result, root, external: false };
           if (projectPath !== undefined && await ctx.files.resolve(projectPath) !== filename)
             fail('VERSION_CONFLICT', 'The document path changed during reading.');
         }
@@ -1702,19 +1712,29 @@ export class Host {
         );
       }
       case 'git_status':
+      case 'git_diff': {
+        const target = await ctx.files.route(String(args.path ?? ''));
+        if (request.tool === 'git_status' && target.path)
+          await target.files.resolve(target.path, false, true);
+        const result = request.tool === 'git_status'
+          ? await gitStatus(target.files)
+          : await gitDiff(target.files, target.path || undefined, Boolean(args.staged));
         return this.evidence({
-          ...(await gitStatus(ctx.files)),
+          ...result,
+          ...(target.root ? { root: target.root, external: false } : {}),
           checkout_id: ctx.checkout_id,
           execution_node: this.config.node_id,
         });
-      case 'git_diff':
-        return this.evidence({
-          ...(await gitDiff(ctx.files, args.path as string | undefined, Boolean(args.staged))),
-          checkout_id: ctx.checkout_id,
-          execution_node: this.config.node_id,
-        });
-      case 'rules_read':
-        return this.evidence(await ctx.files.rules(String(args.path)));
+      }
+      case 'rules_read': {
+        const target = await ctx.files.route(String(args.path));
+        const result = await target.files.rules(target.path);
+        const root = target.root;
+        return this.evidence(root ? {
+          ...result, root, external: false,
+          rules: result.rules.map((rule) => ({ ...rule, path: path.join(root, rule.path) })),
+        } : result);
+      }
       case 'changes_get':
         return this.evidence(this.readEvidenceOperation(grant, String(args.operation_id)));
       case 'commands_status': {
@@ -1760,8 +1780,8 @@ export class Host {
           },
           project_name: this.resolvedProjectName(),
           workspace_root: ctx.root,
-          ...(!isWorkspaceJailed(grant) && this.config.workspace.extra_roots?.length
-            ? { extra_roots: projectExtraRoots(this.config, grant) } : {}),
+          extra_roots: isWorkspaceJailed(grant) ? [] : (this.config.workspace.extra_roots ?? [])
+            .map((root) => ({ path: root, missing: missingWorkspaceRoot(root) })),
           ...(ctx.kind !== 'primary' ? { primary_workspace_root: this.config.workspace.root } : {}),
           ...(ctx.subproject_prefix
             ? { worktree_root: ctx.worktree_root, subproject_prefix: ctx.subproject_prefix }
@@ -1855,24 +1875,27 @@ export class Host {
         });
       case 'files_list': {
         const listPath = String(args.path ?? '');
+        const target = await ctx.files.route(listPath);
         const listOptions = {
           pattern: args.pattern !== undefined ? String(args.pattern) : undefined,
           include_ignored: args.include_ignored === true,
         };
-        const nodeAccess = canReadExternal(grant);
-        return this.evidence(
-          nodeAccess && path.isAbsolute(listPath)
-            ? await ctx.files.listExternal(listPath, Number(args.offset), Number(args.limit), {
-                ...listOptions,
-                protectedDirs: [this.config.state_dir],
-              })
-            : await ctx.files.list(listPath, Number(args.offset), Number(args.limit), listOptions),
-        );
+        const result = canReadExternal(grant) && path.isAbsolute(target.path)
+          ? await target.files.listExternal(target.path, Number(args.offset), Number(args.limit), {
+              ...listOptions, protectedDirs: [this.config.state_dir],
+            })
+          : await target.files.list(target.path, Number(args.offset), Number(args.limit), listOptions);
+        const root = target.root;
+        return this.evidence(root ? {
+          ...result, root, external: false,
+          entries: result.entries.map((entry) => ({ ...entry, path: path.join(root, entry.path) })),
+        } : result);
       }
       case 'files_search': {
         const searchPath = String(args.path ?? '');
+        const target = await ctx.files.route(searchPath);
         const searchOptions = {
-          path: searchPath,
+          path: target.path,
           case_sensitive: args.case_sensitive !== false,
           regex: args.regex === true,
           glob: args.glob !== undefined ? String(args.glob) : undefined,
@@ -1880,15 +1903,16 @@ export class Host {
           include_ignored: args.include_ignored === true,
           cursor: typeof args.cursor === 'string' ? args.cursor : undefined,
         };
-        const nodeAccess = canReadExternal(grant);
-        return this.evidence(
-          nodeAccess && path.isAbsolute(searchPath)
-            ? await ctx.files.searchExternal(searchPath, String(args.query), Number(args.limit), {
-                ...searchOptions,
-                protectedDirs: [this.config.state_dir],
-              })
-            : await ctx.files.search(String(args.query), Number(args.limit), searchOptions),
-        );
+        const result = canReadExternal(grant) && path.isAbsolute(target.path)
+          ? await target.files.searchExternal(target.path, String(args.query), Number(args.limit), {
+              ...searchOptions, protectedDirs: [this.config.state_dir],
+            })
+          : await target.files.search(String(args.query), Number(args.limit), searchOptions);
+        const root = target.root;
+        return this.evidence(root ? {
+          ...result, root, external: false,
+          matches: result.matches.map((entry) => ({ ...entry, path: path.join(root, entry.path) })),
+        } : result);
       }
       case 'files_stat': {
         const nodeAccess = canReadExternal(grant);
@@ -1901,12 +1925,14 @@ export class Host {
           while (next < rawPaths.length) {
             const idx = next++;
             const name = rawPaths[idx];
-            const isExternal = nodeAccess && path.isAbsolute(name);
             try {
-              const entry = isExternal
-                ? await ctx.files.statExternalOne(name, includeHash, externalOptions)
-                : await ctx.files.statOne(name, includeHash);
-              results[idx] = { ...entry };
+              const target = await ctx.files.route(name);
+              const entry = nodeAccess && path.isAbsolute(target.path)
+                ? await target.files.statExternalOne(name, includeHash, externalOptions)
+                : await target.files.statOne(target.path, includeHash);
+              results[idx] = target.root
+                ? { ...entry, root: target.root, path: name, external: false }
+                : { ...entry };
             } catch (error) {
               results[idx] = {
                 path: name,
@@ -1959,33 +1985,36 @@ export class Host {
           while (next < requests.length) {
             const idx = next++;
             const req = requests[idx];
-            const isExternal = nodeAccess && path.isAbsolute(req.path);
             try {
+              const target = await ctx.files.route(req.path);
+              const isExternal = nodeAccess && path.isAbsolute(target.path);
               const raw = req.range
                 ? req.if_none_match !== undefined
                   ? isExternal
-                    ? await ctx.files.readRangeExternalConditional(
-                        req.path,
+                    ? await target.files.readRangeExternalConditional(
+                        target.path,
                         req.range,
                         req.if_none_match,
                         externalOptions,
                       )
-                    : await ctx.files.readRangeConditional(req.path, req.range, req.if_none_match)
+                    : await target.files.readRangeConditional(target.path, req.range, req.if_none_match)
                   : isExternal
-                    ? await ctx.files.readRangeExternal(req.path, req.range, externalOptions)
-                    : await ctx.files.readRange(req.path, req.range)
+                    ? await target.files.readRangeExternal(target.path, req.range, externalOptions)
+                    : await target.files.readRange(target.path, req.range)
                 : req.if_none_match !== undefined
                   ? isExternal
-                    ? await ctx.files.readExternalConditional(
-                        req.path,
+                    ? await target.files.readExternalConditional(
+                        target.path,
                         req.if_none_match,
                         externalOptions,
                       )
-                    : await ctx.files.readConditional(req.path, req.if_none_match)
+                    : await target.files.readConditional(target.path, req.if_none_match)
                   : isExternal
-                    ? await ctx.files.readExternal(req.path, externalOptions)
-                    : await ctx.files.read(req.path);
-              const fileObj = raw as Record<string, unknown>;
+                    ? await target.files.readExternal(target.path, externalOptions)
+                    : await target.files.read(target.path);
+              const fileObj: Record<string, unknown> = target.root
+                ? { ...raw, root: target.root, path: req.path, external: false }
+                : raw;
               const notModified = fileObj.not_modified === true;
               const transferredBytes = notModified
                 ? 0
@@ -2055,6 +2084,7 @@ export class Host {
             new_hash: file.after === null ? null : hash(file.after),
             ...(file.after === null ? { deleted: true } : {}),
             ...(file.external ? { external: true } : {}),
+            ...(file.root ? { root: file.root, external: false } : {}),
           })),
         });
       }
@@ -2078,7 +2108,7 @@ export class Host {
           !approvedOperation &&
           !canWriteExternalDirectly(grant) &&
           canRequestExternalWriteApproval(grant) &&
-          fileArgs.some((item) => path.isAbsolute(item.path))
+          fileArgs.some((item) => path.isAbsolute(item.path) && !ctx.files.extraRoot(item.path))
         ) {
           const prepared = await ctx.files.prepareReplacements(fileArgs, {
             allowExternal: true,
@@ -2094,6 +2124,7 @@ export class Host {
               preview_files: prepared.map((file) => ({
                 path: file.path,
                 external: Boolean(file.external),
+                ...(file.root ? { root: file.root, root_identity: file.root_identity } : {}),
                 created: file.before === null,
                 deleted: file.after === null,
                 diff: file.diff.slice(0, 12000),
@@ -2128,6 +2159,10 @@ export class Host {
       }
       case 'changes_restore': {
         const originalOp = this.resolveRestoreOperation(ctx, String(args.operation_id));
+        if (!originalOp)
+          return this.mutate(ctx, request.tool, args,
+            async () => fail('NOT_FOUND', 'Operation is not available to this session.'),
+            approvedOperation, false, request.source);
         const origCheckoutId = originalOp.checkout_id ?? PRIMARY_CHECKOUT_ID;
         if (grant.id !== 'local-owner') {
           if (
@@ -2140,7 +2175,7 @@ export class Host {
         }
         const restoreCtx =
           grant.id === 'local-owner' && origCheckoutId !== ctx.checkout_id
-            ? await this.checkouts.resolveContext(
+            ? await this.toolContext(
                 this.grantWithBoundCheckoutLease(grant),
                 origCheckoutId,
               )
@@ -2154,7 +2189,7 @@ export class Host {
         const originalChanges = this.store.changes(originalOp.id);
         const externalRestorePaths = originalChanges
           .map((c) => String(c.path))
-          .filter((p) => path.isAbsolute(p));
+          .filter((p) => path.isAbsolute(p) && !restoreCtx.files.extraRoot(p));
         const hasExternal = externalRestorePaths.length > 0;
         const restoreMutationOptions: MutationAccessOptions = {
           allowExternal: canWriteExternalDirectly(grant) || Boolean(approvedOperation),
@@ -2168,6 +2203,17 @@ export class Host {
           !approvedOperation && typeof args.idempotency_key === 'string'
             ? this.store.lookup(grant.id, args.idempotency_key)
             : null;
+        // An old additional-root write cannot become an external write just
+        // because the directory was detached, replaced, or is no longer granted.
+        if (!existingOp && originalOp.tool === 'changes_apply' && originalOp.status === 'succeeded') {
+          const receipt = originalOp.result as { files?: Array<{
+            path: string; root?: string; root_identity?: string;
+          }> } | null;
+          for (const file of receipt?.files ?? []) {
+            if (!file.root || !originalChanges.some((entry) => entry.path === file.path)) continue;
+            await restoreCtx.files.verifyExtraRoot(file);
+          }
+        }
         if (hasExternal && !existingOp && !approvedOperation && !canWriteExternalDirectly(grant)) {
           if (!canRequestExternalWriteApproval(grant))
             fail('SCOPE_DENIED', 'Use an ordinary project-relative path.');
@@ -2209,7 +2255,7 @@ export class Host {
             }
             previewFiles.push({
               path: filename,
-              external: path.isAbsolute(filename),
+              external: externalRestorePaths.includes(filename),
               created: current === null && before !== null,
               deleted: before === null,
               diff: diff.slice(0, 12000),
@@ -2362,6 +2408,7 @@ export class Host {
             : args,
           ctx.root,
           isWorkspaceJailed(grant),
+          ctx.files,
         );
         this.assertMutationAuthority(grant, approvedOperation);
         const record = this.store.create(
