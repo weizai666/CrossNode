@@ -8,7 +8,10 @@ import { inside, relativePath } from '../../p0-host/src/files.ts';
 import type { Host } from '../../p0-host/src/host.ts';
 
 type PreviewHost = Pick<Host, 'files' | 'config'>;
-type Entry = { host: PreviewHost; server: Server; origin: string; authorize?: () => void };
+type ScopedHost = PreviewHost & { extraRoot?: string };
+type RequestAuthorization = (origin: string) => void;
+type Entry = { host: ScopedHost; server: Server; origin: string; authorize?: RequestAuthorization };
+const extraSuffix = '\0extra-root\0';
 const types: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.htm': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -23,33 +26,63 @@ const types: Record<string, string> = {
 };
 
 /** Translate file URLs into ordinary project paths before creating any listener. */
-export async function projectPreviewPath(host: PreviewHost, value: string) {
+export async function projectPreviewPath(host: PreviewHost, value: string, allowExtras = true) {
   let url: URL;
   try { url = new URL(value); } catch { fail('INVALID_REQUEST', 'Invalid project file URL.'); }
   if (url.protocol !== 'file:' || url.hostname || url.username || url.password)
     fail('SCOPE_DENIED', 'File previews require a file URL on the current project execution node.');
   let filename: string;
   try { filename = fileURLToPath(url); } catch { fail('INVALID_REQUEST', 'Invalid project file URL.'); }
-  if (!inside(host.files.root, filename))
+  const primary = inside(host.files.root, filename);
+  const routed = primary || !allowExtras ? undefined
+    : await host.files.withExtraRoots(host.config.workspace.extra_roots).route(filename);
+  if (!primary && !routed?.root)
     fail('SCOPE_DENIED', 'File previews must belong to the current project.');
-  const relative = relativePath(path.relative(host.files.root, filename).split(path.sep).join('/'));
+  const files = routed?.files ?? host.files;
+  const relative = relativePath(path.relative(files.root, filename).split(path.sep).join('/'));
   // Reuse the Host policy, including sensitive files and linked path rejection.
-  const resolved = await host.files.resolve(relative);
+  const resolved = await files.resolve(relative);
   if (!(await fs.lstat(resolved)).isFile()) fail('PATH_UNSUPPORTED', 'File previews require a regular project file.');
-  return { relative, source: url };
+  return { relative, source: url, files, extraRoot: routed?.root };
+}
+
+function previewUrl(origin: string, relative: string, source: URL) {
+  const url = new URL('/' + relative.split('/').map(encodeURIComponent).join('/'), origin);
+  url.search = source.search;
+  url.hash = source.hash;
+  return url.href;
 }
 
 /** A browser-owned, read-only HTTP view of its project, with normal relative asset URLs. */
 export class ProjectFilePreviews {
   private entries = new Map<string, Promise<Entry>>();
   private holders = new Map<string, Set<string>>();
+  private origins = new Map<string, Entry>();
+
+  extraRoot(origin: string) {
+    return this.origins.get(origin)?.host.extraRoot;
+  }
+
+  matches(origin: string, files: Host['files']) {
+    const bound = this.origins.get(origin)?.host.files;
+    return bound?.root === files.root && bound.rootIdentity === files.rootIdentity;
+  }
+
+  /** Navigation never changes a tab's root or acquires a second listener. */
+  async navigationUrl(origin: string, value: string) {
+    const entry = this.origins.get(origin);
+    if (!entry) fail('SCOPE_DENIED', 'Reopen this file in a project preview tab.');
+    entry.authorize?.(origin);
+    const { relative, source } = await projectPreviewPath(entry.host, value, false);
+    return previewUrl(origin, relative, source);
+  }
 
   async ensureServer(
-    host: PreviewHost,
+    host: ScopedHost,
     key = host.config.workspace.id,
     authorizeOpen?: () => void,
     holderId?: string,
-    authorizeRequest: (() => void) | undefined = authorizeOpen,
+    authorizeRequest: RequestAuthorization | undefined = authorizeOpen,
   ): Promise<{ origin: string }> {
     authorizeOpen?.();
     if (holderId) {
@@ -87,7 +120,8 @@ export class ProjectFilePreviews {
       }
       if (
         entry.host.config.workspace.id !== host.config.workspace.id ||
-        entry.host.files.root !== host.files.root
+        entry.host.files.root !== host.files.root ||
+        entry.host.files.rootIdentity !== host.files.rootIdentity
       )
         fail('IDEMPOTENCY_CONFLICT', 'File preview belongs to another project host.');
       if (authorizeRequest) entry.authorize = authorizeRequest;
@@ -108,18 +142,25 @@ export class ProjectFilePreviews {
     key = host.config.workspace.id,
     authorize?: () => void,
     holderId?: string,
-    authorizeRequest?: () => void,
+    authorizeRequest?: RequestAuthorization,
   ) {
     authorize?.();
-    const { relative, source } = await projectPreviewPath(host, value);
-    const { origin } = await this.ensureServer(host, key, authorize, holderId, authorizeRequest ?? authorize);
-    const url = new URL('/' + relative.split('/').map(encodeURIComponent).join('/'), origin);
-    url.search = source.search;
-    url.hash = source.hash;
-    return { url: url.href, origin, source_url: source.href, relative_path: relative };
+    const { relative, source, files, extraRoot } = await projectPreviewPath(host, value);
+    const scoped = extraRoot ? { get config() { return host.config; }, files, extraRoot } : host;
+    const scopeKey = extraRoot ? key + extraSuffix + extraRoot : key;
+    const checkRoot = () => {
+      if (extraRoot && !host.config.workspace.extra_roots?.includes(extraRoot))
+        fail('SCOPE_DENIED', 'This folder is no longer attached to the project. Reattach it to open a preview.');
+    };
+    const { origin } = await this.ensureServer(scoped, scopeKey,
+      () => { authorize?.(); checkRoot(); }, holderId,
+      (origin) => { (authorizeRequest ?? authorize)?.(origin); checkRoot(); });
+    return { url: previewUrl(origin, relative, source), origin, source_url: source.href, relative_path: relative };
   }
 
-  retainHolder(key: string, holderId: string): boolean {
+  retainHolder(key: string, holderId: string, origin?: string): boolean {
+    const root = origin && this.extraRoot(origin);
+    if (root) key += extraSuffix + root;
     if (!this.entries.has(key)) return false;
     let set = this.holders.get(key);
     if (!set) {
@@ -139,10 +180,13 @@ export class ProjectFilePreviews {
   }
 
   holderCount(key: string): number {
-    return this.holders.get(key)?.size ?? 0;
+    let count = 0;
+    for (const [scope, holders] of this.holders)
+      if (scope === key || scope.startsWith(key + extraSuffix)) count += holders.size;
+    return count;
   }
 
-  private async start(host: PreviewHost, authorize?: () => void): Promise<Entry> {
+  private async start(host: ScopedHost, authorize?: RequestAuthorization): Promise<Entry> {
     const entry: Entry = { host, server: undefined as unknown as Server, origin: '', authorize };
     const server = http.createServer((request, response) => {
       void (async () => {
@@ -152,7 +196,7 @@ export class ProjectFilePreviews {
         if (request.method !== 'GET' && request.method !== 'HEAD') {
           response.writeHead(405, { Allow: 'GET, HEAD' }).end(); return;
         }
-        entry.authorize?.();
+        entry.authorize?.(entry.origin);
         // Do not use URL.pathname: URL dot-segment normalization would hide traversal.
         const raw = (request.url ?? '').split(/[?#]/, 1)[0];
         if (!raw.startsWith('/') || raw.startsWith('//')) fail('SCOPE_DENIED', 'Invalid preview path.');
@@ -173,7 +217,7 @@ export class ProjectFilePreviews {
           const current = await fs.lstat(filename);
           if (current.dev !== opened.dev || current.ino !== opened.ino)
             fail('VERSION_CONFLICT', 'File identity changed while opening the preview.');
-          entry.authorize?.();
+          entry.authorize?.(entry.origin);
           let start = 0, end = opened.size - 1;
           const range = request.headers.range;
           if (range && request.method !== 'HEAD') {
@@ -214,19 +258,27 @@ export class ProjectFilePreviews {
     const address = server.address();
     if (!address || typeof address === 'string') { server.close(); fail('INVALID_STATE', 'Preview listener did not start.'); }
     entry.origin = `http://127.0.0.1:${address.port}`;
+    this.origins.set(entry.origin, entry);
+    server.once('close', () => {
+      if (this.origins.get(entry.origin) === entry) this.origins.delete(entry.origin);
+    });
     return entry;
   }
 
   async close(key: string, holderId?: string) {
+    const keys = [...this.entries.keys()].filter((scope) =>
+      (scope === key || scope.startsWith(key + extraSuffix)) &&
+      (holderId === undefined || this.holders.get(scope)?.has(holderId)));
+    await Promise.all(keys.map(scope => this.closeEntry(scope, holderId)));
+  }
+
+  private async closeEntry(key: string, holderId?: string) {
     if (holderId !== undefined) {
       const set = this.holders.get(key);
       if (set) {
         set.delete(holderId);
         if (set.size > 0) return;
         this.holders.delete(key);
-      } else {
-        // Unknown holder for an untracked or already-closed scope; never tear down other holders.
-        if (!this.entries.has(key)) return;
       }
     } else {
       this.holders.delete(key);
@@ -244,10 +296,10 @@ export class ProjectFilePreviews {
 
   async closePrefix(prefix: string) {
     const matching = [...this.entries.keys()].filter((key) => key.startsWith(prefix));
-    await Promise.all(matching.map((key) => this.close(key)));
+    await Promise.all(matching.map((key) => this.closeEntry(key)));
   }
 
   async closeAll() {
-    await Promise.all([...this.entries.keys()].map(key => this.close(key)));
+    await Promise.all([...this.entries.keys()].map(key => this.closeEntry(key)));
   }
 }

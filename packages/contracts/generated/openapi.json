@@ -2589,6 +2589,11 @@
                 "type": "string",
                 "pattern": "^[a-zA-Z0-9_-]{1,100}$"
               },
+              "root": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 4096
+              },
               "path": {
                 "type": "string",
                 "minLength": 1,

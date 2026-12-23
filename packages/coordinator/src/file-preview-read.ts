@@ -3,7 +3,8 @@ import type { Dirent } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { fail } from '../../contracts/src/index.ts';
-import { decodeTextBytes, inside, relativePath, type Files } from '../../p0-host/src/files.ts';
+import type { Host } from '../../p0-host/src/host.ts';
+import { decodeTextBytes, inside, relativePath, Files } from '../../p0-host/src/files.ts';
 import { hash } from '../../p0-host/src/hash.ts';
 
 const images: Record<string, string> = {
@@ -57,6 +58,12 @@ function normalizeFileInput(input: string) {
   }
   // "/D:/repo/file" is how some tools spell a Windows path in a URL-like form.
   return value.replace(/^\/(?=[A-Za-z]:[\\/])/, '');
+}
+
+export function additionalProjectFiles(host: Pick<Host, 'files' | 'config'>, root: string) {
+  if (!host.config.workspace.extra_roots?.includes(root))
+    fail('SCOPE_DENIED', 'Select a registered additional folder or omit root for the primary workspace.');
+  return Files.openExtra(root, host.files.inheritedPolicy());
 }
 
 /**

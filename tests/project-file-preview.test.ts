@@ -149,3 +149,86 @@ test('holder reference counting reuses one port across holders, transfers standb
   await assert.rejects(fetch(second.url));
   assert.equal((await fetch(otherTask.url)).status, 200);
 });
+
+test('additional previews isolate same-name pages and their assets, streams, navigation and holders by root', async t => {
+  const { root, host, previews } = await fixture(t);
+  const first = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-web-a-'));
+  const second = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-web-b-'));
+  t.after(async () => {
+    await fs.rm(first, { recursive: true, force: true });
+    await fs.rm(second, { recursive: true, force: true });
+  });
+  host.config.workspace.extra_roots = [first, second];
+  const url = (directory: string, name = 'index.html') => pathToFileURL(path.join(directory, name)).href;
+  const pages: Array<Awaited<ReturnType<ProjectFilePreviews['open']>>> = [];
+  for (const directory of [root, first, second]) {
+    await fs.writeFile(path.join(directory, 'index.html'), '<script src="app.js"></script>');
+    await fs.writeFile(path.join(directory, 'app.js'), path.basename(directory));
+    pages.push(await previews.open(host, url(directory), 'task', undefined, directory));
+  }
+  assert.equal(new Set(pages.map(item => item.origin)).size, 3);
+  assert.equal(previews.holderCount('task'), 3);
+  for (const [index, directory] of [root, first, second].entries()) {
+    const page = pages[index];
+    assert.equal(await (await fetch(new URL('app.js', page.url))).text(), path.basename(directory));
+    assert.equal(await previews.navigationUrl(page.origin, url(directory)), page.url);
+    await assert.rejects(previews.navigationUrl(page.origin, url(directory === root ? first : root)), { code: 'SCOPE_DENIED' });
+  }
+  const data = Buffer.from('0123456789');
+  for (const [name, mime] of [['paper.pdf','application/pdf'], ['audio.mp3','audio/mpeg'], ['video.mp4','video/mp4']]) {
+    await fs.writeFile(path.join(first, name), data);
+    const preview = await previews.open(host, url(first, name), 'task', undefined, name);
+    assert.equal(preview.origin, pages[1].origin);
+    const read = await fetch(preview.url, { headers: { range: 'bytes=1-3' } });
+    assert.equal(read.status, 206);
+    assert.equal(read.headers.get('content-type'), mime);
+    assert.equal(await read.text(), '123');
+    await previews.close('task', name);
+  }
+  assert.equal(previews.retainHolder('task', 'popup', pages[1].origin), true);
+  await previews.close('task', first);
+  assert.equal((await fetch(pages[1].url)).status, 200);
+  await previews.close('task', 'popup');
+  assert.equal(previews.holderCount('task'), 2);
+  await assert.rejects(fetch(pages[1].url));
+  assert.equal((await fetch(pages[0].url)).status, 200);
+  assert.equal((await fetch(pages[2].url)).status, 200);
+  await previews.close('task');
+  await assert.rejects(fetch(pages[2].url));
+});
+
+test('additional preview URLs reject credentials, escapes, missing, detached and replaced directories', async t => {
+  const f = await fixture(t);
+  const parent = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-web-guard-'));
+  t.after(async () => { await fs.rm(parent, { recursive: true, force: true }); });
+  const extra = path.join(parent, 'extra'), moved = path.join(parent, 'old');
+  await fs.mkdir(extra);
+  const file = path.join(extra, 'index.html');
+  await fs.writeFile(file, 'extra');
+  await fs.writeFile(path.join(extra, '.env'), 'secret');
+  await fs.writeFile(path.join(parent, 'outside.html'), 'outside');
+  await fs.symlink(f.root, path.join(extra, 'escape'), process.platform === 'win32' ? 'junction' : 'dir');
+  f.host.config.workspace.extra_roots = [extra];
+  const open = (filename = file) => f.previews.open(f.host, pathToFileURL(filename).href, 'task');
+  const preview = await open();
+  assert.equal((await fetch(preview.url)).status, 200);
+  await assert.rejects(open(path.join(parent, 'outside.html')), { code: 'SCOPE_DENIED' });
+  await assert.rejects(open(path.join(extra, '.env')), { code: 'SCOPE_DENIED' });
+  await assert.rejects(open(path.join(extra, 'escape', '演示 pages', 'index.html')), { code: 'PATH_UNSUPPORTED' });
+  for (const pathname of ['/.env', '/.git/config', '/escape/index.html', '/%2e%2e/outside.html'])
+    assert.equal(await rawGet(preview.origin, pathname), 403);
+  f.host.config.workspace.extra_roots = [];
+  await assert.rejects(open(), { code: 'SCOPE_DENIED' });
+  assert.equal((await fetch(preview.url)).status, 403);
+  f.host.config.workspace.extra_roots = [extra];
+  await fs.rename(extra, moved);
+  await assert.rejects(open(), { code: 'NOT_FOUND' });
+  await fs.symlink(moved, extra, process.platform === 'win32' ? 'junction' : 'dir');
+  await assert.rejects(open(), { code: 'PATH_UNSUPPORTED' });
+  assert.equal((await fetch(preview.url)).status, 403);
+  await fs.unlink(extra);
+  await fs.mkdir(extra);
+  await fs.writeFile(file, 'a different folder');
+  await assert.rejects(open(), { code: 'IDEMPOTENCY_CONFLICT' });
+  assert.equal((await fetch(preview.url)).status, 403);
+});

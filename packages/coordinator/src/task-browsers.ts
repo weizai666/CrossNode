@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { CrossnodeError, type Grant } from '../../contracts/src/index.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import type { Host } from '../../p0-host/src/host.ts';
+import { isWorkspaceJailed } from '../../p0-host/src/workspace-roots.ts';
 import type { Browsers } from './browsers.ts';
 import type { BrowserViewport } from './browser-live.ts';
 import type { Services } from './services.ts';
@@ -10,8 +11,8 @@ import type { BrowserTaskTarget } from './task-browser-contracts.ts';
 import { PUBLIC_WEB_SERVICE_ID } from '../../contracts/src/browser-target.ts';
 import { permissionCanUseNodeCommand } from '../../contracts/src/permissions.ts';
 import { findOwnedLocalPreview } from './local-preview-owner.ts';
-import { ProjectFilePreviews } from './project-file-preview.ts';
-import { previewProjectFile } from './file-preview-read.ts';
+import { projectPreviewPath, ProjectFilePreviews } from './project-file-preview.ts';
+import { additionalProjectFiles, previewProjectFile, projectRelativePath } from './file-preview-read.ts';
 import { BrowserOpenTiming } from './browser-open-timing.ts';
 import { publicBrowserTarget } from './browser-network.ts';
 import {
@@ -274,15 +275,16 @@ export class TaskBrowsers {
     const checkoutId = this.targetCheckoutId(target);
     if (checkoutId === 'primary') return host;
     const ctx = await host.checkouts.resolveContext(undefined, checkoutId);
-    return { config: host.config, files: ctx.files };
+    return { get config() { return host.config; }, files: ctx.files };
   }
-  private hasActiveProjectFileTab(host: Host, target: BrowserTaskTarget): boolean {
+  private hasActiveProjectFileTab(host: Host, target: BrowserTaskTarget, origin?: string): boolean {
     const rows = this.db
       .prepare(
-        'SELECT browser_id FROM task_browser_tabs WHERE project_id=? AND kind=? AND target_id=? AND local_file_url IS NOT NULL',
+        'SELECT browser_id, local_origin FROM task_browser_tabs WHERE project_id=? AND kind=? AND target_id=? AND local_file_url IS NOT NULL',
       )
       .all(host.config.workspace.id, target.kind, target.id);
     return rows.some((row) => {
+      if (origin && row.local_origin !== origin) return false;
       const id = String(row.browser_id);
       return this.browsers.live.has(id) || this.opening.has(id);
     });
@@ -295,11 +297,11 @@ export class TaskBrowsers {
     };
   }
   private filePreviewRequestAuthorize(host: Host, target: BrowserTaskTarget) {
-    return () => {
+    return (origin: string) => {
       this.assertTarget(host, target);
       if (host.closed || this.settings(host, target)?.enabled === false)
         fail('SCOPE_DENIED', 'Local file preview is disabled for this task.');
-      if (!this.hasActiveProjectFileTab(host, target))
+      if (!this.hasActiveProjectFileTab(host, target, origin))
         fail('SCOPE_DENIED', 'No active project file preview tab exists for this task.');
     };
   }
@@ -341,6 +343,7 @@ export class TaskBrowsers {
     target: BrowserTaskTarget,
     fileUrl: string,
     relativePath: string,
+    files: Host['files'],
   ): ReturnType<TaskBrowsers['tab']> | null {
     const caseless = /^[A-Za-z]:[\\/]/.test(host.files.root);
     const normRel = (value: string) => {
@@ -352,6 +355,7 @@ export class TaskBrowsers {
     for (const tab of tabs) {
       if (!tab.active) continue;
       if (tab.local_preview?.authorization !== 'project_file' || !tab.local_preview.file_url) continue;
+      if (!this.filePreviews.matches(tab.local_preview.origin, files)) continue;
       const currentRaw = tab.state?.url || tab.state?.display_url || tab.url || '';
       if (!currentRaw) {
         if (tab.local_preview.file_url === fileUrl) return tab;
@@ -728,17 +732,20 @@ export class TaskBrowsers {
   async openFile(
     host: Host,
     target: BrowserTaskTarget,
-    p: LaunchViewport & { native_view?: boolean; id: string; path: string; initial_snapshot?: boolean },
+    p: LaunchViewport & { native_view?: boolean; id: string; path: string; root?: string; initial_snapshot?: boolean },
   ) {
     const timing = new BrowserOpenTiming();
     try {
       this.assertTarget(host, target);
-      const previewHost = await this.previewHostForTarget(host, target);
-      const preview = await previewProjectFile(previewHost.files, p.path);
+      const files = p.root === undefined
+        ? (await this.previewHostForTarget(host, target)).files
+        : await additionalProjectFiles(host, p.root);
+      if (p.root !== undefined) await files.resolve(projectRelativePath(files.root, p.path));
+      const preview = await previewProjectFile(files, p.path);
       timing.mark('file_preview');
       const previewPayload = {
         ...preview,
-        root: previewHost.files.root,
+        root: files.root,
         execution_node: host.config.node_id,
       };
       if (preview.kind !== 'web') {
@@ -748,7 +755,7 @@ export class TaskBrowsers {
           timing: timing.finish(),
         };
       }
-      const existing = this.matchingActiveProjectFileTab(host, target, preview.file_url, preview.path);
+      const existing = this.matchingActiveProjectFileTab(host, target, preview.file_url, preview.path, files);
       if (existing) {
         timing.mark('reuse_match');
         return {
@@ -1024,7 +1031,7 @@ export class TaskBrowsers {
           ? { owner_profile: this.ownerSlot(host.config.workspace.id) } : {}),
         ...(p.initial_snapshot === false ? { initial_snapshot: false } : {}),
         preferLossless: true,
-        ...(previewScopeKey && localPreview
+        ...(previewScopeKey && localPreview && !this.filePreviews.extraRoot(localPreview.origin)
           ? {
               prewarm_scope: {
                 scope_key: previewScopeKey + '\0project_file',
@@ -1300,7 +1307,7 @@ export class TaskBrowsers {
       );
 
     const childFileScopeKey = localFileUrl ? this.filePreviewScopeKey(host, target) : undefined;
-    if (childFileScopeKey) this.filePreviews.retainHolder(childFileScopeKey, childId);
+    if (childFileScopeKey) this.filePreviews.retainHolder(childFileScopeKey, childId, localOrigin ?? undefined);
     const pending = this.browsers.create(
       host,
       {
@@ -1405,19 +1412,7 @@ export class TaskBrowsers {
     const row = this.db.prepare('SELECT * FROM task_browser_tabs WHERE browser_id=? AND project_id=?').get(id, host.config.workspace.id);
     if (!row?.local_file_url || !this.browsers.live.has(id))
       fail('SCOPE_DENIED', 'Open the project file with browser_open before navigating its local preview.');
-    const target: BrowserTaskTarget = { kind: row.kind as BrowserTaskTarget['kind'], id: String(row.target_id) };
-    const scopeKey = this.filePreviewScopeKey(host, target);
-    const previewHost = await this.previewHostForTarget(host, target);
-    return (
-      await this.filePreviews.open(
-        previewHost,
-        value,
-        scopeKey,
-        this.filePreviewOpenAuthorize(host, target),
-        id,
-        this.filePreviewRequestAuthorize(host, target),
-      )
-    ).url;
+    return this.filePreviews.navigationUrl(String(row.local_origin), value);
   }
   private allowedService(host: Host, grant: Grant, target: BrowserTaskTarget, serviceId: string) {
     const settings = this.settings(host, target);
@@ -1433,6 +1428,8 @@ export class TaskBrowsers {
   }
   private allowedLocal(host: Host, grant: Grant, target: BrowserTaskTarget, local: LocalPreview) {
     if (!grant.modes.includes('read') || this.settings(host, target)?.enabled === false) return false;
+    const root = this.filePreviews.extraRoot(local.origin);
+    if (root && (isWorkspaceJailed(grant) || !host.config.workspace.extra_roots?.includes(root))) return false;
     if (local.authorization === 'owner' || local.authorization === 'project_file') return true;
     if (!local.proof?.isCurrent()) return false;
     return local.profile_id === 'node-command' ? permissionCanUseNodeCommand(grant)
@@ -1566,6 +1563,8 @@ export class TaskBrowsers {
         'SCOPE_DENIED',
         'Browser access is disabled for this task or the target is outside its authorization.',
       );
+    if (projectFile && isWorkspaceJailed(grant))
+      await projectPreviewPath(await this.previewHostForTarget(host, target), args.url!, false);
     if (args.reuse_tab === true && !projectFile) {
       const existingTabs = this.list(host, target).tabs.filter(
         (tab) => tab.active && this.canAccess(host, grant, tab.browser_id),

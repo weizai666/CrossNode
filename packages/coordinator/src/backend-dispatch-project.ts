@@ -29,6 +29,7 @@ import {
 } from '../../p0-host/src/git.ts';
 import { PRIMARY_CHECKOUT_ID } from './checkout-status-cache.ts';
 import {
+  additionalProjectFiles,
   invalidateProjectIndex,
   listProjectDirectory,
   locateProjectFile,
@@ -236,11 +237,7 @@ export async function dispatchProjectProcedure(
       backend.services.managers.get(p.project_id)?.running.get(id)?.output(),
     );
   const fileTarget = async (root?: string) => {
-    if (root !== undefined) {
-      if (!host.config.workspace.extra_roots?.includes(root))
-        fail('SCOPE_DENIED', 'Select a registered additional folder or omit root for the primary workspace.');
-      return Files.openExtra(root, host.files.inheritedPolicy());
-    }
+    if (root !== undefined) return additionalProjectFiles(host, root);
     if (!p.workspace_id) return host.files;
     const ws = backend.workspaces.get(host, p.workspace_id);
     if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
