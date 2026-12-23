@@ -30,6 +30,8 @@ function runGit(cwd: string, args: string[]) {
 
 async function initGitRepo(root: string): Promise<string> {
   await runGit(root, ['init', '-b', 'main']);
+  // This fixture asserts exact LF bytes after checkout, regardless of the host Git defaults.
+  await runGit(root, ['config', '--local', 'core.autocrlf', 'false']);
   await runGit(root, ['config', 'user.name', 'Swarm BatchC']);
   await runGit(root, ['config', 'user.email', 'batch-c@crossnode.test']);
   await fs.mkdir(path.join(root, 'src'), { recursive: true });

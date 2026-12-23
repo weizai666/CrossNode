@@ -1,5 +1,20 @@
 /** Pure Swarm helpers (no API client or React), shared by the chat, the dock and tests. */
 
+import { USAGE_LIMIT_ERROR_CODES } from '../../contracts/src/usage-limit.ts';
+
+export interface SwarmLaunchOptions {
+  coordinator_mode?: 'hands_on' | 'dispatch_only';
+  narrator?: boolean;
+}
+
+/** Keep the legacy /swarm request unchanged unless the user opts in. */
+export function swarmLaunchParams(options: SwarmLaunchOptions): SwarmLaunchOptions {
+  return {
+    ...(options.coordinator_mode === 'dispatch_only' ? { coordinator_mode: options.coordinator_mode } : {}),
+    ...(options.narrator ? { narrator: true } : {}),
+  };
+}
+
 export interface SwarmSlotInput {
   agent_profile_id: string;
   provider: 'claude' | 'codex' | 'antigravity' | 'dsh' | 'minimax' | 'zcode' | 'grok' | 'pi';
@@ -560,6 +575,7 @@ export interface SwarmStandbySnapshotLike {
     role?: string;
     member_state: string;
     runtime_state?: string | null;
+    last_error?: Record<string, unknown> | null;
     pending_wake_seq?: number;
     delivered_seq?: number;
   }>;
@@ -576,9 +592,18 @@ function hasUndeliveredWake(member: { pending_wake_seq?: number; delivered_seq?:
   );
 }
 
+/** Display only. The scheduler owns the account cooldown, queue and retries. */
+export function isSwarmQuotaLimited(member: { member_state: string; last_error?: Record<string, unknown> | null }) {
+  const error = member.last_error;
+  if (!error || (member.member_state !== 'queued' && member.member_state !== 'failed')) return false;
+  const until = error.quota_cooldown_until;
+  return (typeof until === 'number' && Number.isFinite(until) && until > 0) ||
+    (typeof error.code === 'string' && (USAGE_LIMIT_ERROR_CODES.has(error.code) || error.code === 'QUOTA_EXHAUSTED'));
+}
+
 export function countSwarmAttentionItems(snapshot: SwarmStandbySnapshotLike): number {
   const budgetOut = snapshot.budget?.exhausted || snapshot.swarm.attention_reason === 'EPOCH_WAKE_BUDGET_EXHAUSTED';
-  return snapshot.members.filter((m) => PROBLEM_MEMBER_STATES.has(m.member_state)).length
+  return snapshot.members.filter((m) => PROBLEM_MEMBER_STATES.has(m.member_state) || isSwarmQuotaLimited(m)).length
     + (snapshot.landings?.filter((l) => l.status === 'held_for_user' || l.status === 'conflict').length ?? 0)
     + (snapshot.active_loop_edges?.filter((e) => e.paused).length ?? 0)
     + (budgetOut ? 1 : 0);
@@ -804,6 +829,8 @@ export function summarizeSwarmWorkstreams<
 
 export interface SwarmBoardMessageLike {
   seq: number;
+  channel?: string;
+  delivery_receipts?: readonly { target_name: string; status?: string }[] | null;
   sender_name: string | null;
   kind: string;
   priority: string;
@@ -812,6 +839,37 @@ export interface SwarmBoardMessageLike {
   attested_evidence?: {
     changed_paths?: readonly string[];
   } | null;
+}
+
+/** Exact member names take precedence over numbered groups. @all is a broadcast. */
+export function swarmNumberedGroups(members: readonly { name: string }[]) {
+  const names = new Set(members.map((member) => member.name));
+  const groups = new Map<string, string[]>();
+  for (const name of names) {
+    const prefix = /^(.+)-\d+$/.exec(name)?.[1];
+    if (!prefix || prefix === 'all' || names.has(prefix)) continue;
+    const group = groups.get(prefix) ?? [];
+    group.push(name);
+    groups.set(prefix, group);
+  }
+  return groups;
+}
+
+export function toggleSwarmSubscribers(selected: readonly string[], names: readonly string[]) {
+  return names.every((name) => selected.includes(name))
+    ? selected.filter((name) => !names.includes(name))
+    : Array.from(new Set([...selected, ...names]));
+}
+
+export function latestSwarmNarration<M extends SwarmBoardMessageLike>(messages: readonly M[]): M | undefined {
+  let latest: M | undefined;
+  for (const message of messages) {
+    if (message.sender_name === 'narrator' && message.kind === 'status_update' &&
+      (message.channel ?? 'general') === 'general' && (!latest || latest.seq < message.seq)) {
+      latest = message;
+    }
+  }
+  return latest;
 }
 
 const BOARD_ATTENTION_KINDS = new Set([
@@ -827,28 +885,37 @@ export function filterSwarmBoardMessages<M extends SwarmBoardMessageLike>(
   messages: readonly M[],
   options: {
     mode: 'all' | 'attention';
+    channel?: string | null;
+    groups?: ReadonlyMap<string, readonly string[]>;
     member?: string | null;
     query?: string;
   },
 ): M[] {
   const member = options.member?.trim() || null;
+  const group = member && options.groups?.get(member);
+  const targets = new Set(member ? [member, ...(group || [])] : []);
   const q = options.query?.trim().toLowerCase() ?? '';
   return messages.filter((message) => {
+    const channel = message.channel ?? 'general';
+    if (options.channel && channel !== options.channel) return false;
     if (message.sender_name === null && message.kind === 'directive') return false;
     if (options.mode === 'attention' && !BOARD_ATTENTION_KINDS.has(message.kind) && message.priority !== 'urgent') {
       return false;
     }
     if (member) {
-      const senderMatch = message.sender_name === member;
-      const mentionMatch = message.mentions.includes(member);
-      if (!senderMatch && !mentionMatch) return false;
+      const senderMatch = message.sender_name && targets.has(message.sender_name);
+      const addressed = message.delivery_receipts
+        ? message.delivery_receipts.some((receipt) =>
+            receipt.status !== 'skipped_not_found' && targets.has(receipt.target_name))
+        : message.mentions.some((name) => targets.has(name));
+      if (!senderMatch && !addressed) return false;
     }
     if (q) {
       const seqStr = `#${message.seq}`;
       const senderStr = message.sender_name ? `@${message.sender_name}`.toLowerCase() : 'system 系统';
       const mentionsStr = message.mentions.map((n) => `@${n}`).join(' ').toLowerCase();
       const pathsStr = (message.attested_evidence?.changed_paths ?? []).join(' ').toLowerCase();
-      const haystack = `${seqStr} ${senderStr} ${mentionsStr} ${message.kind.toLowerCase()} ${message.body.toLowerCase()} ${pathsStr}`;
+      const haystack = `${seqStr} #${channel.toLowerCase()} ${senderStr} ${mentionsStr} ${message.kind.toLowerCase()} ${message.body.toLowerCase()} ${pathsStr}`;
       if (!haystack.includes(q)) return false;
     }
     return true;
@@ -949,6 +1016,7 @@ const CURRENT_ROUND_BUSY_OR_ISSUE_STATES = new Set([
 export function partitionSwarmMembers<T extends SwarmMemberTierLike>(
   members: readonly T[],
   workstreams: readonly SwarmWorkstreamTierRef[],
+  narrator = false,
 ): PartitionedSwarmMembers<T> {
   const referencedOwners = new Set<string>();
   const referencedCheckouts = new Set<string>();
@@ -970,7 +1038,7 @@ export function partitionSwarmMembers<T extends SwarmMemberTierLike>(
       (Boolean(member.checkout_id) &&
         member.checkout_id !== 'primary' &&
         referencedCheckouts.has(member.checkout_id!));
-    if (isCoordinator || isBusyOrIssue || noWorkstreams || isReferenced) {
+    if (isCoordinator || (narrator && member.name === 'narrator') || isBusyOrIssue || noWorkstreams || isReferenced) {
       currentNames.add(member.name);
     }
   }

@@ -125,6 +125,7 @@ import type {
   SwarmLandPlanResult,
   SwarmPendingModelSwitch,
   SwarmReadBoardResult,
+  SwarmChannel,
   SwarmRecord,
   SwarmSnapshot,
 } from '../../swarm/src/index.ts';
@@ -751,6 +752,7 @@ type KnownResults = {
   'swarm.land_plan': SwarmLandPlanResult;
   'swarm.land_execute': SwarmLandExecuteResult & { snapshot: SwarmSnapshot };
   'swarm.board_read': SwarmReadBoardResult;
+  'swarm.channel': SwarmChannel;
   'swarm.inspect_evidence': InspectSwarmMemberEvidenceResult;
   'history.search': HistorySearchResult;
   'history.get': HistoryDocumentResult;

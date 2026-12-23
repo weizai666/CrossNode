@@ -9,6 +9,8 @@ import {
   SWARM_LIMIT_MAX_SUMMARY_CHARS,
   SWARM_LIMIT_MAX_TASK_CHARS,
   SWARM_LIMIT_MAX_WORKSTREAMS,
+  swarmChannelNameSchema,
+  swarmChannelToolInputSchema,
 } from '../../contracts/src/swarm-tools.ts';
 
 export {
@@ -20,9 +22,11 @@ export {
   SWARM_LIMIT_MAX_SUMMARY_CHARS,
   SWARM_LIMIT_MAX_TASK_CHARS,
   SWARM_LIMIT_MAX_WORKSTREAMS,
+  swarmChannelNameSchema,
 };
 
 export const SWARM_COORDINATOR_NAME = 'coordinator' as const;
+export const SWARM_GENERAL_CHANNEL = 'general' as const;
 export const SWARM_MAX_BODY_CHARS = SWARM_LIMIT_MAX_BODY_CHARS;
 export const SWARM_DELTA_MAX_CHARS = 16_000;
 export const SWARM_DELTA_MAX_POSTS = 20;
@@ -295,6 +299,9 @@ export const swarmAttachmentsSchema = z
   .default([]);
 export type SwarmAttachmentRef = z.infer<typeof swarmAttachmentRefSchema>;
 
+export const swarmCoordinatorModeSchema = z.enum(['hands_on', 'dispatch_only']);
+export type SwarmCoordinatorMode = z.infer<typeof swarmCoordinatorModeSchema>;
+
 export const swarmCreateInputSchema = z
   .object({
     swarm_id: id.optional(),
@@ -309,6 +316,8 @@ export const swarmCreateInputSchema = z
     base_oid: z.string().trim().min(1).max(128).nullable().optional(),
     base_mode: swarmBaseModeSchema.default('head'),
     max_active_workers: z.number().int().min(1).max(32).default(SWARM_DEFAULT_MAX_ACTIVE_WORKERS),
+    coordinator_mode: swarmCoordinatorModeSchema.default('hands_on'),
+    narrator: z.boolean().default(false),
     coordinator: swarmCoordinatorBootstrapSchema,
     authorized_slots: z.array(authorizedSlotInputSchema).max(16).default([]),
     idempotency_key: id.optional(),
@@ -344,10 +353,26 @@ export const swarmSpawnInputSchema = z
   .strict();
 export type SwarmSpawnInput = z.input<typeof swarmSpawnInputSchema>;
 
+export const swarmChannelInputSchema = swarmChannelToolInputSchema.extend({
+  idempotency_key: id,
+  member_names: z.array(swarmMemberNameSchema).optional(),
+});
+export type SwarmChannelInput = z.input<typeof swarmChannelInputSchema>;
+
+export interface SwarmChannel {
+  name: string;
+  subscribers: string[];
+  archived: boolean;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
 export const swarmBoardPostInputSchema = z
   .object({
     idempotency_key: id,
     kind: swarmBoardKindSchema,
+    channel: swarmChannelNameSchema.optional(),
     body: z.string().min(1).max(SWARM_MAX_BODY_CHARS),
     mentions: z.array(swarmMentionTargetSchema).max(32).default([]),
     priority: swarmMessagePrioritySchema.default('normal'),
@@ -366,6 +391,7 @@ export const swarmBoardReadQuerySchema = z
     after_seq: z.number().int().min(0).optional(),
     to_seq: z.number().int().min(1).optional(),
     limit: z.number().int().min(1).max(200).default(50),
+    channel: swarmChannelNameSchema.optional(),
     sender: swarmMemberNameSchema.optional(),
     mentions_me: z.boolean().optional(),
     viewer_name: swarmMemberNameSchema.optional(),
@@ -498,6 +524,8 @@ export interface SwarmRecord {
   epoch_wake_count: number;
   epoch_wake_limit: number;
   max_active_workers: number;
+  coordinator_mode?: SwarmCoordinatorMode;
+  narrator?: boolean;
   overview: SwarmOverview;
   board_head_seq: number;
   created_at: string;
@@ -551,6 +579,7 @@ export interface SwarmBoardMessage {
   sender_provider: SwarmProvider | null;
   sender_depth: SwarmMemberDepth | null;
   kind: SwarmBoardKind;
+  channel?: string;
   priority: SwarmMessagePriority;
   mentions: string[];
   reply_to_seq: number | null;
@@ -673,6 +702,7 @@ export interface SwarmSnapshot {
   member_summaries: Record<string, SwarmMemberActivitySummary>;
   authorized_slots: SwarmAuthorizedSlotRecord[];
   active_loop_edges: SwarmLoopEdge[];
+  channels: SwarmChannel[];
   recent_messages: SwarmBoardMessage[];
   landings: SwarmLandingRecord[];
   watchdog: SwarmWatchdogState | null;
@@ -691,6 +721,8 @@ export const swarmOwnerProcedures = {
       permission_ceiling: swarmPermissionSchema,
       write_ceiling_confirmed: z.boolean().optional(),
       base_mode: swarmBaseModeSchema.default('head'),
+      coordinator_mode: swarmCoordinatorModeSchema.default('hands_on'),
+      narrator: z.boolean().default(false),
       max_active_workers: z
         .number()
         .int()
@@ -708,6 +740,7 @@ export const swarmOwnerProcedures = {
   'swarm.send': z
     .object({
       swarm_id: id,
+      channel: swarmChannelNameSchema.optional(),
       text: z.string().trim().max(SWARM_MAX_BODY_CHARS).default(''),
       attachments: swarmAttachmentsSchema,
       priority: swarmMessagePrioritySchema.default('normal'),
@@ -818,6 +851,7 @@ export const swarmOwnerProcedures = {
   'swarm.member_switch_model': z
     .object({
       swarm_id: id,
+      model_provider: swarmModelProviderSchema.nullable().optional(),
       target_name: swarmMemberNameSchema,
       model: z.string().trim().min(1).max(200).optional(),
       reasoning_effort: z.string().trim().min(1).max(64).nullable().optional(),
@@ -844,6 +878,7 @@ export const swarmOwnerProcedures = {
       idempotency_key: id,
     })
     .strict(),
+  'swarm.channel': swarmChannelInputSchema.extend({ swarm_id: id }),
   'swarm.board_read': z
     .object({
       swarm_id: id,
@@ -851,6 +886,7 @@ export const swarmOwnerProcedures = {
       after_seq: z.number().int().min(0).optional(),
       to_seq: z.number().int().min(1).optional(),
       limit: z.number().int().min(1).max(200).default(50),
+      channel: swarmChannelNameSchema.optional(),
       sender: swarmMemberNameSchema.optional(),
       mentions_me: z.boolean().optional(),
     })
@@ -993,5 +1029,26 @@ export function isSwarmBroadcastDeliveredTo(
     (r) =>
       r.target_name === memberName &&
       (r.status === 'queued' || r.status === 'deferred_working'),
+  );
+}
+
+/** Match the complete numeric suffix, so dev never addresses dev-ops or dev-1-test. */
+export function isSwarmNumberedMember(prefix: string, memberName: string): boolean {
+  return memberName.startsWith(`${prefix}-`) && /^\d+$/.test(memberName.slice(prefix.length + 1));
+}
+
+/** Resolve group delivery from the post's receipts, never from a later roster. */
+export function isSwarmMessageAddressedTo(
+  msg: Pick<SwarmBoardMessage, 'sender_name' | 'mentions' | 'delivery_receipts'>,
+  memberName: string,
+): boolean {
+  if (msg.sender_name === memberName) return false;
+  if (msg.mentions.includes('all') && isSwarmBroadcastDeliveredTo(msg, memberName)) return true;
+  if (!msg.delivery_receipts) return msg.mentions.includes(memberName);
+  // A later worker can have the exact name of a previously addressed group.
+  const receipt = msg.delivery_receipts.find((r) => r.target_name === memberName);
+  if (!receipt || receipt.status === 'skipped_not_found') return false;
+  return msg.mentions.some(
+    (name) => name !== 'all' && (name === memberName || isSwarmNumberedMember(name, memberName)),
   );
 }

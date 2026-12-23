@@ -888,6 +888,7 @@ test('Batch D Gate 4 & Quota Isolation: 0-Token Watchdog single-nudge/STALL_UNRE
   });
   assert.equal(h.store.getMember(swarmId, 'claude-acct1-w').member_state, 'queued');
   assert.ok(h.service.quotaTracker.remainingCooldownMs('claude:acct-claude-1') > 0);
+  assert.equal(typeof h.store.getMember(swarmId, 'claude-acct1-w').last_error?.quota_cooldown_until, 'number');
 
   // Attempting to dispatch claude-acct1-w immediately is deferred (still cooled down)!
   const countBeforeDefer = h.dispatched.filter((d) => d.member.name === 'claude-acct1-w').length;
@@ -923,4 +924,5 @@ test('Batch D Gate 4 & Quota Isolation: 0-Token Watchdog single-nudge/STALL_UNRE
     final_assistant_text: 'Recovered after 429!',
   });
   assert.equal(h.service.quotaTracker.remainingCooldownMs('claude:acct-claude-1'), 0);
+  assert.equal(h.store.getMember(swarmId, 'claude-acct1-w').last_error?.quota_cooldown_until, undefined);
 });

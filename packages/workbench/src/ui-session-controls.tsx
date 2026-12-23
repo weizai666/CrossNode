@@ -10,6 +10,7 @@ import { Button, ErrorNote, Notice, useAction } from './ui-kit.tsx';
 import { Icon } from './ui-icons.tsx';
 import './styles-session-controls.css';
 import type { ComposerMention } from './lib-quote.ts';
+import type { SwarmLaunchOptions } from './lib-swarm-core.ts';
 import type { SlashCommand } from './ui-conversation.tsx';
 import {
   claudeModesPatch,
@@ -56,6 +57,39 @@ const reasonLabel: Record<string, string> = liveLabels(() => ({
   native_goal_usageLimited: tr('原生目标已达到用量上限','Native goal reached its usage limit'),
   no_progress: tr("连续两轮没有新进展", "No progress for two consecutive turns"), unresolved_operations: tr("有操作需要核对", "Operations need reconciliation"), round_limit: tr("已到轮数上限", "Turn limit reached"),
 }));
+
+export function SwarmLaunchChoices({ value, onChange }: {
+  value: SwarmLaunchOptions;
+  onChange: (options: SwarmLaunchOptions) => void;
+}) {
+  const dispatch = value.coordinator_mode === 'dispatch_only';
+  return (
+    <div className="swarm-launch-bar">
+      <span>{tr('主控', 'Coordinator')}</span>
+      <div className="swarm-launch-mode" role="group" aria-label={tr('主控模式', 'Coordinator mode')}>
+        <button type="button" aria-pressed={!dispatch}
+          title={tr('主控分配任务，也可参与执行', 'The coordinator delegates and can also work on tasks')}
+          onClick={() => onChange({ ...value, coordinator_mode: 'hands_on' })}>
+          {tr('参与执行', 'Hands-on')}
+        </button>
+        <button type="button" aria-pressed={dispatch}
+          title={tr('主控负责拆解、分派和验收，成员执行任务', 'The coordinator plans, delegates and reviews work done by members')}
+          onClick={() => onChange({ ...value, coordinator_mode: 'dispatch_only' })}>
+          {tr('仅调度', 'Dispatch only')}
+        </button>
+      </div>
+      <label title={tr('增加一名只读成员，汇总各频道进展', 'Add a read-only member to summarize progress across channels')}>
+        <input type="checkbox" checked={value.narrator ?? false}
+          onChange={(event) => onChange({ ...value, narrator: event.target.checked })} />
+        {tr('旁白播报', 'Narrator')}
+      </label>
+      <small>{tr(
+        '正式多人任务默认每 2–4 名执行者配 1 名独立验证者。',
+        'Formal team tasks default to one independent verifier per 2–4 workers.',
+      )}</small>
+    </div>
+  );
+}
 
 /** Session actions are exposed through slash commands. */
 export function ConversationControls({ conversation: c, nativeCapabilities, active, blocked, onChanged, onAccepted, onContext, onDiff, onNewConversation, onRename, onSideQuestion, onSwarm, onSendPrompt, onUpdateRuntime, children }: {

@@ -1,4 +1,4 @@
-import { SWARM_COORDINATOR_NAME } from './contracts.ts';
+import { SWARM_COORDINATOR_NAME, SWARM_GENERAL_CHANNEL } from './contracts.ts';
 import type {
   SwarmAttestedEvidence,
   SwarmAuthorizedSlotRecord,
@@ -315,6 +315,9 @@ function renderBoardPostXml(
     `mentions="${escapeXmlAttr(mentionsAttr)}"`,
     `created_at="${escapeXmlAttr(msg.created_at)}"`,
   ];
+  if (msg.channel && msg.channel !== SWARM_GENERAL_CHANNEL) {
+    baseAttrs.push(`channel="${escapeXmlAttr(msg.channel)}"`);
+  }
   if (msg.sender_provider) baseAttrs.push(`provider="${escapeXmlAttr(msg.sender_provider)}"`);
   if (msg.sender_depth !== null) baseAttrs.push(`depth="${msg.sender_depth}"`);
   if (msg.reply_to_seq !== null) baseAttrs.push(`reply_to_seq="${msg.reply_to_seq}"`);
@@ -1038,6 +1041,9 @@ export function buildSelfHandoffPack(input: SwarmSelfHandoffInput): SwarmSelfHan
         `original_chars="${msg.body.length}"`,
         `truncated="${excerpt.truncated ? 'true' : 'false'}"`,
       ];
+      if (msg.channel && msg.channel !== SWARM_GENERAL_CHANNEL) {
+        postAttrs.push(`channel="${escapeXmlAttr(msg.channel)}"`);
+      }
       ownLines.push(`    <own_post ${postAttrs.join(' ')}>`);
       ownLines.push(`      <excerpt>${excerpt.escaped}</excerpt>`);
       ownLines.push('    </own_post>');

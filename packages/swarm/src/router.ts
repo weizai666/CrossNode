@@ -7,6 +7,7 @@ import {
   SWARM_DELTA_MAX_CHARS,
   SWARM_DELTA_MAX_POSTS,
   SWARM_FAIL_CMD_STREAK_LIMIT,
+  SWARM_GENERAL_CHANNEL,
   SWARM_MAX_BODY_CHARS,
   SWARM_NON_WAKING_KINDS,
   SWARM_OSCILLATION_WINDOW_K,
@@ -16,7 +17,7 @@ import {
   SWARM_SOFT_ROSTER_WORKER_LIMIT,
   SWARM_TEXT_ONLY_HARD_PAUSE_HOP,
   SWARM_TEXT_ONLY_SOFT_WARN_HOP,
-  isSwarmBroadcastDeliveredTo,
+  isSwarmMessageAddressedTo,
   partitionSwarmMembersByScope,
   swarmBoardPostInputSchema,
 } from './contracts.ts';
@@ -273,8 +274,6 @@ export class SwarmBoardRouter {
         membersByName.set(member.name, member);
       }
 
-      const sender = senderName !== null ? membersByName.get(senderName) ?? null : null;
-      const isPrivileged = senderName === null || (sender !== null && sender.depth === 0);
       const isNonWaking = SWARM_NON_WAKING_KINDS.has(parsed.kind);
       const isUserOrigin = Boolean(options.is_user_origin);
       const isPeerAutoRouting =
@@ -286,17 +285,14 @@ export class SwarmBoardRouter {
         options.had_external_evidence,
       );
 
-      const currentRoundNames = new Set(
-        partitionSwarmMembersByScope(members, swarm.overview.workstreams).current.map((m) => m.name),
-      );
       const candidateTargets = isNonWaking
         ? []
-        : this.resolveWakeTargets(
-            parsed.mentions,
+        : this.store.resolveBoardTargets(
+            swarm,
             senderName,
+            parsed.mentions,
             membersByName,
-            isPrivileged,
-            currentRoundNames,
+            parsed.channel,
           );
 
       const suppressTargets = new Map<
@@ -767,7 +763,7 @@ export class SwarmBoardRouter {
 
     const unreadMessages =
       toSeq >= fromSeq
-        ? this.readAllRange(swarmId, fromSeq, toSeq)
+        ? this.readAllRange(swarmId, memberName, fromSeq, toSeq)
         : [];
 
     const warnings: string[] = [...(options.soft_warnings ?? [])];
@@ -809,6 +805,7 @@ export class SwarmBoardRouter {
         return senderBySeq.get(replyToSeq) ?? null;
       }
       const found = this.store.readBoardMessages(swarmId, {
+        viewer_name: memberName,
         from_seq: replyToSeq,
         to_seq: replyToSeq,
         limit: 1,
@@ -828,9 +825,7 @@ export class SwarmBoardRouter {
       }
 
       const isSameEpoch = msg.epoch === swarm.epoch;
-      const isDirectMention =
-        msg.mentions.includes(memberName) ||
-        (msg.mentions.includes('all') && isSwarmBroadcastDeliveredTo(msg, memberName));
+      const isDirectMention = isSwarmMessageAddressedTo(msg, memberName);
       const isSelf = msg.sender_name === memberName;
       const isReplyToViewer =
         msg.reply_to_seq !== null && replyToSender(msg.reply_to_seq) === memberName;
@@ -920,6 +915,9 @@ export class SwarmBoardRouter {
       .map((msg) => {
         const senderAttr = msg.sender_name ?? 'host_system';
         const mentionsAttr = msg.mentions.join(',');
+        const channelAttr = msg.channel && msg.channel !== SWARM_GENERAL_CHANNEL
+          ? ` channel="${escapeXmlAttr(msg.channel)}"`
+          : '';
         if (verbatimSeqs.has(msg.seq)) {
           keptVerbatimCount += 1;
           const attrs = [
@@ -945,11 +943,11 @@ export class SwarmBoardRouter {
             ? `\n${formatAttestedEvidenceXml(msg.attested_evidence)}`
             : '';
 
-          return `  <post ${attrs.join(' ')}>\n${bodyTag}${evidenceTag}\n  </post>`;
+          return `  <post ${attrs.join(' ')}${channelAttr}>\n${bodyTag}${evidenceTag}\n  </post>`;
         }
 
         foldedCount += 1;
-        return `  <folded_post seq="${msg.seq}" sender="${escapeXmlAttr(senderAttr)}" kind="${escapeXmlAttr(msg.kind)}" mentions="${escapeXmlAttr(mentionsAttr)}" preview="${escapeXmlAttr(singleLinePreview(msg.body))}" note="Use swarm_read_board to inspect full text" />`;
+        return `  <folded_post seq="${msg.seq}" sender="${escapeXmlAttr(senderAttr)}" kind="${escapeXmlAttr(msg.kind)}" mentions="${escapeXmlAttr(mentionsAttr)}"${channelAttr} preview="${escapeXmlAttr(singleLinePreview(msg.body))}" note="Use swarm_read_board to inspect full text" />`;
       })
       .join('\n');
 
@@ -1082,42 +1080,17 @@ export class SwarmBoardRouter {
     return latest ? latest.had_external_evidence : true;
   }
 
-  private resolveWakeTargets(
-    mentions: string[],
-    senderName: string | null,
-    membersByName: Map<string, SwarmMemberRecord>,
-    isPrivileged: boolean,
-    currentRoundNames: ReadonlySet<string>,
-  ): string[] {
-    const resolved: string[] = [];
-    const seen = new Set<string>();
-    const add = (name: string) => {
-      if (name === senderName || seen.has(name)) return;
-      seen.add(name);
-      resolved.push(name);
-    };
-
-    for (const target of mentions) {
-      if (target === 'all') {
-        if (!isPrivileged) continue;
-        for (const member of membersByName.values()) {
-          if (member.name === senderName) continue;
-          if (!currentRoundNames.has(member.name)) continue;
-          if (member.member_state === 'killed' || member.member_state === 'killing') continue;
-          add(member.name);
-        }
-      } else {
-        add(target);
-      }
-    }
-    return resolved;
-  }
-
-  private readAllRange(swarmId: string, fromSeq: number, toSeq: number): SwarmBoardMessage[] {
+  private readAllRange(
+    swarmId: string,
+    memberName: string,
+    fromSeq: number,
+    toSeq: number,
+  ): SwarmBoardMessage[] {
     const all: SwarmBoardMessage[] = [];
     let cursor = fromSeq;
     while (cursor <= toSeq) {
       const page = this.store.readBoardMessages(swarmId, {
+        viewer_name: memberName,
         from_seq: cursor,
         to_seq: toSeq,
         limit: 200,

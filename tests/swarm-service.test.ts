@@ -146,6 +146,96 @@ function createMockHarness() {
   };
 }
 
+test('owner and MCP share channels, group delivery and read-only narrator updates', async (t) => {
+  const h = createMockHarness();
+  t.after(async () => {
+    await h.service.close();
+    h.db.close();
+  });
+  const { swarm: { id } } = await h.service.ownerInvoke('swarm.start', {
+    project_id: 'proj_1',
+    host_conversation_id: 'conv_main',
+    prompt: 'Review parser',
+    narrator: true,
+    coordinator_mode: 'dispatch_only',
+    permission_ceiling: 'workspace_full',
+    idempotency_key: 'launch_channels',
+  }) as { swarm: { id: string } };
+  await h.service.dispatchMemberTurn(id, SWARM_COORDINATOR_NAME);
+  const ctx = h.dispatched.find((d) => d.member.name === SWARM_COORDINATOR_NAME)!;
+  assert.equal(ctx.swarm_controls.coordinator_mode, 'dispatch_only');
+  const lead = h.getGrant(ctx.grant_id);
+  assert.equal(lead.permission_mode, 'read_only');
+  assert.deepEqual(lead.modes, ['read']);
+  await h.service.invoke(lead, 'swarm_spawn', {
+    idempotency_key: 'author', name: 'author', brief: 'Implement parser',
+    permission: 'workspace_full', workspace: 'inherit',
+  });
+  assert.equal(h.store.getMember(id, 'author').permission, 'workspace_full');
+  await h.service.invoke(lead, 'swarm_spawn', {
+    idempotency_key: 'team', name: 'review', n: 2, brief: 'Inspect changes',
+    permission: 'read_only', workspace: 'inherit',
+  });
+  await h.service.ownerInvoke('swarm.channel', {
+    swarm_id: id, action: 'create', channel: 'parser', member_names: ['review-1'],
+    idempotency_key: 'create_parser',
+  });
+  const status = await h.service.invoke(lead, 'swarm_status', {});
+  assert.deepEqual(status.channels, h.store.listChannels(id));
+  const result = await h.service.invoke(lead, 'swarm_post', {
+    idempotency_key: 'review_parser', kind: 'review_request', channel: 'parser',
+    mentions: ['review'], body: 'Check parser',
+  });
+  const receipts = result.delivery_receipts as { target_name: string }[];
+  assert.deepEqual(receipts.map((r) => r.target_name).sort(), ['review-1', 'review-2']);
+  const query = { channel: 'parser' };
+  const page = await h.service.invoke(lead, 'swarm_read_board', query);
+  const ownerPage = await h.service.ownerInvoke('swarm.board_read', {
+    swarm_id: id, ...query,
+  }) as { messages: { body: string }[] };
+  assert.deepEqual(ownerPage.messages.map((m) => m.body), ['Check parser']);
+  assert.deepEqual(page.messages, ownerPage.messages);
+  await h.service.invoke(lead, 'swarm_channel', {
+    idempotency_key: 'close_parser', channel: 'parser', action: 'archive',
+  });
+  await assert.rejects(h.service.invoke(lead, 'swarm_post', {
+    idempotency_key: 'closed_post', kind: 'result', channel: 'parser', body: 'Too late',
+  }), /archived/i);
+
+  await h.service.dispatchMemberTurn(id, 'narrator');
+  const narrator = h.getGrant(h.dispatched.find((d) => d.member.name === 'narrator')!.grant_id);
+  const overview = {
+    idempotency_key: 'reviewing',
+    workstreams: [{ id: 'review', title: 'Parser', status: 'review', owner: 'review-1' }],
+  };
+  await h.service.invoke(lead, 'swarm_overview_update', overview);
+  const head = h.store.getSwarm(id).board_head_seq;
+  assert.equal(h.store.getMember(id, 'narrator').pending_wake_seq, head);
+  await h.service.invoke(lead, 'swarm_overview_update', overview);
+  assert.equal(h.store.getSwarm(id).board_head_seq, head);
+  const summary = await h.service.invoke(narrator, 'swarm_post', {
+    idempotency_key: 'summary', kind: 'status_update', body: 'Review in progress.',
+    channel: 'general', mentions: [],
+  });
+  assert.deepEqual(summary.woken_members, []);
+  await h.service.settleTurn(id, 'narrator', narrator.session_id, narrator.id, null, {
+    outcome: 'succeeded',
+  });
+  const beforeUpdate = h.store.getSwarm(id).epoch_wake_count;
+  await h.service.invoke(lead, 'swarm_overview_update', {
+    idempotency_key: 'verified',
+    workstreams: [{ ...overview.workstreams[0], status: 'verified' }],
+  });
+  assert.equal(h.store.getSwarm(id).epoch_wake_count, beforeUpdate + 1);
+  for (const name of ['review-1', 'review-2', 'author']) {
+    h.store.updateMemberState(id, name, { member_state: 'waiting' });
+  }
+  await h.service.settleTurn(id, SWARM_COORDINATOR_NAME, ctx.session_id, lead.id, null, {
+    outcome: 'succeeded', final_assistant_text: 'Done.',
+  });
+  assert.equal(h.store.getMember(id, SWARM_COORDINATOR_NAME).member_state, 'waiting_for_user');
+});
+
 test('swarm_spawn admits a roster above six and only warns above sixteen enrolled workers', async (t) => {
   const h = createMockHarness();
   t.after(async () => {

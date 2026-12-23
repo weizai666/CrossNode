@@ -21,6 +21,12 @@
         "status_update"
       ]
     },
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^\\s#]+$"
+    },
     "body": {
       "type": "string",
       "minLength": 1,

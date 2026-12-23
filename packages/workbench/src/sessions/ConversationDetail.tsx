@@ -99,7 +99,9 @@ import {
   mergeCallSeatsIntoSwarmInput,
   resolveTurnSentMentions,
   shouldHideSwarmUserBubble,
+  swarmLaunchParams,
   turnSwarmMeta,
+  type SwarmLaunchOptions,
 } from '../lib-swarm-core.ts';
 import { useApp } from '../view-shell.tsx';
 import { queueWaitLabel, queueWaitLabelEn } from '../lib-connections.ts';
@@ -135,7 +137,7 @@ import { permissionText } from '../ui-call-seat-menu.tsx';
 // The collaborator panel loads on demand; its stylesheet still has to ship in app.css.
 import '../styles-call-panel.css';
 import type { CallMainSegmentApi, CallMentionSource } from '../ui-call-mention.tsx';
-import { CompactTurn, ConversationControls } from '../ui-session-controls.tsx';
+import { CompactTurn, ConversationControls, SwarmLaunchChoices } from '../ui-session-controls.tsx';
 import { ClaudeAccount } from '../ui-claude-account.tsx';
 import { AntigravityAccount } from '../ui-antigravity-account.tsx';
 import { MinimaxAccount } from '../ui-minimax-account.tsx';
@@ -816,6 +818,8 @@ export function ConversationDetail({
   const clearPendingSwarmSend = (key: string) => {
     setPendingSwarmSends((current) => current.filter((item) => item.key !== key));
   };
+  const [swarmLaunch, setSwarmLaunch] = useState<SwarmLaunchOptions>({});
+  useOnChange(() => setSwarmLaunch({}), [conversationId]);
   const [swarmStart, setSwarmStart] = useState<{
     text: string;
     slots: SwarmSlotInput[];
@@ -841,6 +845,7 @@ export function ConversationDetail({
             ? { attachments: attachmentIds.map((artifact_id) => ({ artifact_id })) }
             : {}),
           permission_ceiling: ceiling,
+          ...swarmLaunchParams(swarmLaunch),
           authorized_slots: slots,
           idempotency_key: newId('swstart'),
         },
@@ -849,6 +854,7 @@ export function ConversationDetail({
       ),
     );
     if (!started) return false;
+    setSwarmLaunch({});
     conversationSwarm.reload();
     reloadForSwarm();
     openSwarmPanel?.();
@@ -5249,7 +5255,12 @@ export function ConversationDetail({
                       : null
                   }
                   aboveBox={
-                    swarmAction.error && !swarmStart ? (
+                    activeSlashName === 'swarm' && !swarmHostOpen && !swarmStart && !editing ? (
+                      <>
+                        <ErrorNote error={swarmAction.error} onRetry={swarmAction.clear} />
+                        <SwarmLaunchChoices value={swarmLaunch} onChange={setSwarmLaunch} />
+                      </>
+                    ) : swarmAction.error && !swarmStart ? (
                       <div className="call-above-wrap">
                         <ErrorNote error={swarmAction.error} onRetry={swarmAction.clear} />
                       </div>
@@ -5810,6 +5821,7 @@ export function ConversationDetail({
           }
         >
           <ErrorNote error={swarmAction.error} />
+          <SwarmLaunchChoices value={swarmLaunch} onChange={setSwarmLaunch} />
           <p className="swarm-start-slots">
             {swarmStart.mentioned.length
               ? tr(

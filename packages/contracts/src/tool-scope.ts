@@ -76,6 +76,7 @@ const SWARM_BASE_TOOLS = new Set<string>([
   'swarm_status',
   'swarm_post',
   'swarm_read_board',
+  'swarm_channel',
   'swarm_inspect_evidence',
 ]);
 

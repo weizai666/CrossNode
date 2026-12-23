@@ -56,6 +56,7 @@ function runGit(cwd: string, args: string[]) {
 
 async function initGitRepo(root: string): Promise<string> {
   await runGit(root, ['init', '-b', 'main']);
+  await runGit(root, ['config', '--local', 'core.autocrlf', 'false']);
   await runGit(root, ['config', 'user.name', 'Swarm Readiness']);
   await runGit(root, ['config', 'user.email', 'readiness@crossnode.test']);
   await fs.mkdir(path.join(root, 'src'), { recursive: true });
@@ -460,6 +461,10 @@ test('swarm.start and swarm.send retry idempotency, conflict rejection, and save
 
   const afterSend2 = (await h.service.ownerInvoke('swarm.send', sendPayload)) as SwarmSnapshot;
   assert.equal(afterSend2.swarm.epoch, 2);
+  const sameChannel = (await h.service.ownerInvoke('swarm.send', {
+    ...sendPayload, channel: 'general',
+  })) as SwarmSnapshot;
+  assert.equal(sameChannel.swarm.board_head_seq, afterSend1.swarm.board_head_seq);
   assert.equal(afterSend2.authorized_slots.length, 1);
   assert.equal(afterSend2.recent_messages.length, boardCountAfterSend1);
   assert.equal(

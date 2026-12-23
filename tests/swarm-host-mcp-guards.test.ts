@@ -64,34 +64,36 @@ test('Depth-scoped Swarm tool filtering & legacy ToolScope backward compatibilit
   const legacyTools = filterAgentToolNames(legacy);
   assert.equal(legacyTools.some((t) => t.startsWith('swarm_')), false);
 
-  // Coordinator (depth 0) gets all 12 swarm_* tools even when permission_mode is read_only
+  // Coordinator (depth 0) gets all 13 swarm_* tools even when permission_mode is read_only
   const coordScope = parseToolScope(
     baseScope({ permission_mode: 'read_only', modes: ['read'], swarm_role: 'coordinator', swarm_depth: 0 }),
   );
   assert.ok(coordScope);
   const coordSwarm = filterAgentToolNames(coordScope).filter((t) => t.startsWith('swarm_'));
-  assert.equal(coordSwarm.length, 12);
+  assert.equal(coordSwarm.length, 13);
+  assert.ok(coordSwarm.includes('swarm_channel'));
   assert.ok(coordSwarm.includes('swarm_overview_update'));
   assert.ok(coordSwarm.includes('swarm_land_plan'));
   assert.ok(coordSwarm.includes('swarm_spawn'));
 
-  // Worker depth 1 gets 9 tools (no overview/landing)
+  // Worker depth 1 gets 10 tools (no overview/landing)
   const w1Scope = parseToolScope(baseScope({ swarm_role: 'worker', swarm_depth: 1 }));
   assert.ok(w1Scope);
   const w1Swarm = filterAgentToolNames(w1Scope).filter((t) => t.startsWith('swarm_'));
-  assert.equal(w1Swarm.length, 9);
+  assert.equal(w1Swarm.length, 10);
+  assert.ok(w1Swarm.includes('swarm_channel'));
   assert.ok(w1Swarm.includes('swarm_spawn'));
   assert.equal(w1Swarm.includes('swarm_overview_update'), false);
   assert.equal(w1Swarm.includes('swarm_land_plan'), false);
   assert.equal(w1Swarm.includes('swarm_land_execute'), false);
 
-  // Helper depth 2 gets ONLY 4 read/post tools (NO swarm_spawn or management tools!)
+  // Helper depth 2 gets 5 board and evidence tools (NO swarm_spawn or management tools!)
   const h2Scope = parseToolScope(baseScope({ swarm_role: 'worker', swarm_depth: 2 }));
   assert.ok(h2Scope);
   const h2Swarm = filterAgentToolNames(h2Scope).filter((t) => t.startsWith('swarm_'));
   assert.deepEqual(
     h2Swarm.sort(),
-    ['swarm_inspect_evidence', 'swarm_post', 'swarm_read_board', 'swarm_status'],
+    ['swarm_channel', 'swarm_inspect_evidence', 'swarm_post', 'swarm_read_board', 'swarm_status'],
   );
 });
 
@@ -540,6 +542,12 @@ test('clampSwarmNativeControls enforces read_only across all 4 vendors and jails
   );
   assert.ok(agyCoordPolicy.includes('"native_subagent_policy":"aggressive"'));
   assert.ok(agyCoordPolicy.includes('Lightweight `invoke_subagent`'));
+  const dispatchPolicy = antigravitySwarmPolicyContext({
+    role: 'coordinator', depth: 0, unattended: false, worktree_jailed_writes: false,
+    coordinator_mode: 'dispatch_only',
+  });
+  assert.match(dispatchPolicy, /dispatch-only coordinator/);
+  assert.doesNotMatch(dispatchPolicy, /hands-on Swarm lead/);
   assert.ok(agyCoordPolicy.includes('hands-on Swarm lead'));
   assert.ok(agyCoordPolicy.includes('combine orchestration and direct implementation'));
   assert.ok(agyCoordPolicy.includes('omitting `authorized_slot_id` for same-provider helper workers'));

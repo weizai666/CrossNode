@@ -133,6 +133,12 @@ button.swarm-card { cursor: pointer; }
 .swarm-card[data-tone='attention'] { background: color-mix(in srgb, var(--saffron) 7%, var(--paper)); border-color: color-mix(in srgb, var(--saffron) 30%, var(--line)); }
 .swarm-card[data-tone='bad'] { background: color-mix(in srgb, var(--brick) 6%, var(--paper)); border-color: color-mix(in srgb, var(--brick) 28%, var(--line)); }
 .swarm-card-actions { display: flex; gap: 4px; flex: none; }
+.swarm-interruption { flex-wrap: wrap; overflow-wrap: anywhere; }
+.swarm-interruption > div:first-child { flex-basis: 210px; }
+.swarm-interruption .swarm-card-actions { max-width: 100%; flex-wrap: wrap; }
+.swarm-member-error[data-quota="true"] { color: var(--saffron-ink, var(--saffron)); }
+.swarm-model-options { max-height: 31vh; overflow: auto; padding: 2px; overflow-wrap: anywhere; }
+.swarm-model-options input { accent-color: var(--persimmon); }
 
 /* Overview GOAL card, after Antigravity's: white card like the rows below it, small caps label,
    bold headline, grey goal text. */
@@ -673,10 +679,58 @@ button.swarm-card { cursor: pointer; }
 .swarm-md-compact .md-pre { margin: 0.45em 0; }
 .swarm-md-compact .md-pre pre { font-size: 11.5px; }
 
+.swarm-narrator-card {
+  grid-template-columns: minmax(0, 1fr);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--paper-2);
+  padding: 10px 12px;
+}
+.swarm-narrator-card .swarm-section-head, .swarm-narrator-card h3 { flex-wrap: wrap; align-items: center; }
+.swarm-narrator-card time { font-weight: 400; text-transform: none; }
+.swarm-narrator-card .swarm-md-compact { max-height: 12em; overflow: auto; overflow-wrap: anywhere; }
+
 /* Board */
-.swarm-board { display: grid; gap: 10px; }
+.swarm-board { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+.swarm-channels { display: grid; gap: 4px; min-width: 0; }
+.swarm-channel-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  max-height: 96px;
+  overflow-y: auto;
+  padding: 2px;
+}
+.swarm-channel-strip > button { flex: none; max-width: 100%; overflow-wrap: anywhere; }
+.swarm-channel-strip > button:not(.btn), .swarm-channel-tag {
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  padding: 4px 8px;
+  background: transparent;
+  color: var(--ink-2);
+  font: 500 12px/1.35 var(--sans);
+  cursor: pointer;
+}
+.swarm-channel-strip small { opacity: 0.8; font-variant-numeric: tabular-nums; }
+.swarm-channel-strip > button[aria-pressed="true"] {
+  background: var(--persimmon-tint);
+  color: var(--persimmon-ink);
+  border-color: color-mix(in srgb, var(--persimmon) 36%, transparent);
+}
+.swarm-channel-tag { padding: 1px 5px; font-size: 11px; max-width: 100%; overflow-wrap: anywhere; }
+.swarm-channel-tag:hover, .swarm-channel-strip > button:hover { color: var(--persimmon-ink); background: var(--paper-3); }
+.swarm-channel-meta, .swarm-channel-picker { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 10px; }
+.swarm-channel-meta { color: var(--ink-3); font-size: 12px; }
+.swarm-channel-meta summary { cursor: pointer; }
+.swarm-channel-meta details[open] { flex: 1 0 100%; min-width: 0; }
+.swarm-channel-meta .swarm-post-mention { margin-inline-end: 6px; }
+.swarm-channel-picker .swarm-switch-check { overflow-wrap: anywhere; }
+.swarm-post-mention[data-group="true"] { font-weight: 600; }
+
 .swarm-board-toolbar {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 8px;
   padding-bottom: 8px;
   border-bottom: 1px solid var(--line);

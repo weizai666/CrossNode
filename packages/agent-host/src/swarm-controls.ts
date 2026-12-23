@@ -15,6 +15,7 @@ export const swarmRuntimeControlsSchema = z
     role: z.enum(['coordinator', 'worker']),
     depth: z.union([z.literal(0), z.literal(1), z.literal(2)]),
     unattended: z.boolean(),
+    coordinator_mode: z.enum(['hands_on', 'dispatch_only']).optional(),
     worktree_jailed_writes: z.boolean().default(false),
     ephemeral_dsh_home: z.string().min(1).max(4096).optional(),
   })
@@ -288,6 +289,8 @@ export function assertCodexMultiAgentDisabled(configReadResult: unknown): void {
   }
 }
 
+const DISPATCH_ROLE = 'You are a dispatch-only coordinator. Delegate implementation, investigation, builds, and verification through Crossnode MCP swarm_spawn and swarm_post. Keep turns short, inspect evidence and report decisions to the user. ';
+
 export function antigravitySwarmPolicyContext(
   swarm: SwarmRuntimeControls,
   subagentPolicy?: 'off' | 'balanced' | 'aggressive' | null,
@@ -325,7 +328,7 @@ export function antigravitySwarmPolicyContext(
     }) +
     '\n' +
     constraintLine +
-    roleLine +
+    (isCoordinator && swarm.coordinator_mode === 'dispatch_only' ? DISPATCH_ROLE : roleLine) +
     unattendedLine +
     worktreeLine
   );
@@ -362,7 +365,7 @@ export function minimaxSwarmPolicyContext(
       ...(isCoordinator ? { native_subagent_policy: effectiveNativePolicy } : {}),
     }) +
     '\n' +
-    roleLine +
+    (isCoordinator && swarm.coordinator_mode === 'dispatch_only' ? DISPATCH_ROLE : roleLine) +
     unattendedLine +
     worktreeLine
   );
@@ -399,7 +402,7 @@ export function zcodeSwarmPolicyContext(
       ...(isCoordinator ? { native_subagent_policy: effectiveNativePolicy } : {}),
     }) +
     '\n' +
-    roleLine +
+    (isCoordinator && swarm.coordinator_mode === 'dispatch_only' ? DISPATCH_ROLE : roleLine) +
     unattendedLine +
     worktreeLine
   );
@@ -436,7 +439,7 @@ export function grokSwarmPolicyContext(
       ...(isCoordinator ? { native_subagent_policy: effectiveNativePolicy } : {}),
     }) +
     '\n' +
-    roleLine +
+    (isCoordinator && swarm.coordinator_mode === 'dispatch_only' ? DISPATCH_ROLE : roleLine) +
     unattendedLine +
     worktreeLine
   );
@@ -473,7 +476,7 @@ export function piSwarmPolicyContext(
       ...(isCoordinator ? { native_subagent_policy: effectiveNativePolicy } : {}),
     }) +
     '\n' +
-    roleLine +
+    (isCoordinator && swarm.coordinator_mode === 'dispatch_only' ? DISPATCH_ROLE : roleLine) +
     unattendedLine +
     worktreeLine
   );

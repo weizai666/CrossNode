@@ -11,7 +11,7 @@ import { providerLabel } from './lib-labels.ts';
 import { extractLiveTextDelta } from './lib-live-stream.ts';
 import { buildSteps, type StepEvent } from './lib-steps.ts';
 import { toast } from './lib-store.ts';
-import { isCoordinatorCalmStandby } from './lib-swarm-core.ts';
+import { isCoordinatorCalmStandby, isSwarmQuotaLimited } from './lib-swarm-core.ts';
 import {
   boardKindLabel,
   memberStateLabel,
@@ -38,6 +38,7 @@ export interface SwarmMemberChatDrawerProps {
   onChanged?: () => void;
   onOpenTelemetry?: (anchorEl: HTMLElement) => void;
   onFilterBoard?: (memberName: string) => void;
+  onSwitchModel?: () => void;
 }
 
 export interface MemberChatComposerGate {
@@ -458,11 +459,13 @@ export function SwarmMemberChatDrawer({
   onChanged,
   onOpenTelemetry,
   onFilterBoard,
+  onSwitchModel,
 }: SwarmMemberChatDrawerProps): JSX.Element {
   useLocale();
   const swarmId = swarm.swarm.id;
   const calmStandby = isCoordinatorCalmStandby(member, swarm);
   const tone = memberTone(member, { calmStandby });
+  const limited = isSwarmQuotaLimited(member);
   const gate = memberChatComposerGate(swarm.swarm.status, member.member_state);
 
   const sessionsRes = useResource(
@@ -568,7 +571,8 @@ export function SwarmMemberChatDrawer({
         <div className="swarm-mc-identity">
           <div className="swarm-mc-title-row">
             <b className="swarm-mc-name">@{member.name}</b>
-            <span className="swarm-role-badge">{member.role === 'coordinator' ? tr('主控', 'Lead') : tr('队员', 'Worker')}</span>
+            <span className="swarm-role-badge">{member.role === 'coordinator' ? tr('主控', 'Lead')
+              : swarm.swarm.narrator && member.name === 'narrator' ? tr('旁白', 'Narrator') : tr('队员', 'Worker')}</span>
             <span className="swarm-state" data-tone={tone}>
               <i aria-hidden="true" />
               {memberStateLabel(member.member_state, { calmStandby })}
@@ -593,6 +597,12 @@ export function SwarmMemberChatDrawer({
       </header>
 
       <div className="swarm-mc-body">
+        {onSwitchModel && (limited || member.member_state === 'failed') ? (
+          <div className="swarm-card" data-tone={limited ? 'attention' : 'bad'}>
+            <div>{limited ? tr('模型用量受限', 'Usage limit reached') : tr('本轮执行失败', 'Turn failed')}</div>
+            <Button small variant={limited ? 'primary' : 'quiet'} onClick={onSwitchModel}>{tr('切换模型', 'Switch model')}</Button>
+          </div>
+        ) : null}
         {fullBrief ? (
           <section className="swarm-mc-brief" data-open={briefOpen ? '1' : '0'}>
             <button type="button" className="swarm-mc-brief-toggle" aria-expanded={briefOpen} onClick={() => setBriefOpen((o) => !o)}>

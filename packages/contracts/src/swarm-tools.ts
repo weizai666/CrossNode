@@ -12,6 +12,15 @@ export const SWARM_LIMIT_MAX_DECISION_CHARS = 1_000;
 export const SWARM_LIMIT_MAX_WORKSTREAMS = 64;
 
 export const swarmMemberNameSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/);
+export const swarmChannelNameSchema = z.string().trim().min(1).max(64).regex(/^[^\s#]+$/);
+export const swarmChannelToolInputSchema = z
+  .object({
+    idempotency_key: idempotencyKeySchema,
+    action: z.enum(['create', 'subscribe', 'unsubscribe', 'archive']),
+    channel: swarmChannelNameSchema,
+    member_names: z.array(swarmMemberNameSchema).optional(),
+  })
+  .strict();
 export const swarmRoleSchema = z.enum(['coordinator', 'worker']);
 export const swarmDepthSchema = z.union([z.literal(0), z.literal(1), z.literal(2)]);
 export const swarmPermissionSchema = z.enum(['read_only', 'workspace_full']);
@@ -76,6 +85,7 @@ export type SwarmGrantMetadata = z.infer<typeof swarmGrantSchema>;
 export const swarmToolNames = [
   'swarm_status',
   'swarm_post',
+  'swarm_channel',
   'swarm_read_board',
   'swarm_inspect_evidence',
   'swarm_models',
@@ -91,6 +101,7 @@ export type SwarmToolName = (typeof swarmToolNames)[number];
 
 export const SWARM_MUTATING_TOOL_NAMES = [
   'swarm_post',
+  'swarm_channel',
   'swarm_spawn',
   'swarm_switch_model',
   'swarm_cancel_turn',
@@ -101,10 +112,12 @@ export const SWARM_MUTATING_TOOL_NAMES = [
 
 export const swarmToolSchemas = {
   swarm_status: z.object({}).strict(),
+  swarm_channel: swarmChannelToolInputSchema,
   swarm_post: z
     .object({
       idempotency_key: idempotencyKeySchema,
       kind: swarmPostKindSchema,
+      channel: swarmChannelNameSchema.optional(),
       body: z.string().trim().min(1).max(SWARM_LIMIT_MAX_BODY_CHARS),
       mentions: z.array(swarmMemberNameSchema).max(32).default([]),
       priority: swarmPostPrioritySchema.default('normal'),
@@ -119,6 +132,7 @@ export const swarmToolSchemas = {
       from_seq: z.number().int().min(0).optional(),
       to_seq: z.number().int().positive().optional(),
       limit: z.number().int().min(1).max(200).default(50),
+      channel: swarmChannelNameSchema.optional(),
       sender: swarmMemberNameSchema.optional(),
       mentions_me: z.boolean().optional(),
     })

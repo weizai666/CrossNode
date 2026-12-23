@@ -69,6 +69,7 @@
         "team_job_evidence",
         "swarm_status",
         "swarm_post",
+        "swarm_channel",
         "swarm_read_board",
         "swarm_inspect_evidence",
         "swarm_models",

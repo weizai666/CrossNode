@@ -1481,6 +1481,7 @@ export class Host {
         return this.evidence(await this.scopedTeamTool(grant, request.tool, args));
       case 'swarm_status':
       case 'swarm_post':
+      case 'swarm_channel':
       case 'swarm_read_board':
       case 'swarm_inspect_evidence':
       case 'swarm_models':

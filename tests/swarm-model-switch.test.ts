@@ -1174,6 +1174,15 @@ test('DSH route: effort is validated against the target route, and a queued rout
   assert.equal(coord.pending_model_switch, null);
   assert.equal(coord.model_provider, 'route-b');
   assert.equal(coord.reasoning_effort, 'medium');
+  await h.service.ownerInvoke('swarm.member_switch_model', {
+    swarm_id: swarmId,
+    target_name: SWARM_COORDINATOR_NAME,
+    model: 'deepseek-reasoner',
+    model_provider: 'route-a',
+    reasoning_effort: 'high',
+    idempotency_key: 'switch_route_same_id',
+  });
+  assert.equal(h.store.getMember(swarmId, SWARM_COORDINATOR_NAME).model_provider, 'route-a');
 });
 
 async function createBackendFixture(t: TestContext) {

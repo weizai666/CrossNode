@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "idempotency_key": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,100}$",
+      "description": "1-100 ASCII letters, digits, _ or - only (no dots or spaces), e.g. cmd_001."
+    },
+    "action": {
+      "type": "string",
+      "enum": [
+        "create",
+        "subscribe",
+        "unsubscribe",
+        "archive"
+      ]
+    },
+    "channel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^\\s#]+$"
+    },
+    "member_names": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+      }
+    }
+  },
+  "required": [
+    "idempotency_key",
+    "action",
+    "channel"
+  ],
+  "additionalProperties": false
+}

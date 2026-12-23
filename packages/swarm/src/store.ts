@@ -6,17 +6,21 @@ import { canonical, hash } from '../../p0-host/src/hash.ts';
 import { applySqliteMigrations } from '../../platform/src/sqlite.ts';
 import {
   SWARM_COORDINATOR_NAME,
+  SWARM_GENERAL_CHANNEL,
   SWARM_MAX_BODY_CHARS,
   SWARM_NON_WAKING_KINDS,
   authorizedSlotInputSchema,
   deriveSwarmMemberAccessScope,
-  isSwarmBroadcastDeliveredTo,
+  isSwarmMessageAddressedTo,
+  isSwarmNumberedMember,
   partitionSwarmMembersByScope,
   swarmAttestedEvidenceSchema,
   swarmBaseModeSchema,
   swarmBoardKindSchema,
   swarmBoardPostInputSchema,
   swarmBoardReadQuerySchema,
+  swarmChannelInputSchema,
+  swarmCoordinatorModeSchema,
   swarmCreateInputSchema,
   swarmCreateLandingInputSchema,
   swarmDeliveryReceiptSchema,
@@ -48,6 +52,8 @@ import type {
   SwarmBoardPostInput,
   SwarmBoardReadQuery,
   SwarmBudgetSummary,
+  SwarmChannel,
+  SwarmChannelInput,
   SwarmCreateInput,
   SwarmCreateLandingInput,
   SwarmDeliveryReceipt,
@@ -439,6 +445,33 @@ export class SwarmStore {
       sql: `UPDATE swarm_authorized_slots SET max_instances = 0
             WHERE max_instances > 0 AND spawned_count >= max_instances`,
     }]);
+    this.migrateSwarmCoordination();
+  }
+
+  private migrateSwarmCoordination(): void {
+    const columns = this.db.prepare('PRAGMA table_info(swarms)').all().map((row) => row.name);
+    if (!columns.includes('coordinator_mode')) {
+      this.db.exec("ALTER TABLE swarms ADD COLUMN coordinator_mode TEXT NOT NULL DEFAULT 'hands_on'");
+    }
+    if (!columns.includes('narrator')) {
+      this.db.exec('ALTER TABLE swarms ADD COLUMN narrator INTEGER NOT NULL DEFAULT 0');
+    }
+    const board = this.db.prepare('PRAGMA table_info(swarm_board_messages)').all();
+    if (!board.some((row) => row.name === 'channel')) {
+      this.db.exec("ALTER TABLE swarm_board_messages ADD COLUMN channel TEXT NOT NULL DEFAULT 'general'");
+    }
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS swarm_board_messages_channel_idx ON swarm_board_messages(swarm_id, channel, seq);
+      CREATE TABLE IF NOT EXISTS swarm_channels (
+        swarm_id TEXT NOT NULL REFERENCES swarms(id) ON DELETE CASCADE,
+        name TEXT NOT NULL,
+        subscribers_json TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        created_by TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (swarm_id, name)
+      );`);
   }
 
   private migrateSwarmMembersPendingModelSwitch(): void {
@@ -632,6 +665,9 @@ export class SwarmStore {
       write_ceiling_confirmed: writeCeilingConfirmed,
       base_mode: parsed.base_mode,
       max_active_workers: parsed.max_active_workers,
+      // Preserve the pre-mode start hash when both defaults are in effect.
+      ...(parsed.coordinator_mode !== 'hands_on' && { coordinator_mode: parsed.coordinator_mode }),
+      ...(parsed.narrator && { narrator: true }),
       authorized_slots: parsed.authorized_slots,
     });
 
@@ -710,8 +746,8 @@ export class SwarmStore {
             id, project_id, host_conversation_id, title, goal, status, attention_reason,
             permission_ceiling, write_ceiling_confirmed, base_oid, base_mode,
             epoch, epoch_wake_count, epoch_wake_limit, max_active_workers,
-            overview_json, board_head_seq, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            overview_json, board_head_seq, created_at, updated_at, coordinator_mode, narrator
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           swarmId,
@@ -733,6 +769,8 @@ export class SwarmStore {
           0,
           now,
           now,
+          parsed.coordinator_mode,
+          parsed.narrator ? 1 : 0,
         );
 
       const coordinatorMemberId = parsed.coordinator.member_id ?? this.nextId('smem');
@@ -1024,12 +1062,16 @@ export class SwarmStore {
       const receipts = receiptsRaw
         ? z.array(swarmDeliveryReceiptSchema).parse(JSON.parse(receiptsRaw))
         : null;
-      for (const target of mentions) {
+      const assigned = receipts
+        ? receipts
+            .filter((r) => r.status === 'queued' || r.status === 'deferred_working')
+            .map((r) => r.target_name)
+            .filter((target) =>
+              mentions.some((n) => n !== 'all' && (n === target || isSwarmNumberedMember(n, target))),
+            )
+        : mentions;
+      for (const target of assigned) {
         if (target === 'all') continue;
-        if (receipts) {
-          const r = receipts.find((entry) => entry.target_name === target);
-          if (r && r.status !== 'queued' && r.status !== 'deferred_working') continue;
-        }
         if (kind === 'brief' && target === SWARM_COORDINATOR_NAME && coordinatorEarliestBrief === null) {
           coordinatorEarliestBrief = body;
         }
@@ -1085,6 +1127,7 @@ export class SwarmStore {
       member_summaries: memberSummaries,
       authorized_slots: authorizedSlots,
       active_loop_edges: activeLoopEdges,
+      channels: this.channelsForSwarm(swarm, members),
       recent_messages: recentMessages,
       landings,
       watchdog,
@@ -1637,6 +1680,217 @@ export class SwarmStore {
     });
   }
 
+  listChannels(swarmId: string): SwarmChannel[] {
+    return this.channelsForSwarm(this.getSwarm(swarmId), this.listMembers(swarmId));
+  }
+
+  private channelsForSwarm(swarm: SwarmRecord, members: SwarmMemberRecord[]): SwarmChannel[] {
+    // General is implicit so existing swarms and newly spawned members never need a backfill.
+    const general: SwarmChannel = {
+      name: SWARM_GENERAL_CHANNEL,
+      subscribers: members
+        .filter((m) => m.member_state !== 'killed' && m.member_state !== 'killing')
+        .map((m) => m.name),
+      archived: false,
+      created_by: null,
+      created_at: swarm.created_at,
+      updated_at: swarm.updated_at,
+    };
+    return [
+      general,
+      ...this.db
+        .prepare('SELECT * FROM swarm_channels WHERE swarm_id = ? ORDER BY created_at, name')
+        .all(swarm.id)
+        .map((row) => this.mapChannelRow(row)),
+    ];
+  }
+
+  private findChannel(swarmId: string, name: string): SwarmChannel | null {
+    const row = this.db
+      .prepare('SELECT * FROM swarm_channels WHERE swarm_id = ? AND name = ?')
+      .get(swarmId, name);
+    return row ? this.mapChannelRow(row) : null;
+  }
+
+  updateChannel(
+    swarmId: string,
+    callerName: string | null,
+    input: SwarmChannelInput,
+  ): SwarmChannel {
+    id.parse(swarmId);
+    if (callerName !== null) swarmMemberNameSchema.parse(callerName);
+    const parsed = swarmChannelInputSchema.parse(input);
+    const { action, channel: name, idempotency_key: key } = parsed;
+    const intentCaller = callerName ?? '__owner__';
+    const requestHash = stableRequestHash({ operation: 'channel', ...parsed });
+
+    return this.transaction(() => {
+      const intent = this.findIntentInTx(swarmId, intentCaller, key);
+      if (intent) {
+        if (intent.request_hash !== requestHash) {
+          fail('IDEMPOTENCY_CONFLICT', `Key "${key}" was already used for a different request.`);
+        }
+        return JSON.parse(intent.result_json) as SwarmChannel;
+      }
+
+      const swarm = this.getSwarm(swarmId);
+      this.assertSwarmMutable(swarm);
+      const caller = callerName === null ? null : this.getMember(swarmId, callerName);
+      if (caller?.member_state === 'killed' || caller?.member_state === 'killing') {
+        fail('SCOPE_DENIED', `Killed member "${callerName}" cannot change channels.`);
+      }
+      if (caller?.member_state === 'unknown') {
+        fail('UNKNOWN_MEMBER_FENCED', `Fenced member "${callerName}" cannot change channels.`);
+      }
+      const targets = parsed.member_names ?? (callerName === null ? [] : [callerName]);
+      if (
+        caller &&
+        caller.depth !== 0 &&
+        (action === 'create' || action === 'archive' || targets.some((n) => n !== callerName))
+      ) {
+        fail(
+          'SCOPE_DENIED',
+          'Workers can change their own subscriptions. Ask the coordinator to manage channels or other members.',
+        );
+      }
+      if ((action === 'subscribe' || action === 'unsubscribe') && !targets.length) {
+        fail('INVALID_REQUEST', 'Choose at least one member to change subscriptions.');
+      }
+
+      const isGeneral = name === SWARM_GENERAL_CHANNEL;
+      const existing = isGeneral ? this.listChannels(swarmId)[0]! : this.findChannel(swarmId, name);
+      if (action === 'create' && existing) {
+        fail(
+          'VERSION_CONFLICT',
+          `Channel #${name} already exists. Choose another name or subscribe to the existing channel.`,
+        );
+      }
+      if (action !== 'create' && !existing) {
+        fail(
+          'NOT_FOUND',
+          `Channel #${name} does not exist. Check swarm_status for available channels.`,
+        );
+      }
+      if (isGeneral && (action === 'archive' || action === 'unsubscribe')) {
+        fail(
+          'INVALID_REQUEST',
+          'General carries system messages for everyone. Choose a different channel.',
+        );
+      }
+      if (existing?.archived && action !== 'archive') {
+        fail('INVALID_REQUEST', `Channel #${name} is archived. Choose an active channel.`);
+      }
+
+      const subscribers = new Set(existing?.subscribers);
+      if (action !== 'archive') {
+        for (const target of targets) {
+          this.getMember(swarmId, target);
+          if (action === 'unsubscribe') subscribers.delete(target);
+          else subscribers.add(target);
+        }
+      }
+      const now = this.now();
+      const result: SwarmChannel = {
+        name,
+        subscribers: [...subscribers],
+        archived: action === 'archive',
+        created_by: existing ? existing.created_by : callerName,
+        created_at: existing?.created_at ?? now,
+        updated_at: now,
+      };
+      if (!isGeneral) {
+        this.db
+          .prepare(
+            `INSERT INTO swarm_channels
+               (swarm_id, name, subscribers_json, archived, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(swarm_id, name) DO UPDATE SET
+               subscribers_json = excluded.subscribers_json, archived = excluded.archived,
+               updated_at = excluded.updated_at`,
+          )
+          .run(
+            swarmId,
+            name,
+            JSON.stringify(result.subscribers),
+            result.archived ? 1 : 0,
+            result.created_by,
+            result.created_at,
+            now,
+          );
+        this.db.prepare('UPDATE swarms SET updated_at = ? WHERE id = ?').run(now, swarmId);
+      }
+      this.recordIntentInTx(swarmId, intentCaller, key, 'channel', requestHash, result, now);
+      return result;
+    });
+  }
+
+  private mapChannelRow(row: SqlRow): SwarmChannel {
+    return {
+      name: asString(row.name),
+      subscribers: z.array(swarmMemberNameSchema).parse(JSON.parse(asString(row.subscribers_json))),
+      archived: asBoolean(row.archived),
+      created_by: asNullableString(row.created_by),
+      created_at: asString(row.created_at),
+      updated_at: asString(row.updated_at),
+    };
+  }
+
+  /** Both the router's wake accounting and the durable receipts use this exact expansion. */
+  resolveBoardTargets(
+    swarm: SwarmRecord,
+    senderName: string | null,
+    mentions: readonly string[],
+    members: ReadonlyMap<string, SwarmMemberRecord>,
+    channel?: string,
+  ): string[] {
+    const room = this.postingChannel(swarm.id, channel);
+    const targets = new Set<string>();
+    for (const name of mentions) {
+      if (name === 'all') {
+        if (senderName !== null && members.get(senderName)?.depth !== 0) continue;
+        const { current } = partitionSwarmMembersByScope(
+          [...members.values()],
+          swarm.overview.workstreams,
+        );
+        for (const member of current) {
+          if (member.member_state === 'killing') continue;
+          if (room && !room.subscribers.includes(member.name)) continue;
+          targets.add(member.name);
+        }
+      } else if (members.has(name)) {
+        targets.add(name);
+      } else {
+        // Only the numbered suffix used by batch spawns is a group. Other prefixes are unrelated.
+        const group = [...members.keys()].filter((target) => isSwarmNumberedMember(name, target));
+        if (group.length) {
+          for (const target of group) targets.add(target);
+        } else {
+          targets.add(name); // Keep the existing skipped_not_found receipt.
+        }
+      }
+    }
+    if (senderName !== null) targets.delete(senderName);
+    return [...targets];
+  }
+
+  private postingChannel(swarmId: string, channel?: string): SwarmChannel | null {
+    if (!channel || channel === SWARM_GENERAL_CHANNEL) return null;
+    const room = this.findChannel(swarmId, channel);
+    if (!room) {
+      fail(
+        'NOT_FOUND',
+        `Post not sent. Channel #${channel} does not exist. Check swarm_status for available channels.`,
+      );
+    }
+    if (room.archived) {
+      fail(
+        'INVALID_REQUEST',
+        `Post not sent. Channel #${channel} is archived. Choose an active channel.`,
+      );
+    }
+    return room;
+  }
+
   findBoardMessageByIdempotency(
     swarmId: string,
     senderName: string | null,
@@ -1705,19 +1959,49 @@ export class SwarmStore {
       params.push(parsed.sender);
     }
 
-    const allCandidateRows = this.db
-      .prepare(`SELECT * FROM swarm_board_messages WHERE ${clauses.join(' AND ')} ORDER BY seq ASC`)
-      .all(...params);
+    if (parsed.channel !== undefined) {
+      clauses.push('channel = ?');
+      params.push(parsed.channel);
+    }
 
-    let messages = allCandidateRows.map((row) => this.mapBoardMessageRow(row));
-    if (parsed.mentions_me && parsed.viewer_name) {
-      const viewer = parsed.viewer_name;
-      messages = messages.filter(
-        (msg) =>
+    const viewer = parsed.viewer_name;
+    const canReadAll =
+      !viewer || viewer === SWARM_COORDINATOR_NAME || (swarm.narrator && viewer === 'narrator');
+    const subscriptions =
+      canReadAll || parsed.channel === SWARM_GENERAL_CHANNEL
+        ? null
+        : new Set(
+            this.db
+              .prepare(
+                `SELECT name FROM swarm_channels WHERE swarm_id = ?
+           AND EXISTS (SELECT 1 FROM json_each(subscribers_json) WHERE value = ?)`,
+              )
+              .all(swarmId, viewer)
+              .map((row) => asString(row.name)),
+          );
+
+    // Apply visibility before pagination, including across large gaps in the global sequence.
+    const candidates = this.db
+      .prepare(`SELECT * FROM swarm_board_messages WHERE ${clauses.join(' AND ')} ORDER BY seq ASC`)
+      .iterate(...params);
+    const messages: SwarmBoardMessage[] = [];
+    for (const row of candidates) {
+      const msg = this.mapBoardMessageRow(row);
+      if (viewer) {
+        const addressed = isSwarmMessageAddressedTo(msg, viewer);
+        if (parsed.mentions_me && !addressed) continue;
+        if (
+          subscriptions &&
+          msg.channel &&
+          msg.channel !== SWARM_GENERAL_CHANNEL &&
+          !subscriptions.has(msg.channel) &&
           msg.sender_name !== viewer &&
-          (msg.mentions.includes(viewer) ||
-            (msg.mentions.includes('all') && isSwarmBroadcastDeliveredTo(msg, viewer))),
-      );
+          !addressed
+        )
+          continue;
+      }
+      messages.push(msg);
+      if (messages.length > parsed.limit) break;
     }
 
     const hasMore = messages.length > parsed.limit;
@@ -2706,6 +2990,7 @@ export class SwarmStore {
       kind: parsed.kind,
       priority: parsed.priority,
       mentions: parsed.mentions,
+      ...(parsed.channel && parsed.channel !== SWARM_GENERAL_CHANNEL && { channel: parsed.channel }),
       reply_to_seq: parsed.reply_to_seq ?? null,
       body: parsed.body,
       artifact_ids: parsed.artifact_ids,
@@ -2769,6 +3054,7 @@ export class SwarmStore {
     let storedMentions: string[] = [];
 
     if (SWARM_NON_WAKING_KINDS.has(parsed.kind)) {
+      this.postingChannel(swarm.id, parsed.channel);
       storedMentions = [];
       for (const target of uniqueRequestedMentions) {
         if (target === senderName) continue;
@@ -2787,30 +3073,13 @@ export class SwarmStore {
         membersByName.set(member.name, member);
       }
 
-      const resolvedTargetNames: string[] = [];
-      const seenTargets = new Set<string>();
-      const pushTarget = (name: string) => {
-        if (name === senderName || seenTargets.has(name)) return;
-        seenTargets.add(name);
-        resolvedTargetNames.push(name);
-      };
-
-      const currentRoundMembers = partitionSwarmMembersByScope(
-        Array.from(membersByName.values()),
-        swarm.overview.workstreams,
-      ).current;
-
-      for (const target of nonSelfMentions) {
-        if (target === 'all') {
-          for (const member of currentRoundMembers) {
-            if (member.name === senderName) continue;
-            if (member.member_state === 'killed' || member.member_state === 'killing') continue;
-            pushTarget(member.name);
-          }
-        } else {
-          pushTarget(target);
-        }
-      }
+      const resolvedTargetNames = this.resolveBoardTargets(
+        swarm,
+        senderName,
+        nonSelfMentions,
+        membersByName,
+        parsed.channel,
+      );
 
       for (const targetName of resolvedTargetNames) {
         const target = membersByName.get(targetName);
@@ -2950,8 +3219,8 @@ export class SwarmStore {
           swarm_id, seq, id, idempotency_key, request_hash, epoch,
           sender_name, sender_provider, sender_depth, kind, priority,
           mentions_json, reply_to_seq, body, artifact_ids_json,
-          attested_evidence_json, delivery_receipts_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          attested_evidence_json, delivery_receipts_json, created_at, channel
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         swarmId,
@@ -2972,6 +3241,7 @@ export class SwarmStore {
         parsed.attested_evidence ? JSON.stringify(parsed.attested_evidence) : null,
         JSON.stringify(receipts),
         now,
+        parsed.channel ?? SWARM_GENERAL_CHANNEL,
       );
 
     const row = this.db
@@ -3055,6 +3325,8 @@ export class SwarmStore {
       epoch_wake_count: asNumber(row.epoch_wake_count),
       epoch_wake_limit: asNumber(row.epoch_wake_limit),
       max_active_workers: asNumber(row.max_active_workers),
+      coordinator_mode: swarmCoordinatorModeSchema.parse(row.coordinator_mode),
+      narrator: asBoolean(row.narrator),
       overview: swarmOverviewSchema.parse(JSON.parse(asString(row.overview_json))),
       board_head_seq: asNumber(row.board_head_seq),
       created_at: asString(row.created_at),
@@ -3125,6 +3397,7 @@ export class SwarmStore {
       sender_provider: senderProviderRaw ? swarmProviderSchema.parse(senderProviderRaw) : null,
       sender_depth: senderDepthRaw !== null ? swarmMemberDepthSchema.parse(senderDepthRaw) : null,
       kind: swarmBoardKindSchema.parse(asString(row.kind)),
+      channel: asString(row.channel),
       priority: swarmMessagePrioritySchema.parse(asString(row.priority)),
       mentions: z.array(z.string()).parse(JSON.parse(asString(row.mentions_json))),
       reply_to_seq: asNullableNumber(row.reply_to_seq),

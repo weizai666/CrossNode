@@ -130,6 +130,7 @@
           "swarm.member_switch_model",
           "swarm.land_plan",
           "swarm.land_execute",
+          "swarm.channel",
           "swarm.board_read",
           "swarm.inspect_evidence",
           "swarm.member_sessions",
@@ -6295,6 +6296,18 @@
             "snapshot_patch"
           ]
         },
+        "coordinator_mode": {
+          "default": "hands_on",
+          "type": "string",
+          "enum": [
+            "hands_on",
+            "dispatch_only"
+          ]
+        },
+        "narrator": {
+          "default": false,
+          "type": "boolean"
+        },
         "max_active_workers": {
           "default": 6,
           "type": "integer",
@@ -6404,6 +6417,8 @@
         "attachments",
         "permission_ceiling",
         "base_mode",
+        "coordinator_mode",
+        "narrator",
         "max_active_workers",
         "authorized_slots"
       ],
@@ -6416,6 +6431,12 @@
         "swarm_id": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "channel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[^\\s#]+$"
         },
         "text": {
           "default": "",
@@ -6930,6 +6951,19 @@
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
         },
+        "model_provider": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 100,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "target_name": {
           "type": "string",
           "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
@@ -7036,6 +7070,49 @@
       ],
       "additionalProperties": false
     },
+    "swarm.channel": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "idempotency_key": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "create",
+            "subscribe",
+            "unsubscribe",
+            "archive"
+          ]
+        },
+        "channel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[^\\s#]+$"
+        },
+        "member_names": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          }
+        },
+        "swarm_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "required": [
+        "idempotency_key",
+        "action",
+        "channel",
+        "swarm_id"
+      ],
+      "additionalProperties": false
+    },
     "swarm.board_read": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -7064,6 +7141,12 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 200
+        },
+        "channel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[^\\s#]+$"
         },
         "sender": {
           "type": "string",
@@ -17125,6 +17208,13 @@
                 "unattended": {
                   "type": "boolean"
                 },
+                "coordinator_mode": {
+                  "type": "string",
+                  "enum": [
+                    "hands_on",
+                    "dispatch_only"
+                  ]
+                },
                 "worktree_jailed_writes": {
                   "default": false,
                   "type": "boolean"
@@ -17806,6 +17896,13 @@
                 },
                 "unattended": {
                   "type": "boolean"
+                },
+                "coordinator_mode": {
+                  "type": "string",
+                  "enum": [
+                    "hands_on",
+                    "dispatch_only"
+                  ]
                 },
                 "worktree_jailed_writes": {
                   "default": false,
@@ -18950,6 +19047,7 @@
                 "team_job_evidence",
                 "swarm_status",
                 "swarm_post",
+                "swarm_channel",
                 "swarm_read_board",
                 "swarm_inspect_evidence",
                 "swarm_models",

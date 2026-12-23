@@ -12,6 +12,7 @@ import {
 import { mutate, newId, read, type Params } from './lib-api.ts';
 import { useAgentProfiles } from './lib-catalog-resources.ts';
 import { ago } from './lib-format.ts';
+import { useResource } from './lib-hooks.ts';
 import { getLocale, t as tr, useLocale } from './lib-i18n.ts';
 import { modelCatalogLookupProfile } from './lib-model-catalog-profile.ts';
 import { modelOptionDescription, modelOptionLabel } from './lib-model-display.ts';
@@ -22,7 +23,10 @@ import {
   filterSwarmBoardMessages,
   isCoordinatorCalmStandby,
   isSwarmRoundStandby,
+  isSwarmQuotaLimited,
+  latestSwarmNarration,
   mergeSwarmBoardMessages,
+  swarmNumberedGroups,
   parseSwarmBoardBodyPrefix,
   partitionSwarmMembers,
   sortSwarmBoardMessagesNewestFirst,
@@ -65,6 +69,7 @@ import { Markdown } from './ui-markdown.tsx';
 import { effortName, useModelCatalog } from './ui-model-options.tsx';
 import { Select } from './ui-select.tsx';
 import { SwarmMemberTelemetryPopover } from './ui-swarm-member-telemetry.tsx';
+import { SwarmChannels } from './ui-swarm-channels.tsx';
 import { SwarmMemberChatDrawer } from './ui-swarm-member-chat.tsx';
 import { modelIdentifier } from '../../contracts/src/model-identifier-pattern.ts';
 import type { CatalogModel } from '../../agent-host/src/model-catalog.ts';
@@ -153,6 +158,19 @@ function formatFullTime(iso: string): string {
   }
 }
 
+function quotaMessage(member: SwarmMember): string {
+  const until = member.last_error?.quota_cooldown_until;
+  if (member.member_state === 'queued') {
+    const time = typeof until === 'number' && Number.isFinite(new Date(until).getTime())
+      ? new Date(until).toLocaleString(getLocale()) : null;
+    return time
+      ? tr(`账号限流，预计 ${time} 后重试。切换模型会保留排队和冷却时间。`,
+        `Account rate limit. Retry expected after ${time}. Switching models keeps the queue and cooldown.`)
+      : tr('账号限流，切换模型会保留排队和冷却时间。', 'Account rate limit. Switching models keeps the queue and cooldown.');
+  }
+  return tr('模型用量受限。可切换模型后重试。', 'Usage limit reached. You can switch models and retry.');
+}
+
 function memberErrorText(member: SwarmMember): string | null {
   const err = member.last_error;
   if (!err || typeof err !== 'object') return null;
@@ -162,8 +180,13 @@ function memberErrorText(member: SwarmMember): string | null {
   return message ?? code;
 }
 
-function memberRoleLabel(member: SwarmMember): string {
-  if (member.role === 'coordinator') return tr('主控', 'Coordinator');
+function memberRoleLabel(member: SwarmMember, swarm: SwarmSnapshot['swarm']): string {
+  if (member.role === 'coordinator') {
+    return swarm.coordinator_mode === 'dispatch_only'
+      ? tr('主控 · 仅调度', 'Coordinator · Dispatch only')
+      : tr('主控', 'Coordinator');
+  }
+  if (swarm.narrator && member.name === 'narrator') return tr('旁白', 'Narrator');
   if (member.depth === 2) return tr('助手', 'Helper');
   return tr('成员', 'Worker');
 }
@@ -229,7 +252,7 @@ export function resolveMemberSwitchInitialTarget(member: {
 
 export type CatalogModelOption = Pick<
   CatalogModel,
-  'id' | 'name' | 'reasoning_efforts' | 'default_reasoning_effort' | 'is_default' | 'resolved_model'
+  'id' | 'name' | 'provider' | 'reasoning_efforts' | 'default_reasoning_effort' | 'is_default' | 'resolved_model'
 >;
 
 export interface ResolvedEffortOptions {
@@ -239,15 +262,23 @@ export interface ResolvedEffortOptions {
   fromCatalog: boolean;
 }
 
+/** DSH catalogs can list the same model ID on routes with different effort settings. */
+function routedModel<T extends Pick<CatalogModel, 'id' | 'provider'>>(
+  models: readonly T[], id: string, provider?: string | null,
+) {
+  return models.find((m) => m.id === id && (!provider || !m.provider || m.provider === provider));
+}
+
 /** Resolve reasoning effort choices for the chosen model, preserving any current value and providing fallback presets. */
 export function resolveEffortOptionsForModel(
   catalogModels: ReadonlyArray<CatalogModelOption>,
   selectedModelId: string,
   currentEffort: string | null,
+  provider?: string | null,
 ): ResolvedEffortOptions {
   const trimmedId = selectedModelId.trim();
   const matchedModel =
-    (trimmedId ? catalogModels.find((m) => m.id === trimmedId) : catalogModels.find((m) => m.is_default)) ?? null;
+    (trimmedId ? routedModel(catalogModels, trimmedId, provider) : catalogModels.find((m) => m.is_default)) ?? null;
   const catalogEfforts = matchedModel?.reasoning_efforts ?? [];
   const fromCatalog = catalogEfforts.length > 0;
   const baseOptions = fromCatalog ? [...catalogEfforts] : [...FALLBACK_EFFORT_PRESETS];
@@ -265,12 +296,13 @@ export function resolveEffortOptionsForModel(
 
 /** Keep previous effort if the newly selected model supports it; otherwise fall back to the model's default (or null). */
 export function nextEffortForModelChange(
-  catalogModels: ReadonlyArray<Pick<CatalogModel, 'id' | 'reasoning_efforts' | 'default_reasoning_effort'>>,
+  catalogModels: ReadonlyArray<Pick<CatalogModel, 'id' | 'provider' | 'reasoning_efforts' | 'default_reasoning_effort'>>,
   nextModelId: string,
   previousEffort: string | null,
+  provider?: string | null,
 ): string | null {
   const trimmedId = nextModelId.trim();
-  const nextModel = trimmedId ? catalogModels.find((m) => m.id === trimmedId) : undefined;
+  const nextModel = trimmedId ? routedModel(catalogModels, trimmedId, provider) : undefined;
   if (!nextModel) return previousEffort;
   if (previousEffort === null) return null;
   if (nextModel.reasoning_efforts.some((e) => e.id === previousEffort)) {
@@ -295,14 +327,18 @@ export interface BuildSwitchPayloadInput {
     name: string;
     role: string;
     member_state: string;
+    provider?: string;
     model: string | null;
+    model_provider?: string | null;
     reasoning_effort: string | null;
     pending_model_switch?: {
       model: string | null;
+      model_provider?: string | null;
       reasoning_effort: string | null;
     } | null;
   };
   nextModel: string;
+  nextModelProvider?: string | null;
   nextEffort: string | null;
   cancelActiveTurn: boolean;
   reason?: string;
@@ -331,7 +367,10 @@ export function buildMemberSwitchModelPayload(
 
   const canCancelActiveTurn =
     input.member.member_state === 'working' && input.member.role !== 'coordinator' && input.cancelActiveTurn;
-  const modelChangedFromBaseline = nextModel !== baseline.model;
+  const nextRoute = input.member.provider === 'dsh' ? input.nextModelProvider : undefined;
+  const baselineRoute = input.member.pending_model_switch?.model_provider ?? input.member.model_provider ?? null;
+  const modelChangedFromBaseline = nextModel !== baseline.model ||
+    (nextRoute !== undefined && nextRoute !== baselineRoute);
   const effortChangedFromBaseline = nextEffort !== baseline.reasoning_effort;
   const promotePendingNow = baseline.hasPending && canCancelActiveTurn;
 
@@ -350,6 +389,7 @@ export function buildMemberSwitchModelPayload(
     swarm_id: input.swarmId,
     target_name: input.member.name,
     ...(includeModel ? { model: nextModel } : {}),
+    ...(includeModel && nextRoute !== undefined ? { model_provider: nextRoute } : {}),
     ...(includeEffort ? { reasoning_effort: nextEffort } : {}),
     ...(canCancelActiveTurn ? { cancel_active_turn: true } : {}),
     reason: input.reason ?? 'Switched from Swarm panel.',
@@ -406,6 +446,7 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
   const snapshot = useSwarmSnapshot(host.projectId, host.swarmId);
   const [tab, setTab] = useState<Tab>('overview');
   const [boardMemberFilter, setBoardMemberFilter] = useState<string | null>(null);
+  const [boardChannel, setBoardChannel] = useState<string | null>(null);
   const action = useAction();
   const [shutdownOpen, setShutdownOpen] = useState(false);
   const [switchingMemberName, setSwitchingMemberName] = useState<string | null>(null);
@@ -415,7 +456,7 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
   const pendingDockOpen = useStore(dockToolOpenStore);
   const data = snapshot.data;
   const memberTiers = useMemo(
-    () => (data ? partitionSwarmMembers(data.members, data.swarm.overview.workstreams) : null),
+    () => (data ? partitionSwarmMembers(data.members, data.swarm.overview.workstreams, data.swarm.narrator) : null),
     [data],
   );
 
@@ -433,6 +474,7 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
     if (!data || !pendingHistoryJump) return;
     if (pendingHistoryJump.swarmId !== data.swarm.id || pendingHistoryJump.boardSeq == null) return;
     setBoardMemberFilter(null);
+    setBoardChannel(null);
     setTab('board');
   }, [data, pendingHistoryJump]);
 
@@ -467,10 +509,11 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
   };
   const pause = () => run('pause', () => mutate('swarm.pause', { swarm_id: swarm.id }, tr('暂停协作编队', 'Pause swarm'), scope), tr('已暂停', 'Paused'));
   const resume = () => run('resume', () => mutate('swarm.resume', { swarm_id: swarm.id }, tr('继续协作编队', 'Resume swarm'), scope), tr('已继续', 'Resumed'));
-  const openBoard = (memberName: string | null = null) => {
+  const openBoard = (memberName: string | null = null, channel: string | null = null) => {
     setChatMemberName(null);
     setTelemetryTarget(null);
     setBoardMemberFilter(memberName);
+    setBoardChannel(channel);
     setTab('board');
   };
   const openMemberTelemetry = (memberName: string, anchorEl: HTMLElement) => {
@@ -545,6 +588,9 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
               )}
               {headerStatusText}
             </span>
+            {swarm.coordinator_mode === 'dispatch_only' ? (
+              <span className="swarm-role-badge">{tr('仅调度', 'Dispatch only')}</span>
+            ) : null}
             {wsSummary.total > 0 ? (
               <span className="swarm-head-progress" title={budgetTooltip}>
                 {wsSummary.cancelled > 0
@@ -622,6 +668,9 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
             data={data}
             memberFilter={boardMemberFilter}
             onChangeMemberFilter={setBoardMemberFilter}
+            channel={boardChannel}
+            onChannel={setBoardChannel}
+            onChanged={snapshot.reload}
           />
         ) : null}
         {tab === 'members' ? (
@@ -668,7 +717,8 @@ export function SwarmPane({ host }: { host: SwarmHostConfig }) {
             conversationId={host.conversationId}
             swarm={data}
             member={chatMember}
-            onClose={() => setChatMemberName(null)}
+            onClose={() => { if (!switchingMemberName) setChatMemberName(null); }}
+            onSwitchModel={open ? () => setSwitchingMemberName(chatMember.name) : undefined}
             onChanged={snapshot.reload}
             onOpenTelemetry={(anchorEl) => openMemberTelemetry(chatMember.name, anchorEl)}
             onFilterBoard={(memberName) => openBoard(memberName)}
@@ -757,6 +807,50 @@ function GoalCard({ title, goal }: { title: string; goal: string }) {
   );
 }
 
+function NarratorCard({ data, onOpen }: { data: SwarmSnapshot; onOpen: () => void }) {
+  const recent = latestSwarmNarration(data.recent_messages);
+  // A busy channel can push the last summary out of the snapshot's recent window.
+  const older = useResource(
+    !recent && data.swarm.board_head_seq > data.recent_messages.length ? 'swarm-narration:' + data.swarm.id : null,
+    async (signal) => {
+      let latest: SwarmBoardMessage | undefined;
+      let after = 0;
+      while (!signal.aborted) {
+        const page = await read('swarm.board_read', {
+          swarm_id: data.swarm.id, sender: 'narrator', after_seq: after, limit: 200,
+        }, signal);
+        latest = latestSwarmNarration(page.messages) ?? latest;
+        const last = page.messages.at(-1);
+        if (!page.has_more || !last || last.seq <= after) break;
+        after = last.seq;
+      }
+      return latest;
+    },
+  );
+  const message = recent ?? older.data;
+  const narrator = data.members.find((m) => m.name === 'narrator');
+  return (
+    <section className="swarm-section swarm-narrator-card">
+      <div className="swarm-section-head">
+        <h3>
+          {narrator ? <Avatar seedId={narrator.agent_profile_id} provider={narrator.provider} size={22}
+            framing="portrait" label={narrator.name} state={presenceOf(narrator, data.swarm.status)} /> : null}
+          {tr('旁白播报', 'Narrator')}
+          {message ? <time dateTime={message.created_at} title={formatFullTime(message.created_at)}>{ago(message.created_at)}</time> : null}
+        </h3>
+        <button type="button" className="swarm-link-btn" onClick={onOpen}>{tr('查看消息', 'View posts')} →</button>
+      </div>
+      {message ? (
+        <div className="swarm-md-compact"><Markdown text={message.body} /></div>
+      ) : older.error ? (
+        <ErrorNote error={older.error} onRetry={older.reload} />
+      ) : (
+        <span className="hint">{older.loading ? tr('正在读取播报…', 'Loading update…') : tr('暂无进展播报', 'No updates yet')}</span>
+      )}
+    </section>
+  );
+}
+
 function OverviewTab({
   data,
   wsSummary,
@@ -800,14 +894,14 @@ function OverviewTab({
 
   const currentTeam = tiers.current;
   const standbyTeam = tiers.standby;
-  const failed = data.members.filter((m) => m.member_state === 'failed');
+  const interrupted = data.members.filter((m) => m.member_state === 'failed' || isSwarmQuotaLimited(m));
   const unknown = data.members.filter((m) => m.member_state === 'unknown');
   const held = data.landings.filter((l) => l.status === 'held_for_user');
   const conflicts = data.landings.filter((l) => l.status === 'conflict');
   const pausedEdges = data.active_loop_edges.filter((e) => e.paused);
   const workstreams = swarm.overview.workstreams;
   const budgetOut = data.budget.exhausted || swarm.attention_reason === 'EPOCH_WAKE_BUDGET_EXHAUSTED';
-  const attentionCount = failed.length + unknown.length + held.length + conflicts.length + pausedEdges.length + (budgetOut ? 1 : 0);
+  const attentionCount = countSwarmAttentionItems(data);
 
   const goalTitle = (swarm.title ?? '').trim();
   const goalText = (swarm.overview.goal || swarm.goal || '').trim();
@@ -827,9 +921,10 @@ function OverviewTab({
     focusedMember && standbyTeam.some((m) => m.name === focusedMember.name),
   );
   const focusedSummary = focusedMember ? data.member_summaries[focusedMember.name] : undefined;
-  const focusedError = focusedMember && (focusedMember.member_state === 'failed' || focusedMember.member_state === 'unknown')
-    ? memberErrorText(focusedMember)
-    : null;
+  const focusedQuota = focusedMember && isSwarmQuotaLimited(focusedMember);
+  const focusedError = focusedMember && focusedQuota ? quotaMessage(focusedMember)
+    : focusedMember && (focusedMember.member_state === 'failed' || focusedMember.member_state === 'unknown')
+      ? memberErrorText(focusedMember) : null;
 
   const wsPct = wsSummary.total > 0 ? Math.round((wsSummary.done / wsSummary.total) * 100) : 0;
   const wsAllTerminal = wsSummary.total > 0 && wsSummary.unfinished === 0;
@@ -925,24 +1020,34 @@ function OverviewTab({
               </Button>
             </div>
           ) : null}
-          {failed.map((member) => {
+          {interrupted.map((member) => {
+            const limited = isSwarmQuotaLimited(member);
             const errText = memberErrorText(member);
             return (
-              <div key={member.name} className="swarm-card" data-tone="bad">
+              <div key={member.name} className="swarm-card swarm-interruption" data-tone={limited ? 'attention' : 'bad'}>
                 <div>
-                  <b>@{member.name} {tr('执行失败', 'failed')}</b>
-                  <p>{errText ?? tr('本轮运行异常中止，请查看成员详情或重试。', 'This turn ended with an error. Inspect details or retry.')}</p>
+                  <b>@{member.name} {limited ? tr('用量受限', 'usage limited') : tr('执行失败', 'failed')}{limited && member.model ? ' · ' + member.model : ''}</b>
+                  <p>{limited ? quotaMessage(member) : errText ?? tr('本轮运行异常中止，请查看成员详情或重试。', 'This turn ended with an error. Inspect details or retry.')}</p>
                 </div>
                 {isSwarmOpen(swarm) ? (
                   <div className="swarm-card-actions">
-                    <Button small busy={action.busy === 'retry:' + member.name} disabled={!!action.busy}
-                      onClick={() => void retryMemberAction(action, swarm.id, member.name, scope, onChanged)}>
-                      {tr('重试', 'Retry')}
+                    <Button small variant={limited ? 'primary' : 'quiet'} onClick={() => onSwitchModel(member)}>
+                      {tr('切换模型', 'Switch model')}
                     </Button>
-                    <Button small variant="quiet" busy={action.busy === 'dismiss:' + member.name} disabled={!!action.busy}
-                      onClick={() => void run('dismiss:' + member.name, () => mutate('swarm.member_cancel', { swarm_id: swarm.id, target_name: member.name, reason: 'Dismissed failed member by owner.', idempotency_key: newId('swcan') }, tr('跳过失败成员', 'Dismiss failed member'), scope), tr('已跳过', 'Dismissed'))}>
-                      {tr('跳过', 'Dismiss')}
-                    </Button>
+                    {member.member_state === 'failed' ? (
+                      <>
+                        <Button small busy={action.busy === 'retry:' + member.name} disabled={!!action.busy}
+                          onClick={() => void retryMemberAction(action, swarm.id, member.name, scope, onChanged)}>
+                          {tr('重试', 'Retry')}
+                        </Button>
+                        <Button small variant="quiet" busy={action.busy === 'dismiss:' + member.name} disabled={!!action.busy}
+                          onClick={() => void run('dismiss:' + member.name, () => mutate('swarm.member_cancel', { swarm_id: swarm.id, target_name: member.name, reason: 'Dismissed failed member by owner.', idempotency_key: newId('swcan') }, tr('跳过失败成员', 'Dismiss failed member'), scope), tr('已跳过', 'Dismissed'))}>
+                          {tr('跳过', 'Dismiss')}
+                        </Button>
+                      </>
+                    ) : (
+                      <Button small variant="quiet" onClick={() => onOpenChat(member.name)}>{tr('对话', 'Chat')}</Button>
+                    )}
                   </div>
                 ) : null}
               </div>
@@ -1093,6 +1198,8 @@ function OverviewTab({
         </section>
       ) : null}
 
+      {swarm.narrator ? <NarratorCard data={data} onOpen={() => onOpenBoard('narrator')} /> : null}
+
       {/* 5. Team Spotlight + Compact Horizontal Avatar Switcher */}
       {currentTeam.length || standbyTeam.length ? (
         <section className="swarm-section">
@@ -1138,7 +1245,7 @@ function OverviewTab({
                 <div className="swarm-spotlight-meta">
                   <div className="swarm-spotlight-name">
                     <b>@{focusedMember.name}</b>
-                    <span className="swarm-role-badge">{memberRoleLabel(focusedMember)}</span>
+                    <span className="swarm-role-badge">{memberRoleLabel(focusedMember, swarm)}</span>
                     {isFocusedStandby ? (
                       <span className="swarm-tier-badge">{tr('往期', 'Standby')}</span>
                     ) : null}
@@ -1158,7 +1265,7 @@ function OverviewTab({
                   <StateLine member={focusedMember} calmStandby={focusedCalmStandby} />
                 </div>
               </div>
-              {focusedError ? <p className="swarm-member-error">{focusedError}</p> : null}
+              {focusedError ? <p className="swarm-member-error" data-quota={focusedQuota || undefined}>{focusedError}</p> : null}
               {focusedSummary?.active_workstream_title && !echoesGoal(focusedSummary.active_workstream_title) ? (
                 <div className="swarm-spotlight-task">{focusedSummary.active_workstream_title}</div>
               ) : null}
@@ -1182,7 +1289,9 @@ function OverviewTab({
                 >
                   {tr('状态', 'Status')}
                 </button>
-                {canSwitchFocused ? (
+                {canSwitchFocused && focusedQuota ? (
+                  <Button small variant="primary" onClick={() => onSwitchModel(focusedMember)}>{tr('切换模型', 'Switch model')}</Button>
+                ) : canSwitchFocused ? (
                   <button
                     type="button"
                     className="swarm-spotlight-action"
@@ -1380,6 +1489,8 @@ interface SwarmBoardPostProps {
   senderWaitingForUser: boolean;
   memberFilter: string | null;
   onToggleMemberFilter: (name: string) => void;
+  onChannel: (channel: string) => void;
+  groups: ReadonlyMap<string, readonly string[]>;
 }
 
 /**
@@ -1393,6 +1504,8 @@ const SwarmBoardPost = memo(function SwarmBoardPost({
   senderWaitingForUser,
   memberFilter,
   onToggleMemberFilter,
+  onChannel,
+  groups,
 }: SwarmBoardPostProps) {
   const articleRef = useRef<HTMLElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
@@ -1537,21 +1650,31 @@ const SwarmBoardPost = memo(function SwarmBoardPost({
                 <span className="swarm-sys-tag">{tr('自动', 'Auto')}</span>
               </span>
             )}
+            {message.channel && message.channel !== 'general' ? (
+              <button type="button" className="swarm-channel-tag" onClick={() => onChannel(message.channel!)}>
+                #{message.channel}
+              </button>
+            ) : null}
             {message.mentions.length ? (
               <span className="swarm-post-mentions">
                 <span className="swarm-post-arrow" aria-hidden="true">→</span>
-                {message.mentions.map((target) => (
-                  <button
-                    key={target}
-                    type="button"
-                    className="swarm-post-mention"
-                    data-active={memberFilter === target ? 'true' : undefined}
-                    title={target === 'all' ? tr('查看全部消息', 'Show all messages') : tr(`按 @${target} 筛选`, `Filter by @${target}`)}
-                    onClick={() => onToggleMemberFilter(target)}
-                  >
-                    @{target}
-                  </button>
-                ))}
+                {message.mentions.map((target) => {
+                  const group = groups.get(target);
+                  return (
+                    <button
+                      key={target}
+                      type="button"
+                      className="swarm-post-mention"
+                      data-active={memberFilter === target ? 'true' : undefined}
+                      data-group={group ? 'true' : undefined}
+                      title={group ? group.map((member) => '@' + member).join(' ') :
+                        target === 'all' ? tr('清除成员筛选', 'Clear member filter') : tr(`按 @${target} 筛选`, `Filter by @${target}`)}
+                      onClick={() => onToggleMemberFilter(target)}
+                    >
+                      @{target}{group ? ` (${group.length})` : ''}
+                    </button>
+                  );
+                })}
               </span>
             ) : null}
             {!replaceKindWithDone ? (
@@ -1618,8 +1741,14 @@ function BoardTab({
   data,
   memberFilter,
   onChangeMemberFilter,
+  channel,
+  onChannel,
+  onChanged,
 }: {
   data: SwarmSnapshot;
+  channel: string | null;
+  onChannel: (channel: string | null) => void;
+  onChanged: () => void;
   memberFilter: string | null;
   onChangeMemberFilter: (member: string | null) => void;
 }) {
@@ -1661,12 +1790,15 @@ function BoardTab({
     () => messages.filter((m) => !(m.sender_name === null && m.kind === 'directive')).length,
     [messages],
   );
+  const groups = useMemo(() => swarmNumberedGroups(data.members), [data.members]);
   const shown = useMemo(
-    () => sortSwarmBoardMessagesNewestFirst(filterSwarmBoardMessages(messages, { mode: filter, member: memberFilter, query: search })),
-    [messages, filter, memberFilter, search],
+    () => sortSwarmBoardMessagesNewestFirst(filterSwarmBoardMessages(messages, {
+      mode: filter, member: memberFilter, query: search, channel, groups,
+    })),
+    [messages, filter, memberFilter, search, channel, groups],
   );
 
-  const hasActiveFilter = filter !== 'all' || Boolean(memberFilter) || Boolean(search.trim());
+  const hasActiveFilter = filter !== 'all' || Boolean(channel) || Boolean(memberFilter) || Boolean(search.trim());
   const oldestSeq = messages[0]?.seq ?? 1;
   const hasOlder = oldestSeq > 1 && noOlderForSwarm !== data.swarm.id;
 
@@ -1739,7 +1871,8 @@ function BoardTab({
       return;
     }
     const targetSeq = pendingHistoryJump.boardSeq;
-    if (filter !== 'all' || search || memberFilter) {
+    if (filter !== 'all' || search || memberFilter || channel) {
+      if (channel) onChannel(null);
       if (filter !== 'all') setFilter('all');
       if (search) setSearch('');
       if (memberFilter) onChangeMemberFilterStable(null);
@@ -1774,6 +1907,8 @@ function BoardTab({
     data.swarm.id,
     filter,
     search,
+    channel,
+    onChannel,
     memberFilter,
     messages,
     oldestSeq,
@@ -1788,6 +1923,10 @@ function BoardTab({
   return (
     <div className="swarm-board" ref={boardRootRef}>
       <div className="swarm-board-toolbar">
+        <SwarmChannels
+          data={data} messages={messages} groups={groups} filter={channel}
+          onFilter={onChannel} onFilterMember={toggleMemberFilterStable} onChanged={onChanged}
+        />
         <label className="swarm-board-search">
           <Icon name="search" size={14} className="swarm-board-search-icon" />
           <input
@@ -1814,9 +1953,13 @@ function BoardTab({
             <button type="button" aria-pressed={filter === 'all'} onClick={() => setFilter('all')}>{tr('全部', 'All')}</button>
             <button type="button" aria-pressed={filter === 'attention'} onClick={() => setFilter('attention')}>{tr('需关注', 'Attention')}</button>
           </div>
+          {data.swarm.narrator ? (
+            <button type="button" className="swarm-effort-pill" aria-pressed={memberFilter === 'narrator'}
+              onClick={() => toggleMemberFilter('narrator')}>{tr('旁白', 'Narrator')}</button>
+          ) : null}
           {memberFilter ? (
             <span className="swarm-member-filter-chip">
-              <span>@{memberFilter}</span>
+              <span>@{memberFilter}{groups.has(memberFilter) ? tr(' (组)', ' (group)') : ''}</span>
               <button
                 type="button"
                 aria-label={tr('清除成员筛选', 'Clear member filter')}
@@ -1836,8 +1979,8 @@ function BoardTab({
 
       <p className="swarm-board-visibility-note">
         {tr(
-          '看板消息和附件全组可见，请勿发送凭证。需要外部资料时，可请主控在授权范围内核对并转交可公开的摘录。',
-          'Board posts and attachments are visible to all Swarm members—avoid secrets; ask @coordinator to relay public external excerpts.',
+          '频道用于分流消息。主控可查看所有频道，直接提及可跨频道投递。请勿在消息或附件中发送凭证。',
+          'Channels organize posts. The coordinator can read all channels and mentions can reach across them. Keep credentials out of posts and attachments.',
         )}
       </p>
 
@@ -1855,6 +1998,8 @@ function BoardTab({
                 senderWaitingForUser={sender?.member_state === 'waiting_for_user' && !calmStandby}
                 memberFilter={memberFilter}
                 onToggleMemberFilter={toggleMemberFilterStable}
+                onChannel={onChannel}
+                groups={groups}
               />
             );
           })}
@@ -1872,6 +2017,7 @@ function BoardTab({
               variant="quiet"
               onClick={() => {
                 setFilter('all');
+                onChannel(null);
                 setSearch('');
                 onChangeMemberFilter(null);
               }}
@@ -1905,7 +2051,7 @@ function MembersTab({
   tiers: PartitionedSwarmMembers<SwarmMember>;
   host: SwarmHostConfig;
   onChanged: () => void;
-  onOpenBoard: (memberName: string) => void;
+  onOpenBoard: (memberName: string | null, channel?: string) => void;
   onOpenChat: (memberName: string) => void;
   onOpenTelemetry: (memberName: string, anchorEl: HTMLElement) => void;
   onSwitchModel: (member: SwarmMember) => void;
@@ -1932,6 +2078,7 @@ function MembersTab({
     const scopeDisplay = formatSwarmAccessScope(member, summary?.access_scope);
     const busy = member.member_state === 'working' || member.member_state === 'queued';
     const isFailed = member.member_state === 'failed';
+    const limited = isSwarmQuotaLimited(member);
     const calmStandby = isCoordinatorCalmStandby(member, data);
     const modelEffort = formatMemberModelEffort(member.model, member.reasoning_effort);
     const pendingLabel = formatPendingSwitchLabel(member.pending_model_switch, member.model);
@@ -1950,7 +2097,7 @@ function MembersTab({
         <div className="swarm-member-copy">
           <span className="swarm-progress-name">
             <b>@{member.name}</b>
-            <small>{memberRoleLabel(member)}</small>
+            <small>{memberRoleLabel(member, data.swarm)}</small>
             {modelEffort ? (
               <small className="swarm-member-model" title={modelEffort}>{modelEffort}</small>
             ) : null}
@@ -1965,7 +2112,9 @@ function MembersTab({
             ) : null}
           </span>
           <StateLine member={member} calmStandby={calmStandby} />
-          {(member.member_state === 'failed' || member.member_state === 'unknown') && memberErrorText(member) ? (
+          {limited ? (
+            <span className="swarm-member-error" data-quota="true">{quotaMessage(member)}</span>
+          ) : (isFailed || member.member_state === 'unknown') && memberErrorText(member) ? (
             <span className="swarm-member-error">{memberErrorText(member)}</span>
           ) : null}
           {summary?.active_workstream_title ? <span className="swarm-progress-task">{summary.active_workstream_title}</span> : null}
@@ -1974,6 +2123,11 @@ function MembersTab({
             <span title={member.workspace_mode}>{member.workspace_mode === 'worktree' ? tr('独立工作树', 'Own worktree') : member.workspace_mode === 'target_checkout' ? tr('指定工作区', 'Target checkout') : tr('共用工作区', 'Shared workspace')}</span>
             <span title={scopeDisplay.title}>{scopeDisplay.label}</span>
             {member.spawned_by ? <span>{tr('由', 'by')} @{member.spawned_by}</span> : null}
+            {data.channels?.filter((ch) => ch.name !== 'general' && !ch.archived && ch.subscribers.includes(member.name)).map((ch) => (
+              <button type="button" key={ch.name} className="swarm-channel-tag" onClick={() => onOpenBoard(null, ch.name)}>
+                #{ch.name}
+              </button>
+            ))}
           </span>
         </div>
         <div className="swarm-member-actions">
@@ -1987,8 +2141,8 @@ function MembersTab({
             {tr('查看看板消息', 'Board')}
           </Button>
           {open ? (
-            <Button small variant="quiet" disabled={!!action.busy} onClick={() => onSwitchModel(member)}>
-              {tr('切换模型', 'Model')}
+            <Button small variant={limited ? 'primary' : 'quiet'} onClick={() => onSwitchModel(member)}>
+              {tr('切换模型', 'Switch model')}
             </Button>
           ) : null}
           {open && isFailed ? (
@@ -2100,7 +2254,7 @@ function MembersTab({
                     <div className="swarm-member-copy">
                       <span className="swarm-progress-name">
                         <b>@{member.name}</b>
-                        <small>{memberRoleLabel(member)}</small>
+                        <small>{memberRoleLabel(member, data.swarm)}</small>
                         {modelEffort ? (
                           <small className="swarm-member-model" title={modelEffort}>{modelEffort}</small>
                         ) : null}
@@ -2180,6 +2334,7 @@ function SwitchMemberModelDialog({
 
   const initialTarget = useMemo(() => resolveMemberSwitchInitialTarget(member), [member]);
   const [selectedModel, setSelectedModel] = useState<string>(() => initialTarget.model);
+  const [selectedRoute, setSelectedRoute] = useState<string | undefined>();
   const [selectedEffort, setSelectedEffort] = useState<string | null>(() => initialTarget.reasoning_effort);
   const [customMode, setCustomMode] = useState(false);
   const [cancelActiveTurn, setCancelActiveTurn] = useState(false);
@@ -2187,31 +2342,41 @@ function SwitchMemberModelDialog({
   const choices = useMemo(() => catalog?.models ?? [], [catalog?.models]);
   const effectiveCustomMode = customMode || (!catalogLoading && choices.length === 0);
   const trimmedModel = selectedModel.trim();
-  const modelInCatalog = choices.some((m) => m.id === trimmedModel);
+  const dsh = member.provider === 'dsh';
+  const currentRoute = dsh ? member.model_provider ?? profile?.model_provider ?? catalog?.current_model_provider : undefined;
+  const route = selectedRoute ?? member.pending_model_switch?.model_provider ?? currentRoute;
+  const choiceKey = (model: CatalogModel) => dsh ? JSON.stringify([model.provider, model.id]) : model.id;
+  const choiceLabel = (model: CatalogModel) =>
+    [catalogModelOptionText(model, ''), dsh && model.provider].filter(Boolean).join(' · ');
+  const selectedChoice = routedModel(choices, trimmedModel, route);
   const modelValid = !trimmedModel || modelIdentifier.test(trimmedModel);
 
   const effortInfo = useMemo(
-    () => resolveEffortOptionsForModel(choices, trimmedModel || profile?.model || '', selectedEffort),
-    [choices, trimmedModel, profile?.model, selectedEffort],
+    () => resolveEffortOptionsForModel(choices, trimmedModel || profile?.model || '', selectedEffort, route),
+    [choices, trimmedModel, profile?.model, selectedEffort, route],
   );
 
   const isWorking = member.member_state === 'working';
   const canCancelTurn = isWorking && member.role !== 'coordinator';
-  const currentSummary = formatMemberModelEffort(member.model, member.reasoning_effort);
+  const limited = isSwarmQuotaLimited(member);
+  const currentModel = member.model || profile?.model || '';
+  const currentChoice = routedModel(choices, currentModel, currentRoute);
+  const currentSummary = [formatMemberModelEffort(currentModel, member.reasoning_effort), currentRoute].filter(Boolean).join(' · ');
   const pendingSummary = formatPendingSwitchLabel(member.pending_model_switch, member.model);
 
   const previewPayload = useMemo(
     () =>
       buildMemberSwitchModelPayload({
         swarmId,
-        member,
+        member: { ...member, model_provider: currentRoute },
         nextModel: selectedModel,
+        nextModelProvider: route,
         nextEffort: selectedEffort,
         cancelActiveTurn,
         reason: 'Switched from Swarm panel.',
         idempotencyKey: 'preview',
       }),
-    [swarmId, member, selectedModel, selectedEffort, cancelActiveTurn],
+    [swarmId, member, currentRoute, route, selectedModel, selectedEffort, cancelActiveTurn],
   );
 
   const handleModelSelectChange = (nextValue: string) => {
@@ -2219,22 +2384,18 @@ function SwitchMemberModelDialog({
       setCustomMode(true);
       return;
     }
+    const choice = choices.find((m) => choiceKey(m) === nextValue);
+    const id = choice?.id ?? nextValue;
+    const provider = dsh ? choice?.provider ?? undefined : undefined;
     setCustomMode(false);
-    setSelectedModel(nextValue);
-    setSelectedEffort((prev) => nextEffortForModelChange(choices, nextValue, prev));
+    setSelectedModel(id);
+    setSelectedRoute(provider);
+    setSelectedEffort((prev) => nextEffortForModelChange(choices, id, prev, provider));
   };
 
   const submit = async () => {
-    const payload = buildMemberSwitchModelPayload({
-      swarmId,
-      member,
-      nextModel: selectedModel,
-      nextEffort: selectedEffort,
-      cancelActiveTurn,
-      reason: 'Switched from Swarm panel.',
-      idempotencyKey: newId('swmod'),
-    });
-    if (!payload) return;
+    if (!previewPayload) return;
+    const payload = { ...previewPayload, idempotency_key: newId('swmod') };
     const result = await action.run('switch-model', () =>
       mutate('swarm.member_switch_model', payload, tr('切换成员模型', 'Switch member model'), scope),
     );
@@ -2269,6 +2430,7 @@ function SwitchMemberModelDialog({
             variant="primary"
             busy={action.busy === 'switch-model'}
             disabled={!previewPayload || !modelValid || !!action.busy}
+            title={!previewPayload ? tr('请选择其他模型或调整推理强度', 'Choose another model or change the reasoning effort') : undefined}
             onClick={() => void submit()}
           >
             {isWorking && !canCancelTurn
@@ -2283,6 +2445,7 @@ function SwitchMemberModelDialog({
       <div className="swarm-switch-form">
         <ErrorNote error={action.error} />
 
+        {limited ? <div className="swarm-switch-callout" data-tone="quota">{quotaMessage(member)}</div> : null}
         {pendingSummary ? (
           <div className="swarm-switch-callout" data-tone="queued">
             <b>{tr('当前已预约下轮切换', 'Switch already queued for next turn')}</b>
@@ -2291,11 +2454,25 @@ function SwitchMemberModelDialog({
         ) : null}
 
         <Field label={tr('模型', 'Model')} group>
-          {!effectiveCustomMode ? (
+          {limited && !effectiveCustomMode && choices.length > 0 ? (
+            <div className="swarm-choice swarm-model-options">
+              {choices.map((model) => (
+                <label key={choiceKey(model)}>
+                  <input type="radio" name="swarm-model" value={choiceKey(model)}
+                    checked={selectedChoice === model} disabled={!!action.busy}
+                    onChange={() => handleModelSelectChange(choiceKey(model))} />
+                  <span>
+                    {choiceLabel(model)}
+                    {model === currentChoice ? <small>{tr('当前模型', 'Current model')}</small> : null}
+                  </span>
+                </label>
+              ))}
+            </div>
+          ) : !effectiveCustomMode ? (
             <Select
               className="select"
               disabled={!!action.busy}
-              value={trimmedModel}
+              value={selectedChoice ? choiceKey(selectedChoice) : trimmedModel}
               onChange={(event) => handleModelSelectChange(event.target.value)}
             >
               {!initialTarget.model ? (
@@ -2303,12 +2480,12 @@ function SwitchMemberModelDialog({
                   {profile?.model ?? tr('跟随档案', 'Use profile')}
                 </option>
               ) : null}
-              {trimmedModel && !modelInCatalog ? (
+              {trimmedModel && !selectedChoice ? (
                 <option value={trimmedModel}>{trimmedModel}</option>
               ) : null}
               {choices.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {catalogModelOptionText(m, '')}
+                <option key={choiceKey(m)} value={choiceKey(m)}>
+                  {choiceLabel(m)}
                 </option>
               ))}
               <option value="__custom">{tr('自定义模型 ID…', 'Custom model ID…')}</option>
