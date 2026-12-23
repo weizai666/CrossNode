@@ -87,8 +87,9 @@ export function turnPermissionContext(
         : {}),
     }) +
     workspaceGuidance +
-    (workspace?.extra_roots?.length && canExecute
-      ? '\nUse commands_exec with absolute paths for extra_roots. Crossnode file tools are scoped to workspace_root.'
+    (workspace?.extra_roots?.length
+      ? '\nRelative file paths use workspace_root. Use absolute paths for extra_roots in Crossnode file tools, git_status and git_diff.' +
+        (canExecute ? ' Use an absolute path for commands_exec cwd.' : '')
       : '') +
     '\nFor background commands, poll commands_status(wait_ms:30000) and read commands_output from saved cursors when results are needed. Reuse the original operation_id to read prior command output on this branch.' +
     (canExecute

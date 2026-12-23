@@ -547,7 +547,7 @@ export const toolSchemas = {
       limit: z.number().int().min(200).max(32000).default(12000),
     })
     .strict(),
-  git_status: z.object({}).strict(),
+  git_status: z.object({ path: z.string().optional() }).strict(),
   git_diff: z.object({ path: z.string().optional(), staged: z.boolean().default(false) }).strict(),
   rules_read: z.object({ path: z.string().default('') }).strict(),
   changes_get: z

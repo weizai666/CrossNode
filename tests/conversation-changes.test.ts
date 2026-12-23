@@ -70,6 +70,38 @@ test('Host writes are counted once by operation identity, preserve closed-projec
   assert.ok(closed.changes[0].diff?.includes('+new'));assert.equal(closed.changes[0].restorable,false);assert.equal(closed.changes[0].restored,true);
 });
 
+test('file identity and undo keep equal names in different additional roots separate across reopen', t => {
+  const f = setup(t);
+  f.session('one');
+  const extra = 'C:\\other folder', second = 'D:\\second';
+  f.host.config.workspace.extra_roots = [extra, second];
+  const file = { path: 'src/a.ts', diff: diff(), additions: 1, deletions: 1, before_hash: 'before', after_hash: 'after' };
+  f.op('mixed', 'one', 'succeeded', [file, { ...file, path: extra + '\\src\\a.ts', root: extra }]);
+  f.event('one', codex('native-one', 'C:/other folder/src/a.ts'));
+  f.event('one', codex('native-two', 'D:/second/src/a.ts'));
+  const sessions = [{ id: 'one' }];
+  const summary = f.changes.summary('project', sessions);
+  assert.equal(summary.files.length, 3);
+  assert.equal(new Set(summary.files.map(file => file.id)).size, 3);
+  assert.ok(summary.files.every(file => file.path === 'src/a.ts'));
+  const other = summary.files.find(file => file.root === extra)!;
+  assert.equal(other.additions, 2);
+  assert.equal(other.restorable, true);
+  assert.equal(f.changes.detail('project', sessions, other.id).changes.length, 2);
+  assert.deepEqual(f.changes.restorableOperations('project', sessions), ['mixed']);
+  f.host.config.workspace.extra_roots = [second];
+  assert.deepEqual(f.changes.restorableOperations('project', sessions), []);
+  f.host.config.workspace.extra_roots = [extra, second];
+  assert.deepEqual(f.changes.restorableOperations('project', sessions), ['mixed']);
+  f.close();
+  const closed = f.reopen().summary('project', sessions);
+  for (const file of summary.files) {
+    const saved = closed.files.find(entry => entry.id === file.id)!;
+    assert.equal(saved.root, file.root);
+    assert.equal(saved.restorable, false);
+  }
+});
+
 test('same-content operation receipts are not presented as changes with an Undo action', t => {
   const f = setup(t);
   f.session('one');

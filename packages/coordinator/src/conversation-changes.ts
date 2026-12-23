@@ -22,6 +22,7 @@ const toolName = (value: unknown) => str(value).replace(/^mcp__crossnode__|^cros
 export interface ChangeSession { id: string; member_id?: string }
 export interface ConversationChangedFile {
   id: string;
+  root?: string;
   path: string;
   node_id: string;
   additions: number | null;
@@ -46,6 +47,7 @@ export interface ConversationFileChange {
   created_at: string;
 }
 interface Evidence extends ConversationFileChange {
+  root?: string;
   path: string;
   node_id: string;
   additions: number | null;
@@ -224,7 +226,7 @@ export class ConversationChanges {
     if (!file) fail('NOT_FOUND','This file is not part of the selected conversation changes.');
     const read=this.db.prepare('SELECT payload_json FROM conversation_file_changes WHERE session_id=? AND change_id=?');
     return {file,changes:changes.filter(change => this.fileId(change) === fileId).map(cached => {
-      const {path,node_id,additions,deletions,kind,...change}=JSON.parse(String(read.get(cached.session_id,cached.id)!.payload_json)) as Evidence;
+      const {path,root,node_id,additions,deletions,kind,...change}=JSON.parse(String(read.get(cached.session_id,cached.id)!.payload_json)) as Evidence;
       return {...change,restorable:cached.restorable,restored:cached.restored};
     })};
   }
@@ -238,7 +240,11 @@ export class ConversationChanges {
     if (sessionId && !sessions.some(session => session.id === sessionId)) fail('SCOPE_DENIED','The selected turn does not belong to this conversation.');
     return [...new Map(sessions.filter(session => !sessionId || session.id === sessionId).map(session => [session.id,session])).values()];
   }
-  private fileId(change: Pick<Evidence,'node_id'|'path'>) { return 'file-' + hash(JSON.stringify([change.node_id,change.path])).slice(7,47); }
+  private fileId(change: Pick<Evidence, 'node_id' | 'root' | 'path'>) {
+    // Preserve historical primary file IDs and distinguish equal relative names.
+    const identity = change.root ? [change.node_id, change.root, change.path] : [change.node_id, change.path];
+    return 'file-' + hash(JSON.stringify(identity)).slice(7,47);
+  }
   private files(changes: CachedEvidence[]): ConversationChangedFile[] {
     const grouped = new Map<string,CachedEvidence[]>();
     for (const change of changes) {
@@ -246,6 +252,7 @@ export class ConversationChanges {
       if(existing)existing.push(change);else grouped.set(key,[change]);
     }
     return [...grouped].map(([id,changes]) => ({id,path:changes[0].path,node_id:changes[0].node_id,
+      ...(changes[0].root ? { root: changes[0].root } : {}),
       additions:total(changes,'additions'),deletions:total(changes,'deletions'),kind:changes.length===1?changes[0].kind:'modified' as const,
       session_ids:[...new Set(changes.map(change=>change.session_id))],operation_ids:[...new Set(changes.flatMap(change=>change.operation_id?[change.operation_id]:[]))],restorable:changes.some(change=>change.restorable),restored:changes.every(change=>change.restored===true),
     })).sort((a,b)=>a.path.localeCompare(b.path)||a.node_id.localeCompare(b.node_id));
@@ -280,8 +287,17 @@ export class ConversationChanges {
     const checkoutRoots=(this.selectCheckoutRootsStmt ??= this.db.prepare('SELECT node_id,root FROM conversation_checkout_roots WHERE project_id=?')).all(projectId)
       .map(entry=>({node_id:String(entry.node_id),root:String(entry.root).replaceAll('\\','/')}))
       .sort((a,b)=>b.root.length-a.root.length);
-    const normalizedPath=(change:Pick<Evidence,'path'|'node_id'>)=>{
+    const extraRoots = host?.config.workspace.extra_roots ?? [];
+    const extraPath = (directory: string, value: string) => {
+      const flavor = /^[A-Za-z]:[\\/]/.test(directory) ? path.win32 : path.posix;
+      if (!flavor.isAbsolute(value)) return;
+      const relative = flavor.relative(directory, value).replaceAll('\\', '/');
+      if (relative && !relative.startsWith('../') && relative !== '..' && !flavor.isAbsolute(relative))
+        return relative;
+    };
+    const normalizedPath=(change:Pick<Evidence,'path'|'node_id'|'root'>)=>{
       const value=change.path.replaceAll('\\','/');
+      if (change.root) return extraPath(change.root, value) ?? value;
       for (const candidate of checkoutRoots) {
         if (change.node_id !== candidate.node_id) continue;
         const flavor=/^[A-Za-z]:\//.test(candidate.root)||candidate.root.startsWith('//')?path.win32:path.posix;
@@ -339,6 +355,11 @@ export class ConversationChanges {
           state.hostVersions.set(id,version);
         }
         const succeeded=new Set(operations.filter(operation=>operation.status==='succeeded').map(operation=>String(operation.id)));
+        // Restore targets the entire operation, including mixed-root edits.
+        for (const change of state.changes.values()) {
+          if (change.root && change.operation_id && !extraRoots.includes(change.root))
+            succeeded.delete(change.operation_id);
+        }
         for(const change of state.changes.values()) if(change.source==='host') {
           const canRestore=!!change.operation_id&&succeeded.has(change.operation_id)&&!restored.has(change.operation_id);
           const wasRestored=!!change.operation_id&&restored.has(change.operation_id);
@@ -352,12 +373,25 @@ export class ConversationChanges {
         // Backend opens every execution Host locally with Host.open(config).
         // Agent runtime "local" is the same machine; SSH node IDs remain distinct.
         const attributed={...change,node_id:change.source!=='host'&&change.node_id==='local'&&root?String(root.node_id):change.node_id};
+        // Native providers report absolute paths. Save the original association
+        // alongside the patch so cards retain their identity after close/reopen.
+        if (!attributed.root && attributed.node_id === root?.node_id && extraRoots.length) {
+          const directory = extraRoots.find((candidate) => extraPath(candidate, attributed.path));
+          if (directory) {
+            change.root = attributed.root = directory;
+            this.db.prepare("UPDATE conversation_file_changes SET payload_json=json_set(payload_json,'$.root',?) WHERE session_id=? AND change_id=?")
+              .run(directory, session.id, change.id);
+          }
+        }
         output.push({...attributed,path:normalizedPath(attributed),restorable:!!available&&change.restorable});
       }
     }
     return output.sort((a,b)=>a.created_at.localeCompare(b.created_at)||a.id.localeCompare(b.id));
   }
   private saveEvidence(state:SessionState,change:Evidence) {
+    // Native events replay on reopen, including when the project is closed.
+    const savedRoot = state.changes.get(change.id)?.root;
+    if (savedRoot && !change.root) change.root = savedRoot;
     const {diff,...metadata}=change;
     state.changes.set(change.id,{...metadata,hasDiff:!!diff});
     this.db.prepare('INSERT INTO conversation_file_changes VALUES(?,?,?) ON CONFLICT(session_id,change_id) DO UPDATE SET payload_json=excluded.payload_json WHERE payload_json<>excluded.payload_json')
@@ -374,6 +408,7 @@ export class ConversationChanges {
       const counted=stats(diff);
       const count=(key:'additions'|'deletions')=>Number.isSafeInteger(file[key])&&file[key]>=0?file[key]:counted[key];
       const change:Evidence={id,session_id,node_id,path:file.path.replaceAll('\\','/'),operation_id,source:'host',created_at,diff,diff_scope:'file',diff_truncated:file.diff_truncated===true,
+        ...(typeof file.root === 'string' ? { root: file.root } : {}),
         additions:count('additions'),deletions:count('deletions'),kind:file.before_hash===null?'added':(file.deleted===true||file.after_hash===null)?'deleted':'modified',restorable,operation_status};
       const previous=state.changes.get(id);
       if(previous?.hasDiff&&!diff)continue;

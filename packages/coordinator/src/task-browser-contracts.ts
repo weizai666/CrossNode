@@ -39,6 +39,7 @@ export const taskBrowserProcedures = {
     ),
   'task_browsers.open_file': scope.extend({
     id,
+    root: z.string().min(1).max(4096).optional(),
     path: z.string().trim().min(1).max(4096),
     ...launchViewport,
     native_view: z.boolean().optional(),

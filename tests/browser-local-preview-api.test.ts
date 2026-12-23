@@ -351,3 +351,45 @@ test('Owner local URL grants only its task and exact origin while control endpoi
     assert.equal(f.owner.backend.browsers.live.size, 2, 'denied destinations never start an extra browser');
     f.assertNoModel();
   });
+
+test('additional project files use distinct task browser tabs and are unavailable to jailed grants',
+  { skip: process.platform !== 'win32', timeout: 90000 }, async t => {
+    const f = await setup(t), scope = await f.chat('extra-file-chat'), agent = await f.agent(scope);
+    const root = path.join(f.directory, 'extra web');
+    await fs.mkdir(root);
+    await fs.writeFile(path.join(f.fixture.root, 'index.html'), '<h1>Main</h1>');
+    await fs.writeFile(path.join(root, 'index.html'), '<h1>Other</h1><script src="app.js"></script>');
+    await fs.writeFile(path.join(root, 'app.js'), 'document.querySelector("h1").textContent="Additional asset loaded"');
+    await fs.writeFile(path.join(root, '.env'), 'secret');
+    await f.call('projects.add_root', { project_id: f.project, root });
+    const open = (id: string, folder?: string, name = 'index.html') =>
+      f.call('task_browsers.open_file', { ...scope, id, root: folder, path: name, initial_snapshot: false });
+    for (const bad of [root + path.sep, f.fixture.root, f.directory])
+      await deny(() => open('incorrect', bad));
+    await deny(() => open('credentials', root, '.env'));
+    await deny(() => open('outside', root, path.join(f.fixture.root, 'index.html')));
+    const main = await open('primary-html');
+    const other = await open('additional-html', root);
+    assert.equal(other.status, 'opened');
+    assert.equal(other.preview.root, root);
+    assert.notEqual(main.tab.local_preview.origin, other.tab.local_preview.origin);
+    const extraPage = f.owner.backend.browsers.live.get(other.tab.browser_id)!.page;
+    await extraPage.getByText('Additional asset loaded').waitFor();
+    assert.equal((await open('again', root)).tab.browser_id, other.tab.browser_id);
+    assert.equal((await open('primary-again')).tab.browser_id, main.tab.browser_id);
+    const grant = f.host.config.grants.find(value => value.id === agent.grant.id)!;
+    const task = f.owner.backend.taskBrowsers;
+    assert.equal(task.canAccess(f.host, grant, other.tab.browser_id), true);
+    const jailed = { ...grant, workspace_jailed: true };
+    assert.equal(task.canAccess(f.host, jailed, main.tab.browser_id), true);
+    assert.equal(task.canAccess(f.host, jailed, other.tab.browser_id), false);
+    const url = other.preview.file_url;
+    await deny(() => task.agentOpen(f.host, jailed, { url, idempotency_key: 'jailed' }));
+    const allowed = await task.agentOpen(f.host, grant, { url, idempotency_key: 'allowed' });
+    assert.equal(allowed.local_preview?.origin, other.tab.local_preview.origin);
+    await f.call('projects.remove_root', { project_id: f.project, root });
+    assert.equal(task.canAccess(f.host, grant, other.tab.browser_id), false);
+    assert.equal((await fetch(other.tab.url)).status, 403);
+    assert.equal((await fetch(main.tab.url)).status, 200);
+    f.assertNoModel();
+  });

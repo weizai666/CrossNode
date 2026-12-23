@@ -29,6 +29,7 @@ import {
 } from '../../p0-host/src/git.ts';
 import { PRIMARY_CHECKOUT_ID } from './checkout-status-cache.ts';
 import {
+  additionalProjectFiles,
   invalidateProjectIndex,
   listProjectDirectory,
   locateProjectFile,
@@ -235,6 +236,14 @@ export async function dispatchProjectProcedure(
     control = new LocalControl(host, (id) =>
       backend.services.managers.get(p.project_id)?.running.get(id)?.output(),
     );
+  const fileTarget = async (root?: string) => {
+    if (root !== undefined) return additionalProjectFiles(host, root);
+    if (!p.workspace_id) return host.files;
+    const ws = backend.workspaces.get(host, p.workspace_id);
+    if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
+      fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
+    return Files.open(ws.code_root);
+  };
   switch (method) {
     case 'browsers.create': {
       const service = backend.services.get(host, p.service_id);
@@ -819,14 +828,7 @@ export async function dispatchProjectProcedure(
     case 'events.list':
       return { events: host.store.localEvents(p.after, p.limit) };
     case 'git.status': {
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
+      const targetFiles = await fileTarget();
       return {
         ...(await gitStatus(targetFiles, undefined, { includeStats: p.include_stats })),
         checkout_id: p.workspace_id ?? PRIMARY_CHECKOUT_ID,
@@ -834,14 +836,7 @@ export async function dispatchProjectProcedure(
       };
     }
     case 'git.diff': {
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
+      const targetFiles = await fileTarget();
       return {
         ...(await gitDiff(targetFiles, p.path, p.staged)),
         checkout_id: p.workspace_id ?? PRIMARY_CHECKOUT_ID,
@@ -886,14 +881,7 @@ export async function dispatchProjectProcedure(
           };
         }
       }
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
+      const targetFiles = await fileTarget();
       const summary = await gitSummary(targetFiles);
       backend.checkoutStatusCache.record(p.project_id, checkoutId, summary);
       return {
@@ -929,14 +917,7 @@ export async function dispatchProjectProcedure(
       };
     }
     case 'git.branches': {
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
+      const targetFiles = await fileTarget();
       return {
         ...(await gitBranches(targetFiles, { limit: p.limit, cursor: p.cursor })),
         checkout_id: p.workspace_id ?? PRIMARY_CHECKOUT_ID,
@@ -944,14 +925,7 @@ export async function dispatchProjectProcedure(
       };
     }
     case 'git.log': {
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
+      const targetFiles = await fileTarget();
       return {
         ...(await gitLog(targetFiles, { ref: p.ref, limit: p.limit, cursor: p.cursor })),
         checkout_id: p.workspace_id ?? PRIMARY_CHECKOUT_ID,
@@ -997,14 +971,8 @@ export async function dispatchProjectProcedure(
       return committed;
     }
     case 'files.preview': {
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
+      const targetFiles = await fileTarget(p.root);
+      if (p.root !== undefined) await targetFiles.resolve(projectRelativePath(targetFiles.root, p.path));
       return { ...(await previewProjectFile(targetFiles, p.path)), root: targetFiles.root, execution_node: host.config.node_id };
     }
     case 'files.write': {
@@ -1027,14 +995,7 @@ export async function dispatchProjectProcedure(
         markRequestRejected(err);
         throw err;
       }
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
+      const targetFiles = await fileTarget(p.root);
       const rel = projectRelativePath(targetFiles.root, p.path);
       const envelope = (await host.invokeLocalOwner(
         {
@@ -1043,7 +1004,7 @@ export async function dispatchProjectProcedure(
           arguments: {
             files: [
               {
-                path: rel,
+                path: p.root === undefined ? rel : path.join(targetFiles.root, rel),
                 expected_hash: p.expected_sha256,
                 content: p.content,
               },
@@ -1085,7 +1046,8 @@ export async function dispatchProjectProcedure(
       const fileEntry = envelope.data?.result?.files?.[0];
       return {
         operation_id: opId,
-        path: fileEntry?.path ?? rel,
+        path: rel,
+        root: targetFiles.root,
         before_sha256: fileEntry?.before_hash ?? p.expected_sha256,
         sha256: fileEntry?.after_hash ?? hash(Buffer.from(p.content, 'utf8')),
         bytes: byteLength,
@@ -1097,50 +1059,24 @@ export async function dispatchProjectProcedure(
       };
     }
     case 'files.list': {
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
+      const targetFiles = await fileTarget(p.root);
       return { ...(await listProjectDirectory(targetFiles, p.path)), execution_node: host.config.node_id };
     }
     case 'files.locate': {
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
-      return locateProjectFile(targetFiles, p.name);
+      const targetFiles = await fileTarget(p.root);
+      return { ...(await locateProjectFile(targetFiles, p.name)), root: targetFiles.root };
     }
     case 'files.locate_batch': {
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
-      return locateProjectFiles(targetFiles, p.names, { limit: p.limit });
+      const targetFiles = await fileTarget(p.root);
+      return { ...(await locateProjectFiles(targetFiles, p.names, { limit: p.limit })), root: targetFiles.root };
     }
     case 'files.external_capabilities':
       return externalCapabilities();
     case 'files.open_external': {
-      const targetFiles = p.workspace_id
-        ? await (async () => {
-            const ws = backend.workspaces.get(host, p.workspace_id);
-            if (ws.status !== 'ready' && ws.status !== 'ready_degraded')
-              fail('STATE_UNKNOWN', 'Workspace creation did not finish.');
-            return Files.open(ws.code_root);
-          })()
-        : host.files;
-      return openProjectFileExternally(targetFiles, p.path, p.action, p.line);
+      const targetFiles = await fileTarget(p.root);
+      if (p.root !== undefined)
+        await targetFiles.resolve(projectRelativePath(targetFiles.root, p.path, true), false, true);
+      return { ...(await openProjectFileExternally(targetFiles, p.path, p.action, p.line)), root: targetFiles.root };
     }
   }
   fail('NOT_FOUND', 'Unsupported procedure.');

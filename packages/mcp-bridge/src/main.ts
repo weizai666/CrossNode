@@ -133,9 +133,9 @@ const descriptions: Record<string, string> = {
   documents_read:
     'Read PDF or DOCX files on the execution node via path (workspace-relative or local absolute) or attached artifact_id. mode:info returns metadata; mode:text returns text/tables with optional pages or query (paginate via next_offset + expected_hash); mode:pages returns up to 3 PDF page images (e.g. pages "1-3" or "5,8").',
   git_status:
-    'Read project-scoped Git status, including uncommitted changes. No hooks or fsmonitor commands are run.',
+    'Read project-scoped Git status, including uncommitted changes. Set path to a registered extra root to select its repository. No hooks or fsmonitor commands are run.',
   git_diff:
-    'Read project-scoped Git diff. External diff and textconv are disabled. Staged and unstaged are queried separately.',
+    'Read project-scoped Git diff. An absolute path in an extra root selects its repository. External diff and textconv are disabled. Staged and unstaged are queried separately.',
   rules_read:
     'Read AGENTS.md and CLAUDE.md from project root to the selected file parent.',
   changes_get: 'Read a file-change operation owned by this session.',
@@ -144,9 +144,9 @@ const descriptions: Record<string, string> = {
   commands_output:
     'Read bounded command output with UTF-16 character cursors; supports live output snapshots and truncation.',
   workspace_info:
-    'Inspect the execution workspace and node (project_name, workspace_root, checkout, permission_mode, and node_command). Tools act on that node, which may differ from the agent runtime. native_permissions only describes Claude delegation (null does not mean Codex/DSH native tools are disabled).',
+    'Inspect the execution workspace and node (project_name, workspace_root, extra_roots, checkout, permission_mode, and node_command). Relative paths use workspace_root. Use absolute paths in registered extra_roots with file tools. Tools act on that node, which may differ from the agent runtime. native_permissions only describes Claude delegation (null does not mean Codex/DSH native tools are disabled).',
   files_list:
-    'List files in the workspace (or non-sensitive absolute paths under ask/auto/full_access). Supports recursive glob pattern (e.g. "**/*.tsx") and include_ignored:true.',
+    'List files in the workspace, including absolute paths in extra_roots (or other non-sensitive absolute paths under ask/auto/full_access). Supports recursive glob pattern (e.g. "**/*.tsx") and include_ignored:true.',
   files_read:
     'Read text files (UTF-8/UTF-16/GB18030) and whole-file hashes concurrently. Pass paths[] (optional shared range) or items:[{path,range?,if_none_match?}] with optional continue_on_error:true. Streams line ranges for files >2 MiB and supports external paths under ask/auto/full_access. Keep whole-file hash for edits.',
   files_stat: sharedToolDescriptions.files_stat,

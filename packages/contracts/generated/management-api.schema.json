@@ -1070,6 +1070,11 @@
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
         },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
         "path": {
           "type": "string",
           "minLength": 1,
@@ -19604,6 +19609,11 @@
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
         },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
         "path": {
           "type": "string",
           "minLength": 1,
@@ -19627,6 +19637,11 @@
         "workspace_id": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
         },
         "path": {
           "type": "string",
@@ -19674,6 +19689,11 @@
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
         },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
         "path": {
           "default": "",
           "type": "string",
@@ -19698,6 +19718,11 @@
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
         },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
         "name": {
           "type": "string",
           "minLength": 1,
@@ -19721,6 +19746,11 @@
         "workspace_id": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
         },
         "names": {
           "minItems": 1,
@@ -19768,6 +19798,11 @@
         "workspace_id": {
           "type": "string",
           "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        },
+        "root": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
         },
         "path": {
           "type": "string",
