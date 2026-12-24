@@ -155,7 +155,11 @@ export function ProjectRootsDialog({
   const action = useAction();
   const picker = useFeature('local_file_picker');
   const [current, setCurrent] = useState<Project>(project);
-  const [addMenu, setAddMenu] = useState<{ anchor: { x: number; y: number }; origin: HTMLButtonElement } | null>(null);
+  const [addMenu, setAddMenu] = useState<{
+    anchor: { x: number; y: number };
+    align: 'start' | 'end';
+    origin: HTMLButtonElement;
+  } | null>(null);
   const [manualOpen, setManualOpen] = useState(false);
   const [manualPath, setManualPath] = useState('');
   const [manualError, setManualError] = useState<string | null>(null);
@@ -387,7 +391,13 @@ export function ProjectRootsDialog({
               return;
             }
             const rect = event.currentTarget.getBoundingClientRect();
-            setAddMenu({ anchor: { x: rect.right, y: rect.bottom + 4 }, origin: event.currentTarget });
+            const toolbarRect = event.currentTarget.closest('.project-roots-toolbar')?.getBoundingClientRect();
+            const alignEnd = !toolbarRect || rect.left - toolbarRect.left >= toolbarRect.right - rect.right;
+            setAddMenu({
+              anchor: { x: alignEnd ? rect.right : rect.left, y: rect.bottom + 4 },
+              align: alignEnd ? 'end' : 'start',
+              origin: event.currentTarget,
+            });
           }}
         >
           <span>{t('添加', 'Add')}</span>
@@ -482,6 +492,7 @@ export function ProjectRootsDialog({
       {addMenu ? (
         <ContextMenu
           anchor={addMenu.anchor}
+          align={addMenu.align}
           label={t('添加仓库或文件夹', 'Add repository or folder')}
           returnFocus={addMenu.origin}
           onClose={() => setAddMenu(null)}

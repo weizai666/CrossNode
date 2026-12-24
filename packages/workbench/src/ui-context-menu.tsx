@@ -38,6 +38,12 @@ export interface ContextMenuHeader {
 
 export interface ContextMenuProps {
   anchor: { x: number; y: number };
+  /**
+   * Horizontal alignment of the menu panel relative to `anchor.x`:
+   * - `'start'` (default): panel left edge aligns to `anchor.x` (flips left if overflowing right edge).
+   * - `'end'`: panel right edge aligns to `anchor.x` (clamps inside viewport if overflowing left edge).
+   */
+  align?: 'start' | 'end';
   label: string;
   groups: readonly (readonly ContextMenuItem[])[];
   returnFocus: HTMLElement | null;
@@ -127,10 +133,39 @@ interface MenuPosition {
   transformOrigin: string;
 }
 
-type Placement = { kind: 'point'; x: number; y: number } | { kind: 'side'; rect: DOMRect };
+type Placement =
+  | { kind: 'point'; x: number; y: number; align?: 'start' | 'end' }
+  | { kind: 'side'; rect: DOMRect };
 
 const MENU_MAX_WIDTH = 320;
 const ITEMS = ':scope > .context-menu-group > [role^="menuitem"]:not(:disabled)';
+
+/**
+ * Modal `<dialog>` elements (`showModal()`) live in the browser top layer above `document.body`
+ * and make everything outside them inert (and visually blurred behind `::backdrop`). Portal menus
+ * opened inside an open `<dialog>` into that `<dialog>` so they stay above its backdrop and interactive.
+ */
+function resolvePortalTarget(returnFocus: HTMLElement | null): HTMLElement | null {
+  if (typeof document === 'undefined') return null;
+  const fromOrigin = returnFocus?.isConnected ? returnFocus.closest('dialog') : null;
+  if (fromOrigin instanceof HTMLDialogElement && fromOrigin.open) return fromOrigin;
+  const active = document.activeElement instanceof Element ? document.activeElement.closest('dialog') : null;
+  if (active instanceof HTMLDialogElement && active.open) {
+    try {
+      if (active.matches(':modal')) return active;
+    } catch {
+      return active;
+    }
+  }
+  try {
+    const modals = document.querySelectorAll('dialog:modal');
+    const topModal = modals[modals.length - 1];
+    if (topModal instanceof HTMLDialogElement && topModal.open) return topModal;
+  } catch {
+    // Environments without :modal selector support fall back to document.body.
+  }
+  return document.body;
+}
 
 function viewportBox() {
   const viewport = window.visualViewport;
@@ -143,10 +178,13 @@ function viewportBox() {
 
 function usePlacement(panel: RefObject<HTMLDivElement | null>, placement: Placement) {
   const box = viewportBox();
+  const align = placement.kind === 'point' ? (placement.align ?? 'start') : 'start';
   const [position, setPosition] = useState<MenuPosition>(() => ({
     left: placement.kind === 'point' ? placement.x : placement.rect.right,
     top: placement.kind === 'point' ? placement.y : placement.rect.top,
-    maxWidth: Math.min(MENU_MAX_WIDTH, box.width), maxHeight: box.height, transformOrigin: 'left top',
+    maxWidth: Math.min(MENU_MAX_WIDTH, box.width),
+    maxHeight: box.height,
+    transformOrigin: align === 'end' ? 'right top' : 'left top',
   }));
   const px = placement.kind === 'point' ? placement.x : placement.rect.left;
   const py = placement.kind === 'point' ? placement.y : placement.rect.top;
@@ -168,8 +206,14 @@ function usePlacement(panel: RefObject<HTMLDivElement | null>, placement: Placem
     } else {
       const x = Number.isFinite(px) ? px : edge.left;
       const y = Number.isFinite(py) ? py : edge.top;
-      left = x; top = y;
-      if (x + width > edge.right) { left = x - width; originX = 'right'; }
+      if (align === 'end') {
+        left = x - width;
+        originX = left < edge.left ? 'left' : 'right';
+      } else {
+        left = x;
+        if (x + width > edge.right) { left = x - width; originX = 'right'; }
+      }
+      top = y;
       if (y + height > edge.bottom) { top = y - height; originY = 'bottom'; }
     }
     left = Math.max(edge.left, Math.min(left, edge.right - width));
@@ -178,7 +222,7 @@ function usePlacement(panel: RefObject<HTMLDivElement | null>, placement: Placem
     setPosition(previous => previous.left === left && previous.top === top && previous.maxWidth === maxWidth
       && previous.maxHeight === edge.height && previous.transformOrigin === transformOrigin
       ? previous : { left, top, maxWidth, maxHeight: edge.height, transformOrigin });
-  }, [panel, kind, px, py, pr]);
+  }, [panel, kind, align, px, py, pr]);
   useLayoutEffect(() => {
     place();
     const element = panel.current;
@@ -274,13 +318,14 @@ function moveFocus(panel: HTMLElement | null, key: string) {
 }
 
 /** A context menu lives above scrolling/clipped lists; it does not select its source row. */
-export function ContextMenu({ anchor, label, groups, returnFocus, onClose, header, footer }: ContextMenuProps) {
+export function ContextMenu({ anchor, align, label, groups, returnFocus, onClose, header, footer }: ContextMenuProps) {
   const layer = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const sub = useRef<HTMLDivElement>(null);
   const closed = useRef(false);
   const callbacks = useRef({ onClose, returnFocus });
   callbacks.current = { onClose, returnFocus };
+  const portalTarget = resolvePortalTarget(returnFocus);
   const [submenu, setSubmenu] = useState<{ item: ContextMenuItem; rect: DOMRect; parent: HTMLButtonElement; focus: boolean } | null>(null);
   // A pending hover action: open a row's submenu, or close the open one.
   const timer = useRef<{ id: number; open: string | null } | null>(null);
@@ -318,8 +363,25 @@ export function ContextMenu({ anchor, label, groups, returnFocus, onClose, heade
 
   useEffect(() => {
     const inside = (target: EventTarget | null) => target instanceof Node && !!layer.current?.contains(target);
-    const outside = (event: PointerEvent | FocusEvent) => {
-      if (!inside(event.target)) dismiss(false);
+    const isToggleTrigger = (target: EventTarget | null) => {
+      const origin = callbacks.current.returnFocus;
+      return !!(
+        origin?.isConnected
+        && target instanceof Node
+        && origin.contains(target)
+        && origin.getAttribute('aria-haspopup') === 'menu'
+        && origin.getAttribute('aria-expanded') === 'true'
+      );
+    };
+    const outsidePointer = (event: PointerEvent) => {
+      if (inside(event.target)) return;
+      if (event.button === 0 && isToggleTrigger(event.target)) return;
+      dismiss(false);
+    };
+    const outsideFocus = (event: FocusEvent) => {
+      if (inside(event.target)) return;
+      if (isToggleTrigger(event.target)) return;
+      dismiss(false);
     };
     // Only a scroll that moves the source closes the menu. A streaming transcript that keeps
     // following its bottom edge scrolls constantly and must not close a sidebar row's menu.
@@ -331,24 +393,32 @@ export function ContextMenu({ anchor, label, groups, returnFocus, onClose, heade
       dismiss(false);
     };
     const hide = () => dismiss(false);
-    document.addEventListener('pointerdown', outside, true);
-    document.addEventListener('focusin', outside, true);
+    const ownerDialog = portalTarget instanceof HTMLDialogElement ? portalTarget : null;
+    const onDialogCancel = (event: Event) => {
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      dismiss(true);
+    };
+    document.addEventListener('pointerdown', outsidePointer, true);
+    document.addEventListener('focusin', outsideFocus, true);
     document.addEventListener('scroll', scroll, true);
+    ownerDialog?.addEventListener('cancel', onDialogCancel, true);
     window.addEventListener('resize', hide);
     window.addEventListener('blur', hide);
     const viewport = window.visualViewport;
     viewport?.addEventListener('resize', hide);
     viewport?.addEventListener('scroll', hide);
     return () => {
-      document.removeEventListener('pointerdown', outside, true);
-      document.removeEventListener('focusin', outside, true);
+      document.removeEventListener('pointerdown', outsidePointer, true);
+      document.removeEventListener('focusin', outsideFocus, true);
       document.removeEventListener('scroll', scroll, true);
+      ownerDialog?.removeEventListener('cancel', onDialogCancel, true);
       window.removeEventListener('resize', hide);
       window.removeEventListener('blur', hide);
       viewport?.removeEventListener('resize', hide);
       viewport?.removeEventListener('scroll', hide);
     };
-  }, [dismiss]);
+  }, [dismiss, portalTarget]);
 
   const openSub = (item: ContextMenuItem, element: HTMLButtonElement, focus: boolean) => {
     clearTimer();
@@ -426,16 +496,18 @@ export function ContextMenu({ anchor, label, groups, returnFocus, onClose, heade
     moveFocus(level === 'root' ? root.current : sub.current, key);
   };
 
+  if (!portalTarget) return null;
+
   return createPortal(
     <div ref={layer} className="context-menu-layer" onClick={event => event.stopPropagation()}
       onContextMenu={event => { event.preventDefault(); event.stopPropagation(); }}>
-      <MenuPanel panelRef={root} placement={{ kind: 'point', x: anchor.x, y: anchor.y }} label={label}
+      <MenuPanel panelRef={root} placement={{ kind: 'point', x: anchor.x, y: anchor.y, align }} label={label}
         groups={groups} header={header} footer={footer} openSubId={submenu?.item.id ?? null}
         onKeyDown={keys('root')} onActivate={activate} onHover={hover(false)} />
       {submenu?.item.submenu ? <MenuPanel key={submenu.item.id} panelRef={sub}
         placement={{ kind: 'side', rect: submenu.rect }} label={submenu.item.label}
         groups={[submenu.item.submenu]} openSubId={null} onKeyDown={keys('sub')} onActivate={activate}
         onHover={hover(true)} onPointerEnter={clearTimer} /> : null}
-    </div>, document.body,
+    </div>, portalTarget,
   );
 }

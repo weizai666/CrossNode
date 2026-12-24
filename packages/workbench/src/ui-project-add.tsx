@@ -106,6 +106,7 @@ export function AddProjectMenuButton({
       {menu ? (
         <ContextMenu
           anchor={menu.anchor}
+          align={iconOnly ? 'start' : 'end'}
           label={text}
           returnFocus={menu.origin}
           onClose={() => setMenu(null)}
