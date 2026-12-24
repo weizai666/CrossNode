@@ -93,7 +93,13 @@ test('OpenProjectDialog and CloneProjectDialog render clone progress, close guar
   const pageErrors: string[] = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
 
-  let cloneMode: 'progress' | 'rejected_parent' | 'rejected_internal' | 'uncertain_internal' | 'old_server_cancel' = 'progress';
+  let cloneMode:
+    | 'progress'
+    | 'rejected_parent'
+    | 'rejected_internal'
+    | 'uncertain_internal'
+    | 'old_server_cancel'
+    | 'cancel_unknown_cleanup' = 'progress';
   let statusPhase: 'connecting' | 'receiving' | 'publishing' = 'connecting';
   let statusSeq = 1;
   let releaseClone: (() => void) | null = null;
@@ -225,6 +231,14 @@ test('OpenProjectDialog and CloneProjectDialog render clone progress, close guar
         await err('CANCELLED', 'Git clone was cancelled.', 'rejected');
         return;
       }
+      if (cloneMode === 'cancel_unknown_cleanup') {
+        await err(
+          'CANCELLED',
+          'Git clone was cancelled. [cleanup] Cleanup could not be confirmed. Check the destination before retrying.',
+          'unknown',
+        );
+        return;
+      }
       await ok({ id: String(req.params.id ?? 'proj-1'), root: 'J:\\ai-projects\\deepwrite', open: true });
       return;
     }
@@ -335,6 +349,30 @@ test('OpenProjectDialog and CloneProjectDialog render clone progress, close guar
   await page.getByRole('button', { name: '取消', exact: true }).click();
   await page.waitForFunction(() => !document.querySelector('.project-clone-progress'));
   assert.equal(cancelCalls.length, 1);
+  // CANCELLED + outcome='rejected': no ErrorNote shown and form is unlocked immediately.
+  assert.equal(await page.locator('.notice[data-tone="bad"]').count(), 0);
+  assert.equal(await page.locator('.notice[data-tone="unknown"]').count(), 0);
+  assert.equal(await page.getByRole('button', { name: '克隆', exact: true }).isDisabled(), false);
+
+  // 5. CANCELLED + outcome='unknown' (cleanup unconfirmed): MUST NOT swallow error or close dialog;
+  //    renders ErrorNote with 结果未确认 + [cleanup] hint and keeps form locked until dismissed.
+  cloneMode = 'cancel_unknown_cleanup';
+  statusPhase = 'connecting';
+  statusSeq = 1;
+  await page.getByRole('button', { name: '克隆', exact: true }).click();
+  await page.locator('.project-clone-progress').waitFor({ state: 'visible' });
+  // Trigger cancel via close-confirm ("中止并关闭") to also verify dialog stays open when outcome='unknown'!
+  await page.getByRole('button', { name: '关闭' }).click();
+  await page.getByRole('button', { name: '中止并关闭' }).click();
+  await page.locator('.notice[data-tone="unknown"]').waitFor({ state: 'visible' });
+  const cancelUnknownText = await page.locator('.notice[data-tone="unknown"]').innerText();
+  assert.match(cancelUnknownText, /结果未确认/);
+  assert.match(cancelUnknownText, /\[cleanup\]/);
+  assert.match(cancelUnknownText, /清理未确认/);
+  assert.equal(await page.evaluate(() => (window as unknown as { __closed: number }).__closed), 0);
+  assert.equal(await page.getByRole('button', { name: '克隆', exact: true }).isDisabled(), true);
+  await page.getByRole('button', { name: '忽略' }).click();
+  assert.equal(await page.getByRole('button', { name: '克隆', exact: true }).isDisabled(), false);
 
   assert.deepEqual(pageErrors, []);
 });

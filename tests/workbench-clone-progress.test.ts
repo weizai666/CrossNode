@@ -344,9 +344,45 @@ test('clone error hints, backend message localization, and INTERNAL_ERROR reject
     /阶段：rename/,
   );
   assert.match(
-    localizeBackendErrorMessage('CLONE_PARENT_NOT_FOUND', 'Parent directory does not exist.'),
+    localizeBackendErrorMessage('CLONE_IO_FAILED', '[rename] Check the local drive and folder availability.'),
+    /阶段：rename/,
+  );
+  assert.match(
+    localizeBackendErrorMessage('CLONE_PARENT_NOT_FOUND', '[parent] Check that the drive is available and choose an existing parent folder.'),
     /父文件夹/,
   );
+
+  // CANCELLED + rejected vs CANCELLED + unknown (including [cleanup] suffix preservation).
+  const cancelledRejected = describeErrorNote({
+    code: 'CANCELLED',
+    message: 'Git clone was cancelled.',
+    uncertain: false,
+  });
+  assert.equal(cancelledRejected.tone, 'bad');
+  assert.equal(cancelledRejected.body, '操作已取消。');
+  assert.equal(cancelledRejected.detailMessage, '已取消 Git 克隆。');
+
+  const cleanupMsg =
+    'Git clone was cancelled. [cleanup] Cleanup could not be confirmed. Check the destination before retrying.';
+  const cancelledUnknown = describeErrorNote({
+    code: 'CANCELLED',
+    message: cleanupMsg,
+    uncertain: true,
+  });
+  assert.equal(cancelledUnknown.tone, 'unknown');
+  assert.equal(cancelledUnknown.title, '结果未确认');
+  assert.match(cancelledUnknown.body ?? '', /清理|目标位置/);
+  assert.match(cancelledUnknown.detailMessage ?? '', /\[cleanup\]/);
+  assert.match(cancelledUnknown.detailMessage ?? '', /清理未确认/);
+
+  // [cleanup] suffix is preserved on other clone error codes too (e.g. CLONE_FAILED).
+  const failedWithCleanup = localizeBackendErrorMessage(
+    'CLONE_FAILED',
+    'Git clone exited with 128. Check the URL, network and local Git credentials. [cleanup] Cleanup could not be confirmed. Check the destination before retrying.',
+  );
+  assert.match(failedWithCleanup, /退出码 128/);
+  assert.match(failedWithCleanup, /\[cleanup\]/);
+  assert.match(failedWithCleanup, /清理未确认/);
 
   // INTERNAL_ERROR with uncertain=false (outcome: rejected): clear non-redundant copy, no "不要盲目重试" contradiction.
   const rejectedInternal = describeErrorNote({
@@ -393,6 +429,16 @@ test('clone error hints, backend message localization, and INTERNAL_ERROR reject
   assert.equal(rejectedEn.title, 'Action incomplete');
   assert.match(rejectedEn.body ?? '', /did not run/i);
   assert.equal(rejectedEn.detailMessage, null);
+
+  const cancelledUnknownEn = describeErrorNote({
+    code: 'CANCELLED',
+    message: cleanupMsg,
+    uncertain: true,
+  });
+  assert.equal(cancelledUnknownEn.tone, 'unknown');
+  assert.equal(cancelledUnknownEn.title, 'Outcome unconfirmed');
+  assert.match(cancelledUnknownEn.body ?? '', /cleanup|destination/i);
+  assert.match(cancelledUnknownEn.detailMessage ?? '', /\[cleanup\] Cleanup could not be confirmed/);
   await setLocale('zh-CN');
 });
 

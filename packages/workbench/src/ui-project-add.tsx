@@ -318,7 +318,9 @@ function useCloneRunner(
           return output;
         } catch (caught) {
           const err = toApiError(caught, null, true);
-          if (err.code === 'CANCELLED') {
+          // Only swallow cancellation when the backend proved clean rollback (`outcome: 'rejected'`).
+          // If cleanup or prior writes are unconfirmed (`err.uncertain`), surface ErrorNote and keep the form locked.
+          if (err.code === 'CANCELLED' && !err.uncertain) {
             cancelled = true;
             return null;
           }

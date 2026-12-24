@@ -295,10 +295,15 @@ export function describeErrorNote(
     ? null
     : error.code === 'INTERNAL_ERROR'
       ? internalErrorHint(uncertain)
-      : (errorHint[error.code] ??
-        (uncertain
-          ? t("尚未确认本次操作的结果。", "The operation outcome has not been confirmed.")
-          : t("本次操作未完成，具体原因见下方。", "The operation did not complete; see the reason below.")));
+      : error.code === 'CANCELLED' && uncertain
+        ? t(
+            "已请求取消操作，但目录清理或磁盘状态尚未确认，请先检查目标位置后再重试。",
+            "Cancellation was requested, but cleanup or local destination state could not be confirmed. Check the destination folder before retrying.",
+          )
+        : (errorHint[error.code] ??
+          (uncertain
+            ? t("尚未确认本次操作的结果。", "The operation outcome has not been confirmed.")
+            : t("本次操作未完成，具体原因见下方。", "The operation did not complete; see the reason below.")));
   const detailMessage = isDefaultInternal
     ? null
     : localizeBackendErrorMessage(error.code, error.message);
@@ -316,6 +321,22 @@ export function describeErrorNote(
 
 /** Translate common backend Git/worktree English messages for Chinese locale while preserving specifics. */
 export function localizeBackendErrorMessage(code: string, message: string): string {
+  if (!message) return message;
+  const cleanupMatch = /\s*\[cleanup\]([\s\S]*)$/i.exec(message);
+  if (cleanupMatch) {
+    const baseMessage = message.slice(0, cleanupMatch.index).trim();
+    const localizedBase = baseMessage ? localizeBackendErrorCore(code, baseMessage) : '';
+    const cleanupTail = cleanupMatch[0].trim();
+    const localizedCleanup = t(
+      "[cleanup] 临时目录清理未确认，请先检查目标位置后再重试。",
+      cleanupTail,
+    );
+    return localizedBase ? `${localizedBase} ${localizedCleanup}` : localizedCleanup;
+  }
+  return localizeBackendErrorCore(code, message);
+}
+
+function localizeBackendErrorCore(code: string, message: string): string {
   if (!message) return message;
   if (/does not have any commits yet/i.test(message)) {
     return t(
@@ -404,9 +425,10 @@ export function localizeBackendErrorMessage(code: string, message: string): stri
     return t("目标或临时目录正被本机其他进程占用，无法完成目录切换。", message);
   }
   if (code === "CLONE_IO_FAILED") {
-    const stageMatch = /(?:stage[:\s]+|during\s+)([a-z0-9_-]+)/i.exec(message);
-    return stageMatch
-      ? t("目标目录文件系统读写失败（阶段：{stage}）。", message, { stage: stageMatch[1] })
+    const stageMatch = /^\[([a-z0-9_-]+)\]|(?:stage[:\s]+|during\s+)([a-z0-9_-]+)/i.exec(message);
+    const stage = stageMatch?.[1] ?? stageMatch?.[2];
+    return stage
+      ? t("目标目录文件系统读写失败（阶段：{stage}）。", message, { stage })
       : t("目标目录文件系统读写失败。", message);
   }
   if (code === "CLONE_FAILED") {
