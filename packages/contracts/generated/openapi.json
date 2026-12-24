@@ -1205,6 +1205,9 @@
                     "$ref": "#/components/schemas/projects.clone"
                   },
                   {
+                    "$ref": "#/components/schemas/projects.clone_status"
+                  },
+                  {
                     "$ref": "#/components/schemas/projects.clone_cancel"
                   },
                   {
@@ -26236,6 +26239,42 @@
           }
         }
       },
+      "projects.clone_status": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "projects.clone_status"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "clone_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              }
+            },
+            "required": [
+              "clone_id"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
       "projects.clone_cancel": {
         "type": "object",
         "required": [
@@ -29913,6 +29952,7 @@
     "projects.add_root",
     "projects.remove_root",
     "projects.clone",
+    "projects.clone_status",
     "projects.clone_cancel",
     "projects.ensure_scratch",
     "projects.open",

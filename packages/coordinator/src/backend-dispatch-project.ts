@@ -79,6 +79,7 @@ export async function dispatchProjectProcedure(
     // original identity and history.
     return dispatchProjectProcedure(backend, 'projects.register', { id, name: NO_FOLDER_NAME, root }, requestId);
   }
+  if (method === 'projects.clone_status') return backend.projectClones.status(p.clone_id);
   if (method === 'projects.clone_cancel') return backend.projectClones.cancel(p.clone_id);
   if (method === 'projects.clone') {
     return backend.projectClones.run(backend, p, (method, params) =>

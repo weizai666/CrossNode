@@ -329,6 +329,7 @@
           "projects.add_root",
           "projects.remove_root",
           "projects.clone",
+          "projects.clone_status",
           "projects.clone_cancel",
           "projects.ensure_scratch",
           "projects.open",
@@ -18266,6 +18267,20 @@
       "required": [
         "url",
         "parent_dir"
+      ],
+      "additionalProperties": false
+    },
+    "projects.clone_status": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "clone_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+        }
+      },
+      "required": [
+        "clone_id"
       ],
       "additionalProperties": false
     },

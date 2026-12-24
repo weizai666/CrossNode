@@ -579,6 +579,7 @@ export const procedures = {
     project_id: id.optional(),
     clone_id: id.optional(),
   }).strict().refine(p => Boolean(p.id) !== Boolean(p.project_id), 'Provide either id or project_id.'),
+  'projects.clone_status': z.object({ clone_id: id }).strict(),
   'projects.clone_cancel': z.object({ clone_id: id }).strict(),
   'projects.ensure_scratch': z.object({}).strict(),
   'projects.open': project,

@@ -2658,6 +2658,7 @@ export class Backend {
         'projects.list',
         'projects.get',
         'projects.clone',
+        'projects.clone_status',
         'projects.clone_cancel',
         'projects.inspect',
         'nodes.list',

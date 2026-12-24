@@ -12,6 +12,8 @@ export { WorkbenchWsClient, WsFallbackError } from './ws.ts';
 export type { WorkbenchWsClientOptions, WsTransportStats } from './ws.ts';
 export type {
   RpcData,
+  ClonePhase,
+  CloneStatusResult,
   ProjectSummary,
   ProjectRoot,
   Session,
@@ -199,6 +201,7 @@ const IDEMPOTENT_READ_EXACT = new Set<Procedure>([
   'teams.events',
   'skills.installs',
   'skills.install_status',
+  'projects.clone_status',
   'character_animations.catalogue',
   'character_media.import_status',
   'character_bindings.resolve',

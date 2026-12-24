@@ -9,6 +9,8 @@ import type { agentControlCapabilities } from '../../agent-host/src/native-contr
 import type { Operation } from '../../p0-host/src/store.ts';
 import type { LocalControl } from '../../p0-host/src/control.ts';
 import type { Sessions } from '../../coordinator/src/sessions.ts';
+import type { CloneStatusResult } from '../../coordinator/src/project-clone-progress.ts';
+export type { ClonePhase, CloneStatusResult } from '../../coordinator/src/project-clone-progress.ts';
 import type { ConversationInterjection } from '../../coordinator/src/conversation-interjections.ts';
 import type { ConversationGoal } from '../../coordinator/src/conversation-goals.ts';
 import type { ConversationCalls, ConversationCallRun, ConversationCallSeatSummary } from '../../coordinator/src/conversation-calls.ts';
@@ -603,6 +605,7 @@ type KnownResults = {
   'projects.add_root': ProjectSummary;
   'projects.remove_root': ProjectSummary;
   'projects.clone': ProjectSummary | { id: string; root: string; open: boolean };
+  'projects.clone_status': CloneStatusResult;
   'projects.clone_cancel': { cancelled: boolean };
   'projects.ensure_scratch': { id: string; root: string; open: boolean };
   'projects.inspect': WorkspaceSnapshot;
