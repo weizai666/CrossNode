@@ -3,7 +3,6 @@ import { createHash, randomUUID } from 'node:crypto';
 import { CrossnodeError, type Grant } from '../../contracts/src/index.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
 import type { Host } from '../../p0-host/src/host.ts';
-import { isWorkspaceJailed } from '../../p0-host/src/workspace-roots.ts';
 import type { Browsers } from './browsers.ts';
 import type { BrowserViewport } from './browser-live.ts';
 import type { Services } from './services.ts';
@@ -11,7 +10,7 @@ import type { BrowserTaskTarget } from './task-browser-contracts.ts';
 import { PUBLIC_WEB_SERVICE_ID } from '../../contracts/src/browser-target.ts';
 import { permissionCanUseNodeCommand } from '../../contracts/src/permissions.ts';
 import { findOwnedLocalPreview } from './local-preview-owner.ts';
-import { projectPreviewPath, ProjectFilePreviews } from './project-file-preview.ts';
+import { ProjectFilePreviews } from './project-file-preview.ts';
 import { additionalProjectFiles, previewProjectFile, projectRelativePath } from './file-preview-read.ts';
 import { BrowserOpenTiming } from './browser-open-timing.ts';
 import { publicBrowserTarget } from './browser-network.ts';
@@ -1429,7 +1428,7 @@ export class TaskBrowsers {
   private allowedLocal(host: Host, grant: Grant, target: BrowserTaskTarget, local: LocalPreview) {
     if (!grant.modes.includes('read') || this.settings(host, target)?.enabled === false) return false;
     const root = this.filePreviews.extraRoot(local.origin);
-    if (root && (isWorkspaceJailed(grant) || !host.config.workspace.extra_roots?.includes(root))) return false;
+    if (root && !host.config.workspace.extra_roots?.includes(root)) return false;
     if (local.authorization === 'owner' || local.authorization === 'project_file') return true;
     if (!local.proof?.isCurrent()) return false;
     return local.profile_id === 'node-command' ? permissionCanUseNodeCommand(grant)
@@ -1563,8 +1562,6 @@ export class TaskBrowsers {
         'SCOPE_DENIED',
         'Browser access is disabled for this task or the target is outside its authorization.',
       );
-    if (projectFile && isWorkspaceJailed(grant))
-      await projectPreviewPath(await this.previewHostForTarget(host, target), args.url!, false);
     if (args.reuse_tab === true && !projectFile) {
       const existingTabs = this.list(host, target).tabs.filter(
         (tab) => tab.active && this.canAccess(host, grant, tab.browser_id),

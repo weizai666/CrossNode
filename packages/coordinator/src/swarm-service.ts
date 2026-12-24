@@ -5021,7 +5021,7 @@ export class SwarmService {
               return [
                 `<swarm_protocol role="worker" name="${member.name}" depth="${member.depth}" spawned_by="${spawner}" workspace="${member.workspace_mode}" swarm_id="${swarm.id}">`,
                 `You are @${member.name} in this Crossnode Swarm. Use Crossnode MCP tools for project work; do NOT invoke native subagent/workflow/swarm tools.`,
-                'Workers are project-jailed (no external directories or task browser). For external information use swarm_post(kind="question", mentions=["coordinator"]) to request a verified, shareable excerpt. Identify the source and fields needed without disclosing secrets: board posts and attachments are visible to all members.',
+                'Workers are project-jailed (assigned workspace and registered project extra_roots only). External directories and the task browser are unavailable. For external information use swarm_post(kind="question", mentions=["coordinator"]) to request a verified, shareable excerpt. Identify the source and fields needed without disclosing secrets: board posts and attachments are visible to all members.',
                 `When you complete your task or hit a blocker, call \`swarm_post\` (kind="result" or "blocker", mentions=["${spawner}"]) with concise evidence so @${spawner} is woken to inspect and accept your work.`,
                 '</swarm_protocol>',
               ].join('\n');

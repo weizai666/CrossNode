@@ -291,6 +291,9 @@ export function assertCodexMultiAgentDisabled(configReadResult: unknown): void {
 
 const DISPATCH_ROLE = 'You are a dispatch-only coordinator. Delegate implementation, investigation, builds, and verification through Crossnode MCP swarm_spawn and swarm_post. Keep turns short, inspect evidence and report decisions to the user. ';
 
+const WORKTREE_WRITE_GUIDANCE =
+  ' Use Crossnode MCP tools for all file edits and commands in the assigned isolated worktree or registered project extra_roots. These extra folders are shared across worktrees.';
+
 export function antigravitySwarmPolicyContext(
   swarm: SwarmRuntimeControls,
   subagentPolicy?: 'off' | 'balanced' | 'aggressive' | null,
@@ -314,9 +317,7 @@ export function antigravitySwarmPolicyContext(
   const unattendedLine = swarm.unattended
     ? ' Unattended Swarm mode is active: never call `ask_question` or wait for interactive user approval; post blockers to `@coordinator` on the Swarm board.'
     : '';
-  const worktreeLine = swarm.worktree_jailed_writes
-    ? ' All file edits and commands must execute via Crossnode MCP tools inside the assigned isolated worktree.'
-    : '';
+  const worktreeLine = swarm.worktree_jailed_writes ? WORKTREE_WRITE_GUIDANCE : '';
   return (
     '\n\n[Crossnode subagent policy]\n' +
     JSON.stringify({
@@ -352,9 +353,7 @@ export function minimaxSwarmPolicyContext(
   const unattendedLine = swarm.unattended
     ? ' Unattended Swarm mode is active: never prompt for interactive user approval or questions; post blockers to `@coordinator` on the Swarm board.'
     : '';
-  const worktreeLine = swarm.worktree_jailed_writes
-    ? ' All file edits and commands must execute via Crossnode MCP tools inside the assigned isolated worktree.'
-    : '';
+  const worktreeLine = swarm.worktree_jailed_writes ? WORKTREE_WRITE_GUIDANCE : '';
   return (
     '\n\n[Crossnode subagent policy]\n' +
     JSON.stringify({
@@ -389,9 +388,7 @@ export function zcodeSwarmPolicyContext(
   const unattendedLine = swarm.unattended
     ? ' Unattended Swarm mode is active: never prompt for interactive user approval or questions; post blockers to `@coordinator` on the Swarm board.'
     : '';
-  const worktreeLine = swarm.worktree_jailed_writes
-    ? ' All file edits and commands must execute via Crossnode MCP tools inside the assigned isolated worktree.'
-    : '';
+  const worktreeLine = swarm.worktree_jailed_writes ? WORKTREE_WRITE_GUIDANCE : '';
   return (
     '\n\n[Crossnode subagent policy]\n' +
     JSON.stringify({
@@ -426,9 +423,7 @@ export function grokSwarmPolicyContext(
   const unattendedLine = swarm.unattended
     ? ' Unattended Swarm mode is active: never prompt for interactive user approval or questions; post blockers to `@coordinator` on the Swarm board.'
     : '';
-  const worktreeLine = swarm.worktree_jailed_writes
-    ? ' All file edits and commands must execute via Crossnode MCP tools inside the assigned isolated worktree.'
-    : '';
+  const worktreeLine = swarm.worktree_jailed_writes ? WORKTREE_WRITE_GUIDANCE : '';
   return (
     '\n\n[Crossnode subagent policy]\n' +
     JSON.stringify({
@@ -463,9 +458,7 @@ export function piSwarmPolicyContext(
   const unattendedLine = swarm.unattended
     ? ' Unattended Swarm mode is active: never prompt for interactive user approval or questions; post blockers to `@coordinator` on the Swarm board.'
     : '';
-  const worktreeLine = swarm.worktree_jailed_writes
-    ? ' All file edits and commands must execute via Crossnode MCP tools inside the assigned isolated worktree.'
-    : '';
+  const worktreeLine = swarm.worktree_jailed_writes ? WORKTREE_WRITE_GUIDANCE : '';
   return (
     '\n\n[Crossnode subagent policy]\n' +
     JSON.stringify({

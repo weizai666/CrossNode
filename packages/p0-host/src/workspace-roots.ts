@@ -52,8 +52,7 @@ export function isWorkspaceJailed(grant: Grant): boolean {
 
 /** A folder may have been replaced by a junction since the project was opened.
  * Omit unavailable folders from new launches, keeping them removable in settings. */
-export function projectExtraRoots(config: HostConfig, grant: Grant): string[] {
-  if (isWorkspaceJailed(grant)) return [];
+export function projectExtraRoots(config: HostConfig, _grant?: Grant): string[] {
   return (config.workspace.extra_roots ?? []).filter((root) => {
     try {
       return lstatSync(root).isDirectory() && path.relative(root, realpathSync.native(root)) === '';

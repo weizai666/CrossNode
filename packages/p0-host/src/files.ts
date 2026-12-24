@@ -2526,11 +2526,17 @@ export class Files {
     options: { overwrite?: boolean } = {},
   ): Promise<{
     path: string;
+    root?: string;
     bytes: number;
     sha256: string;
     created: boolean;
     overwritten: boolean;
   }> {
+    const routed = await this.route(input);
+    if (routed.root) {
+      const saved = await routed.files.writeBinary(routed.path, bytes, options);
+      return { ...saved, path: path.join(routed.root, saved.path), root: routed.root };
+    }
     const mutPathOptions = this.mutationPathOptions();
     let rel: string;
     if (path.isAbsolute(input)) {

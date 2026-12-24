@@ -105,6 +105,7 @@
 
 | 现象 | 原写法 | 修复 | 来源 |
 |---|---|---|---|
+| Swarm worker（`workspace_jailed: true`）无法发现或读写项目已登记附加文件夹（`extra_roots`），报 `SCOPE_DENIED`（2026-12-24） | `packages/p0-host/src/workspace-roots.ts`、`host.ts`、`files.ts`、`node-command.ts` 与 `packages/coordinator/src/task-browsers.ts` 把 `isWorkspaceJailed(grant)` 一律当作禁止附加根目录，清空 `extra_roots` 并拒绝 `cwd`/写入/预览 | 将 `workspace_jailed` 边界收敛为“项目内隔离（主目录/worktree + 已登记未缺失的项目 `extra_roots`）”：jailed grant 继承项目 `extra_roots`、`workspace_info` 展示目录与缺失状态、文件/编辑/`artifacts_save`/命令 `cwd`/本地文件预览统一按项目内路径放行；保留防线：`execution_scope` 维持 `project`，继续硬拒项目外任意路径、宿主级 `sandbox_writable_paths`、`.env`/`.git/config` 敏感路径、符号链接逃逸、缺失或被替换根目录及 `read_only` 写/执行 | `tests/project-roots.test.ts`、`tests/extra-root-tools.test.ts`、`tests/browser-local-preview-api.test.ts`、`tests/swarm-host-mcp-guards.test.ts`、`tests/swarm-extra-roots.test.ts`、`docs/PROJECT_ROOTS_NATIVE_COVERAGE.md` |
 | 运行中禁用项目 Skill 导致 MiniMax 整轮被停（2026-12-14） | `revokeInvalidExtensions`、运行检查和工具调用把整份快照失效当作执行权限丢失 | 只拒绝撤下的资源，下一轮刷新。继续验证快照完整性和拒绝规则，撤销已选 MCP 权限仍停止受影响轮次 | [扩展后端 §9](../EXTENSION_BACKEND.md)、`tests/extension-turn-fixes.test.ts` |
 | 已选 ask/auto/full_access，每次操作仍要点批准 | 人工审批，外加 `full_access_confirmed` | 在授权范围内直接执行（PM-1） | `docs/EXECUTION_APPROVAL_REMOVAL_20261113.md` |
 | 完全访问的团队执行命令时仍产生审批 | `narrowTeamScope` 把 full_access 降成 auto | 保留原审批模式，并清理历史错误授权（PM-5、PM-8） | `docs/TEAM_PERMISSION_EXECUTION.md` |
@@ -118,7 +119,7 @@
    - 已有的测试都带了 `Read` 动词，没覆盖到这种情况。
    - 建议：identifier 看起来像路径时（含 `/`、`\`，或以 `.` 开头），跳过分隔段正则；或者只信任结构化的 `kind` 和工具名字段。
 2. **重定向别名偏短。** `native-tool-redirects.ts` 里有 `task`、`search`、`patch` 这样的短别名。如果某个 provider 的真实工具恰好叫这个名字，就会被重定向。目前只是从别名表推断出来的，没有实测。新增别名时先查各家的工具清单。
-3. **Swarm worker 的 `workspace_jailed`。** 所有 worker 都硬拒工作区外的绝对路径读写，也就读不到系统文档和依赖源码这类参考资料。是否需要“只读白名单”或“经协调者转取”，属于产品决策。（状态：待决策）
+3. **Swarm worker 的 `workspace_jailed`。**（2026-12-24 边界已澄清，项目外参考路径部分仍待决策）项目内已登记且未缺失的附加文件夹（`extra_roots`）现已纳入 `workspace_jailed` 的项目边界，Swarm worker 可按当前授权读写和执行（但仍不继承宿主级 `sandbox_writable_paths`）；项目 `[workspace_root, ...extra_roots]` 之外的任意绝对路径（如系统文档和外部依赖源码）仍保持硬拒，需经协调者核验转取。是否针对项目外参考路径提供“只读白名单”，仍属于产品决策。（状态：项目内 `extra_roots` 已修复；项目外只读白名单待决策）
 
 ## 6. 测试要求
 

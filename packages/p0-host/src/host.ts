@@ -367,9 +367,7 @@ export class Host {
   }
   private async toolContext(grant: Grant, checkoutId?: string): Promise<CheckoutExecutionContext> {
     const ctx = await this.checkouts.resolveContext(grant, checkoutId);
-    return isWorkspaceJailed(grant)
-      ? ctx
-      : { ...ctx, files: ctx.files.withExtraRoots(this.config.workspace.extra_roots) };
+    return { ...ctx, files: ctx.files.withExtraRoots(this.config.workspace.extra_roots) };
   }
   private grantWithBoundCheckoutLease(grant: Grant): Grant {
     const leaseEpoch = this.sessionCheckoutLeaseEpochs.get(grant.id);
@@ -721,6 +719,7 @@ export class Host {
   ) {
     const effect = commandEffect(profile.executable, profile.args);
     const jailed = isWorkspaceJailed(ctx.grant);
+    const extraRoots = projectExtraRoots(this.config, ctx.grant);
     const sandboxMode = sandboxModeForGrant(
       ctx.grant.permission_mode,
       this.config.sandbox_mode,
@@ -744,10 +743,9 @@ export class Host {
         mode: sandboxMode,
         workspaceRoot: ctx.root,
         stateDir: this.config.state_dir,
-        extraWritableRoots: jailed ? undefined : [
-          ...(this.config.sandbox_writable_paths ?? []),
-          ...projectExtraRoots(this.config, ctx.grant),
-        ],
+        extraWritableRoots: jailed
+          ? (extraRoots.length ? extraRoots : undefined)
+          : [...(this.config.sandbox_writable_paths ?? []), ...extraRoots],
       },
       extraEnv,
     );
@@ -1700,6 +1698,7 @@ export class Host {
               mime_type: loaded.info.mime_type ?? 'application/octet-stream',
               kind: loaded.info.kind ?? 'file',
               path: saved.path,
+              ...(saved.root ? { root: saved.root, external: false } : {}),
               bytes: saved.bytes,
               sha256: loaded.info.hash,
               created: saved.created,
@@ -1780,7 +1779,7 @@ export class Host {
           },
           project_name: this.resolvedProjectName(),
           workspace_root: ctx.root,
-          extra_roots: isWorkspaceJailed(grant) ? [] : (this.config.workspace.extra_roots ?? [])
+          extra_roots: (this.config.workspace.extra_roots ?? [])
             .map((root) => ({ path: root, missing: missingWorkspaceRoot(root) })),
           ...(ctx.kind !== 'primary' ? { primary_workspace_root: this.config.workspace.root } : {}),
           ...(ctx.subproject_prefix

@@ -284,13 +284,12 @@ export async function resolveNodeCommand(
   if (!path.isAbsolute(cwd)) fail('INVALID_REQUEST','The working directory must be an absolute path on the execution node.');
   if (args.executable.includes('\0') || cwd.includes('\0') || args.args.some(value=>value.includes('\0')))
     fail('INVALID_REQUEST','Executable, directory and arguments cannot contain NUL.');
-  if (files?.extraRoot(cwd)) cwd = await files.resolve(cwd, false, true);
-  let realProjectRoot: string | undefined;
-  if (workspaceJailed) {
-    realProjectRoot = await fs.realpath(projectRoot);
-    if (args.cwd !== undefined && !pathInside(projectRoot, cwd) && !pathInside(realProjectRoot, cwd)) {
-      fail('SCOPE_DENIED', 'Command working directory must stay within the assigned workspace.');
-    }
+  const matchedExtraRoot = files?.extraRoot(cwd);
+  if (matchedExtraRoot && files) cwd = await files.resolve(cwd, false, true);
+  const allowedRoot = matchedExtraRoot ?? projectRoot;
+  const realAllowedRoot = workspaceJailed ? await fs.realpath(allowedRoot) : undefined;
+  if (realAllowedRoot && args.cwd !== undefined && !pathInside(allowedRoot, cwd) && !pathInside(realAllowedRoot, cwd)) {
+    fail('SCOPE_DENIED', 'Command working directory must stay within the assigned workspace.');
   }
   let cwdInfo;
   try { cwdInfo = await fs.stat(cwd); }
@@ -300,9 +299,9 @@ export async function resolveNodeCommand(
     throw error;
   }
   if (!cwdInfo.isDirectory()) fail('INVALID_REQUEST','The working directory must be an existing directory on the execution node.');
-  if (workspaceJailed) {
+  if (realAllowedRoot) {
     const realCwd = await fs.realpath(cwd);
-    if (!pathInside(realProjectRoot!, realCwd)) {
+    if (!pathInside(realAllowedRoot, realCwd)) {
       fail('SCOPE_DENIED', 'Command working directory must stay within the assigned workspace.');
     }
     cwd = realCwd;

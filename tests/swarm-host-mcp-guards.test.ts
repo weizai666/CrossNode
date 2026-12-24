@@ -12,6 +12,7 @@ import {
 } from '../packages/contracts/src/tool-scope.ts';
 import { sandboxModeForGrant } from '../packages/p0-host/src/sandbox.ts';
 import { resolveNodeCommand } from '../packages/p0-host/src/node-command.ts';
+import { Files } from '../packages/p0-host/src/files.ts';
 import {
   CLAUDE_SWARM_COORDINATOR_DISALLOWED_TOOLS,
   CLAUDE_SWARM_DISALLOWED_TOOLS,
@@ -97,16 +98,28 @@ test('Depth-scoped Swarm tool filtering & legacy ToolScope backward compatibilit
   );
 });
 
-test('Host workspace_jailed forces workspace_sandbox and blocks outside-workspace cwd', async (t) => {
+test('Host workspace_jailed defaults to workspace_sandbox, honors explicit host_contained, allows registered extra_roots and blocks outside/symlink cwd', async (t) => {
   assert.equal(sandboxModeForGrant('full_access', undefined, false), 'host_contained');
   assert.equal(sandboxModeForGrant('full_access', undefined, true), 'workspace_sandbox');
+  assert.equal(sandboxModeForGrant('full_access', 'host_contained', true), 'host_contained');
+  assert.equal(sandboxModeForGrant('auto', 'host_contained', true), 'host_contained');
 
   const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-swarm-jail-'));
   t.after(() => fs.rm(tmpBase, { recursive: true, force: true }));
-  const projectRoot = path.join(tmpBase, 'project');
-  const outsideDir = path.join(tmpBase, 'outside');
+  const realBase = await fs.realpath(tmpBase);
+  const projectRoot = path.join(realBase, 'project');
+  const extraRoot = path.join(realBase, 'extra-root');
+  const extraSubdir = path.join(extraRoot, 'packages', 'app');
+  const outsideDir = path.join(realBase, 'outside');
+  const unregisteredDir = path.join(realBase, 'unregistered');
   await fs.mkdir(projectRoot, { recursive: true });
+  await fs.mkdir(extraSubdir, { recursive: true });
   await fs.mkdir(outsideDir, { recursive: true });
+  await fs.mkdir(unregisteredDir, { recursive: true });
+  const escapeLink = path.join(extraRoot, 'escape-link');
+  await fs.symlink(outsideDir, escapeLink, process.platform === 'win32' ? 'junction' : 'dir');
+  const replacedExtra = path.join(realBase, 'replaced-extra');
+  await fs.symlink(outsideDir, replacedExtra, process.platform === 'win32' ? 'junction' : 'dir');
 
   // Inside workspace works
   const ok = await resolveNodeCommand(
@@ -125,6 +138,62 @@ test('Host workspace_jailed forces workspace_sandbox and blocks outside-workspac
         true,
       ),
     (error: { code?: string }) => error.code === 'SCOPE_DENIED',
+  );
+
+  // Registered extra_root and its subdirectories are allowed when workspaceJailed=true
+  const files = (await Files.open(projectRoot)).withExtraRoots([extraRoot]);
+  const okExtra = await resolveNodeCommand(
+    { idempotency_key: 'cmd_ok_extra', executable: process.execPath, args: ['-v'], cwd: extraRoot },
+    projectRoot,
+    true,
+    files,
+  );
+  assert.equal(path.resolve(okExtra.cwd), path.resolve(extraRoot));
+
+  const okSubdir = await resolveNodeCommand(
+    { idempotency_key: 'cmd_ok_sub', executable: process.execPath, args: ['-v'], cwd: extraSubdir },
+    projectRoot,
+    true,
+    files,
+  );
+  assert.equal(path.resolve(okSubdir.cwd), path.resolve(extraSubdir));
+
+  // Unregistered external directory stays rejected with SCOPE_DENIED even when extra_roots are configured
+  for (const deniedDir of [outsideDir, unregisteredDir]) {
+    await assert.rejects(
+      () =>
+        resolveNodeCommand(
+          { idempotency_key: 'cmd_bad_ext', executable: process.execPath, args: ['-v'], cwd: deniedDir },
+          projectRoot,
+          true,
+          files,
+        ),
+      (error: { code?: string }) => error.code === 'SCOPE_DENIED',
+    );
+  }
+
+  // Symlink escape inside extra_root and symlink-replaced extra_root fail closed
+  await assert.rejects(
+    () =>
+      resolveNodeCommand(
+        { idempotency_key: 'cmd_bad_link', executable: process.execPath, args: ['-v'], cwd: escapeLink },
+        projectRoot,
+        true,
+        files,
+      ),
+    (error: { code?: string }) => error.code === 'PATH_UNSUPPORTED' || error.code === 'SCOPE_DENIED',
+  );
+
+  const filesWithReplaced = (await Files.open(projectRoot)).withExtraRoots([replacedExtra]);
+  await assert.rejects(
+    () =>
+      resolveNodeCommand(
+        { idempotency_key: 'cmd_bad_replaced', executable: process.execPath, args: ['-v'], cwd: replacedExtra },
+        projectRoot,
+        true,
+        filesWithReplaced,
+      ),
+    (error: { code?: string }) => error.code === 'PATH_UNSUPPORTED' || error.code === 'SCOPE_DENIED',
   );
 });
 

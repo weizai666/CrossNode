@@ -81,6 +81,31 @@ const change = (name: string, content = 'updated') => ({
 const apply = (filename: string) => ({ idempotency_key: randomUUID(), files: [change(filename)] });
 const restore = (operation_id: string) => ({ idempotency_key: randomUUID(), operation_id });
 
+function testPdf(text: string) {
+  const stream = 'BT /F1 14 Tf 30 160 Td (' + text.replace(/[()\\]/g, '\\$&') + ') Tj ET';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 320 200] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,
+  ];
+  let body = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const [i, object] of objects.entries()) {
+    offsets.push(Buffer.byteLength(body));
+    body += `${i + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xref = Buffer.byteLength(body);
+  body += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) body += String(offset).padStart(10, '0') + ' 00000 n \n';
+  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(body);
+}
+
+const normalizePath = (value: string) =>
+  process.platform === 'win32' ? path.resolve(value).toLowerCase() : path.resolve(value);
+
 test('read-only tools preserve relative primary paths and isolate each additional folder', async (t) => {
   const { call, extra, second, outside, file } = await setup(t, 'read_only');
   assert.deepEqual(
@@ -302,51 +327,316 @@ test('an auto command can work in a registered folder and cannot follow a link t
   await assert.rejects(fs.stat(path.join(outside, 'marker.txt')), { code: 'ENOENT' });
 });
 
-test('jailed grants cannot discover, read, modify or execute in another root even with full access', async (t) => {
-  const { call, host, extra, file } = await setup(t, 'full_access');
-  const cmd = () => ({
+test('jailed grants inherit registered extra roots while blocking outside paths, sensitive files, symlinks and host writable paths', async (t) => {
+  const { call, rpc, host, directory, extra, second, outside, file } = await setup(t, 'full_access');
+  const hostWritable = path.join(directory, 'host-writable');
+  await fs.mkdir(hostWritable);
+  host.config.sandbox_writable_paths = [hostWritable];
+
+  const git = (...args: string[]) =>
+    promisify(execFile)('git', ['-C', extra, ...args], { windowsHide: true });
+  await git('init', '-q');
+  await git('add', 'same.txt');
+  await git(
+    '-c',
+    'user.email=test@example.invalid',
+    '-c',
+    'user.name=project',
+    'commit',
+    '-qm',
+    'base',
+  );
+  await fs.writeFile(file, 'marker modified in jailed extra\n');
+
+  const nestedDir = path.join(extra, 'nested');
+  await fs.mkdir(nestedDir);
+  await fs.writeFile(path.join(extra, 'AGENTS.md'), 'extra jailed rules');
+  const extraPdf = path.join(extra, 'spec.pdf');
+  const outsidePdf = path.join(outside, 'outside.pdf');
+  await fs.writeFile(extraPdf, testPdf('Jailed extra PDF marker'));
+  await fs.writeFile(outsidePdf, testPdf('Outside PDF marker'));
+  const extraPng = path.join(extra, 'diagram.png');
+  const outsidePng = path.join(outside, 'outside.png');
+  await fs.writeFile(extraPng, testPng());
+  await fs.writeFile(outsidePng, testPng());
+  const extraEnv = path.join(extra, '.env');
+  await fs.writeFile(extraEnv, 'SECRET=1\n');
+  const escapeLink = path.join(extra, 'escape-outside');
+  await fs.symlink(outside, escapeLink, process.platform === 'win32' ? 'junction' : 'dir');
+  const rootLink = path.join(extra, 'link-primary');
+  await fs.symlink(host.files.root, rootLink, process.platform === 'win32' ? 'junction' : 'dir');
+
+  const artifactBytes = Buffer.from('jailed-extra-artifact-payload', 'utf8');
+  const artifact = await rpc('artifacts.import_file', {
+    name: 'payload.bin',
+    mime_type: 'application/octet-stream',
+    data_base64: artifactBytes.toString('base64'),
+  });
+  host.config.grants[0].artifact_ids = [artifact.id];
+  host.config.grants[0].workspace_jailed = true;
+
+  const cmd = (cwd: string) => ({
     executable: process.execPath,
     args: ['-e', 'console.log(process.cwd())'],
-    cwd: extra,
+    cwd,
     wait_ms: 10000,
     idempotency_key: randomUUID(),
   });
-  const result = await call('commands_exec', cmd());
-  assert.equal(result.status, 'succeeded');
-  assert.equal((await call('commands_output', { operation_id: result.id })).stdout.trim(), extra);
-  const link = path.join(extra, 'outside');
-  await fs.symlink(host.files.root, link, process.platform === 'win32' ? 'junction' : 'dir');
-  await assert.rejects(call('commands_exec', { ...cmd(), cwd: link }), {
-    code: 'PATH_UNSUPPORTED',
-  });
-  const created = await call('changes_apply', apply(path.join(extra, 'new.txt')));
-  assert.equal(created.status, 'succeeded');
-  host.config.grants[0].workspace_jailed = true;
-  assert.deepEqual((await call('workspace_info')).extra_roots, []);
+
+  // 1. Allow group: registered extra_roots are visible and usable across all tools with execution_scope='project'.
+  const info = await call('workspace_info');
+  assert.equal(info.execution_scope, 'project');
+  assert.deepEqual(info.extra_roots, [
+    { path: extra, missing: false },
+    { path: second, missing: false },
+  ]);
+
   assert.equal(
     (await call('files_read', { paths: ['same.txt'] })).files[0].content,
     'marker project',
   );
+  const readExtra = (await call('files_read', { paths: [file] })).files[0];
+  assert.equal(readExtra.external, false);
+  assert.match(readExtra.content, /marker modified in jailed extra/);
+
+  const listing = await call('files_list', { path: extra });
+  assert.equal(listing.external, false);
+  assert.ok(listing.entries.some((entry: any) => entry.path === file));
+
+  const search = await call('files_search', { path: extra, query: 'marker' });
+  assert.equal(search.external, false);
+  assert.ok(search.matches.some((entry: any) => entry.path === file));
+
+  const stat = (await call('files_stat', { paths: [file] })).entries[0];
+  assert.equal(stat.external, false);
+  assert.equal(stat.hash, readExtra.hash);
+
+  const rules = await call('rules_read', { path: file });
+  assert.equal(rules.root, extra);
+  assert.equal(rules.external, false);
+  assert.deepEqual(
+    rules.rules.map((entry: any) => entry.content),
+    ['extra jailed rules'],
+  );
+
+  const doc = await call('documents_read', { path: extraPdf, pages: '1' });
+  assert.equal(doc.root, extra);
+  assert.equal(doc.external, false);
+  assert.match(doc.content, /Jailed extra PDF marker/);
+
+  const img = (await call('images_read', { paths: [extraPng] })).frames[0];
+  assert.equal(img.source_path, extraPng);
+  assert.equal(img.external, false);
+
+  const status = await call('git_status', { path: extra });
+  assert.equal(status.root, extra);
+  assert.equal(status.external, false);
+  assert.match(status.text, /same\.txt/);
+
+  const diff = await call('git_diff', { path: file, staged: false });
+  assert.equal(diff.root, extra);
+  assert.equal(diff.external, false);
+  assert.match(diff.text, /marker modified in jailed extra/);
+
+  const createdPath = path.join(extra, 'jailed-new.txt');
+  const preview = await call('changes_preview', { files: [change(createdPath)] });
+  assert.equal(preview.files[0].external, false);
+  assert.equal(preview.files[0].root, extra);
+
+  const created = await call('changes_apply', apply(createdPath));
+  assert.equal(created.status, 'succeeded');
+  assert.equal(created.result.files[0].external, false);
+  assert.equal(await fs.readFile(createdPath, 'utf8'), 'updated');
+
+  const undone = await call('changes_restore', restore(created.id));
+  assert.equal(undone.status, 'succeeded');
+  await assert.rejects(fs.stat(createdPath), { code: 'ENOENT' });
+
+  const savedExtra = path.join(extra, 'saved', 'payload.bin');
+  const savedArtifact = await call('artifacts_save', {
+    artifact_id: artifact.id,
+    path: savedExtra,
+    idempotency_key: randomUUID(),
+  });
+  assert.equal(savedArtifact.status, 'succeeded', JSON.stringify(savedArtifact.result));
+  assert.equal(savedArtifact.result.path, savedExtra);
+  assert.equal(savedArtifact.result.root, extra);
+  assert.equal(savedArtifact.result.external, false);
+  assert.deepEqual(await fs.readFile(savedExtra), artifactBytes);
+
+  const duplicateArtifact = await call('artifacts_save', {
+    artifact_id: artifact.id,
+    path: savedExtra,
+    overwrite: false,
+    idempotency_key: randomUUID(),
+  });
+  assert.equal(duplicateArtifact.result.error.code, 'VERSION_CONFLICT');
+
+  const rootDirArtifact = await call('artifacts_save', {
+    artifact_id: artifact.id,
+    path: extra,
+    idempotency_key: randomUUID(),
+  });
+  assert.equal(rootDirArtifact.result.error.code, 'SCOPE_DENIED');
+
+  const inExtra = await call('commands_exec', cmd(extra));
+  assert.equal(inExtra.status, 'succeeded', JSON.stringify(inExtra.result));
+  assert.equal(
+    normalizePath((await call('commands_output', { operation_id: inExtra.id })).stdout.trim()),
+    normalizePath(extra),
+  );
+  assert.equal(inExtra.result.sandbox_mode, 'workspace_sandbox');
+  const writableRoots = (inExtra.result.sandbox_writable_roots as string[]).map(normalizePath);
+  assert.ok(writableRoots.includes(normalizePath(extra)));
+  assert.ok(writableRoots.includes(normalizePath(second)));
+  assert.ok(!writableRoots.includes(normalizePath(hostWritable)));
+
+  const inNested = await call('commands_exec', cmd(nestedDir));
+  assert.equal(inNested.status, 'succeeded', JSON.stringify(inNested.result));
+  assert.equal(
+    normalizePath((await call('commands_output', { operation_id: inNested.id })).stdout.trim()),
+    normalizePath(nestedDir),
+  );
+
+  // 2. Deny group: outside paths, host-level sandbox_writable_paths, sensitive files and symlink escapes stay blocked.
+  const outsideFile = path.join(outside, 'same.txt');
   for (const [tool, args] of [
-    ['files_list', { path: extra }],
-    ['files_search', { path: extra, query: 'marker' }],
-    ['files_read', { paths: [file] }],
-    ['rules_read', { path: file }],
-    ['documents_read', { path: file }],
-    ['images_read', { paths: [file] }],
-    ['git_diff', { path: extra }],
-    ['git_status', { path: extra }],
-    ['commands_exec', cmd()],
-    ['changes_restore', restore(created.id)],
-    ['changes_preview', { files: [change(file)] }],
+    ['files_list', { path: outside }],
+    ['files_search', { path: outside, query: 'marker' }],
+    ['files_read', { paths: [outsideFile] }],
+    ['rules_read', { path: outsideFile }],
+    ['documents_read', { path: outsidePdf }],
+    ['images_read', { paths: [outsidePng] }],
+    ['git_status', { path: outside }],
+    ['git_diff', { path: outsideFile }],
+    ['changes_preview', { files: [change(path.join(outside, 'denied.txt'))] }],
+    ['commands_exec', cmd(outside)],
+    ['commands_exec', cmd(hostWritable)],
   ] as const)
     await assert.rejects(call(tool, args), { code: 'SCOPE_DENIED' });
-  assert.equal((await call('files_stat', { paths: [file] })).entries[0].error.code, 'SCOPE_DENIED');
+
   assert.equal(
-    (await call('changes_apply', apply(path.join(extra, 'denied.txt')))).result.error.code,
+    (await call('files_stat', { paths: [outsideFile] })).entries[0].error.code,
     'SCOPE_DENIED',
   );
-  await assert.rejects(fs.stat(path.join(extra, 'denied.txt')), { code: 'ENOENT' });
+  assert.equal(
+    (await call('changes_apply', apply(path.join(outside, 'denied.txt')))).result.error.code,
+    'SCOPE_DENIED',
+  );
+  await assert.rejects(fs.stat(path.join(outside, 'denied.txt')), { code: 'ENOENT' });
+
+  const deniedArtifactPath = path.join(outside, 'blocked.bin');
+  const deniedArtifact = await call('artifacts_save', {
+    artifact_id: artifact.id,
+    path: deniedArtifactPath,
+    idempotency_key: randomUUID(),
+  });
+  assert.equal(deniedArtifact.status, 'failed');
+  assert.equal(deniedArtifact.result.error.code, 'SCOPE_DENIED');
+  await assert.rejects(fs.stat(deniedArtifactPath), { code: 'ENOENT' });
+
+  // Sensitive paths inside extra root stay blocked for jailed grants too.
+  for (const [tool, args] of [
+    ['files_read', { paths: [extraEnv] }],
+    ['changes_preview', { files: [change(extraEnv)] }],
+    ['files_read', { paths: [path.join(extra, '.git', 'config')] }],
+    ['git_diff', { path: path.join(extra, '.git', 'config') }],
+  ] as const)
+    await assert.rejects(call(tool, args), { code: 'SCOPE_DENIED' });
+  const envArtifact = await call('artifacts_save', {
+    artifact_id: artifact.id,
+    path: extraEnv,
+    overwrite: true,
+    idempotency_key: randomUUID(),
+  });
+  assert.equal(envArtifact.status, 'failed');
+  assert.equal(envArtifact.result.error.code, 'SCOPE_DENIED');
+
+  // Symlink escapes inside extra root stay blocked for file reads and command cwd.
+  await assert.rejects(call('files_read', { paths: [path.join(escapeLink, 'same.txt')] }), {
+    code: 'PATH_UNSUPPORTED',
+  });
+  await assert.rejects(call('commands_exec', cmd(escapeLink)), { code: 'PATH_UNSUPPORTED' });
+  await assert.rejects(call('commands_exec', cmd(rootLink)), { code: 'PATH_UNSUPPORTED' });
+
+  // 3. Detaching an extra root immediately revokes jailed access and cross-root restore.
+  const keepForDetach = await call('changes_apply', apply(path.join(extra, 'before-detach.txt')));
+  assert.equal(keepForDetach.status, 'succeeded');
+  host.config.workspace.extra_roots = [second];
+  assert.deepEqual((await call('workspace_info')).extra_roots, [{ path: second, missing: false }]);
+  for (const [tool, args] of [
+    ['files_list', { path: extra }],
+    ['files_read', { paths: [file] }],
+    ['commands_exec', cmd(extra)],
+    ['changes_restore', restore(keepForDetach.id)],
+  ] as const)
+    await assert.rejects(call(tool, args), { code: 'SCOPE_DENIED' });
+  assert.equal(
+    (await call('changes_apply', apply(path.join(extra, 'after-detach.txt')))).result.error.code,
+    'SCOPE_DENIED',
+  );
+  const detachedArtifact = await call('artifacts_save', {
+    artifact_id: artifact.id,
+    path: path.join(extra, 'after-detach.bin'),
+    idempotency_key: randomUUID(),
+  });
+  assert.equal(detachedArtifact.status, 'failed');
+  assert.equal(detachedArtifact.result.error.code, 'SCOPE_DENIED');
+  assert.equal((await call('files_list', { path: second })).external, false);
+});
+
+test('read-only jailed grants can read registered extra roots while blocking writes, commands and outside paths', async (t) => {
+  const { call, rpc, host, extra, second, outside, file } = await setup(t, 'read_only');
+  const artifact = await rpc('artifacts.import_file', {
+    name: 'readonly.bin',
+    mime_type: 'application/octet-stream',
+    data_base64: Buffer.from('readonly-payload').toString('base64'),
+  });
+  host.config.grants[0].artifact_ids = [artifact.id];
+  host.config.grants[0].workspace_jailed = true;
+
+  const info = await call('workspace_info');
+  assert.equal(info.execution_scope, 'project');
+  assert.deepEqual(info.extra_roots, [
+    { path: extra, missing: false },
+    { path: second, missing: false },
+  ]);
+
+  assert.equal((await call('files_read', { paths: [file] })).files[0].external, false);
+  assert.equal((await call('files_list', { path: extra })).external, false);
+  assert.equal((await call('files_search', { path: extra, query: 'marker' })).external, false);
+  assert.equal((await call('files_stat', { paths: [file] })).entries[0].external, false);
+  assert.equal(
+    (await call('changes_preview', { files: [change(path.join(extra, 'preview.txt'))] })).files[0]
+      .external,
+    false,
+  );
+
+  await assert.rejects(call('changes_apply', apply(path.join(extra, 'denied.txt'))), {
+    code: 'SCOPE_DENIED',
+  });
+  await assert.rejects(
+    call('artifacts_save', {
+      artifact_id: artifact.id,
+      path: path.join(extra, 'denied.bin'),
+      idempotency_key: randomUUID(),
+    }),
+    { code: 'SCOPE_DENIED' },
+  );
+  await assert.rejects(
+    call('commands_exec', {
+      executable: process.execPath,
+      args: ['-v'],
+      cwd: extra,
+      wait_ms: 10000,
+      idempotency_key: randomUUID(),
+    }),
+    { code: 'SCOPE_DENIED' },
+  );
+  await assert.rejects(call('files_read', { paths: [path.join(outside, 'same.txt')] }), {
+    code: 'SCOPE_DENIED',
+  });
+  await assert.rejects(call('files_list', { path: outside }), { code: 'SCOPE_DENIED' });
 });
 
 test('missing, linked, replaced and detached roots never silently fall back to external access', async (t) => {

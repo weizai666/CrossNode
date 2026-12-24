@@ -144,12 +144,13 @@ test('SSH vault and all Agent revisions are protected in either overlap directio
   await assert.rejects(checkProjectStorage(backend, [root, state]), { code: 'INVALID_CONFIG' });
 });
 
-test('jailed grants and replaced directories never get extra sandbox roots', async (t) => {
+test('jailed grants inherit registered project extra roots while missing and replaced directories stay excluded', async (t) => {
   const { old, extra, root } = await folders(t);
   const config = { ...old, workspace: { ...old.workspace, extra_roots: [extra] } };
   const grant = { id: 'g', permission_mode: 'auto', modes: ['read', 'edit', 'execute'] } as Grant;
+  const jailed = { ...grant, workspace_jailed: true } as Grant;
   assert.deepEqual(projectExtraRoots(config, grant), [extra]);
-  assert.deepEqual(projectExtraRoots(config, { ...grant, workspace_jailed: true }), []);
+  assert.deepEqual(projectExtraRoots(config, jailed), [extra]);
   const workspace = {
     project_name: 'p',
     workspace_root: root,
@@ -157,14 +158,17 @@ test('jailed grants and replaced directories never get extra sandbox roots', asy
     agent_cwd_is_workspace: true,
     agent_host_is_remote: false,
   };
-  const prompt = (extra_roots: string[]) =>
-    turnPermissionContext(grant, { ...workspace, extra_roots });
-  assert.ok(prompt([extra]).includes(JSON.stringify([extra])));
-  assert.ok(!prompt([]).includes('extra_roots'));
+  const prompt = (targetGrant: Grant, extra_roots: string[]) =>
+    turnPermissionContext(targetGrant, { ...workspace, extra_roots });
+  assert.ok(prompt(grant, [extra]).includes(JSON.stringify([extra])));
+  assert.ok(prompt(jailed, projectExtraRoots(config, jailed)).includes(JSON.stringify([extra])));
+  assert.ok(!prompt(grant, []).includes('extra_roots'));
   await fs.rmdir(extra);
   assert.deepEqual(projectExtraRoots(config, grant), []);
+  assert.deepEqual(projectExtraRoots(config, jailed), []);
   await fs.symlink(root, extra, process.platform === 'win32' ? 'junction' : 'dir');
   assert.deepEqual(projectExtraRoots(config, grant), []);
+  assert.deepEqual(projectExtraRoots(config, jailed), []);
 });
 
 test('folder mutations update an offline catalogue or a live Host, even when the extra folder is another primary', async (t) => {
