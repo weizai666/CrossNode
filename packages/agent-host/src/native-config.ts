@@ -50,6 +50,224 @@ const endpoint = z
 
 const nativePositive = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 const nativeTimer = z.number().positive().max(2147483647);
+const dshRetryPolicySchema = z
+  .object({
+    mode: z.enum(['normal', 'always']),
+    maxRetries: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+    retryableCodes: z.array(z.string().max(200)).max(100).optional(),
+    backoff: z
+      .object({
+        initialDelayMs: nativeTimer.optional(),
+        maxDelayMs: nativeTimer.optional(),
+        jitterRatio: z.number().min(0).max(1).optional(),
+      })
+      .strict()
+      .optional(),
+  })
+  .strict();
+const dshThinkingLevelSchema = z.enum([
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+]);
+const dshChatTemplateKwargSchema = z.union([
+  z
+    .string()
+    .max(256)
+    .regex(/^[^\x00-\x1f\x7f]*$/),
+  z.number().finite(),
+  z.boolean(),
+  z.null(),
+  z
+    .object({
+      $var: z.enum(['thinking.enabled', 'thinking.effort', 'thinking.budget']),
+      omitWhenOff: z.boolean().optional(),
+    })
+    .strict(),
+]);
+const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function hasOnlySafeOwnKeys(value: unknown): boolean {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.getOwnPropertyNames(value).every((key) => !FORBIDDEN_RECORD_KEYS.has(key));
+}
+
+function safeRecord<K extends z.ZodType<string>, V extends z.ZodTypeAny>(
+  keySchema: K,
+  valueSchema: V,
+  maxEntries: number,
+  limitMessage: string,
+) {
+  return z
+    .unknown()
+    .refine(hasOnlySafeOwnKeys, 'Invalid mapping object.')
+    .pipe(
+      z
+        .record(keySchema, valueSchema)
+        .refine((value) => Object.keys(value).length <= maxEntries, limitMessage),
+    );
+}
+
+const dshRouteIdSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/)
+  .refine((id) => !FORBIDDEN_RECORD_KEYS.has(id), 'Invalid provider route name.');
+const dshModelIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/);
+const dshChatTemplateDictSchema = safeRecord(
+  z.string().regex(/^[A-Za-z0-9_.-]{1,64}$/),
+  dshChatTemplateKwargSchema,
+  32,
+  'Too many chat template arguments.',
+);
+/** Pure-data wire-compatibility flags matching @deepseek-ai/dsh-llm-pi-ai's compatProfile. */
+const dshPiAiCompatSchema = z
+  .object({
+    supportsStore: z.boolean().optional(),
+    supportsDeveloperRole: z.boolean().optional(),
+    supportsReasoningEffort: z.boolean().optional(),
+    supportsUsageInStreaming: z.boolean().optional(),
+    supportsFinishReason: z.boolean().optional(),
+    maxTokensField: z.enum(['max_completion_tokens', 'max_tokens']).optional(),
+    requiresToolResultName: z.boolean().optional(),
+    requiresAssistantAfterToolResult: z.boolean().optional(),
+    requiresNonNullAssistantContent: z.boolean().optional(),
+    requiresToolsWithToolHistory: z.boolean().optional(),
+    requiresThinkingAsText: z.boolean().optional(),
+    requiresReasoningContentOnAssistantMessages: z.boolean().optional(),
+    thinkingFormat: z
+      .enum([
+        'openai',
+        'deepseek',
+        'openrouter',
+        'together',
+        'baseten',
+        'zai',
+        'qwen',
+        'chat-template',
+        'qwen-chat-template',
+        'string-thinking',
+        'ant-ling',
+      ])
+      .optional(),
+    chatTemplateKwargs: dshChatTemplateDictSchema.optional(),
+    chatTemplateArgs: dshChatTemplateDictSchema.optional(),
+    supportsThinkingTokenBudget: z.boolean().optional(),
+    thinkingTokenBudgetField: z
+      .enum(['thinking_token_budget', 'thinking_budget', 'thinking_budget_tokens'])
+      .optional(),
+    vllmPriority: z.number().int().min(-1000000).max(1000000).optional(),
+    supportsMaxOutputTokens: z.boolean().optional(),
+    supportsStrictMode: z.boolean().optional(),
+    cacheControlFormat: z.enum(['anthropic']).optional(),
+    promptCacheKeyMode: z.enum(['auto', 'enabled', 'disabled']).optional(),
+    supportsLongCacheRetention: z.boolean().optional(),
+    supportsEagerToolInputStreaming: z.boolean().optional(),
+    supportsCacheControlOnTools: z.boolean().optional(),
+    supportsTemperature: z.boolean().optional(),
+    forceAdaptiveThinking: z.boolean().optional(),
+    allowEmptySignature: z.boolean().optional(),
+    supportsStrictTools: z.boolean().optional(),
+    supportsMessageThreads: z.boolean().optional(),
+    supportsMidConvoSystemMessages: z.boolean().optional(),
+    supportsMidConvoToolChanges: z.boolean().optional(),
+  })
+  .strict();
+const dshThinkingBudgetsSchema = z
+  .object({
+    minimal: nativePositive.optional(),
+    low: nativePositive.optional(),
+    medium: nativePositive.optional(),
+    high: nativePositive.optional(),
+  })
+  .strict();
+const dshAllowedHeadersSchema = z
+  .object({
+    'x-opencode-session': z
+      .string()
+      .min(1)
+      .max(200)
+      .regex(/^[A-Za-z0-9._:-]+$/),
+  })
+  .strict();
+const PI_AI_ONLY_PROVIDER_FIELDS = [
+  'api',
+  'headers',
+  'compat',
+  'defaultContextWindow',
+  'defaultMaxTokens',
+  'defaultInput',
+  'reasoning',
+  'thinkingBudgets',
+  'cacheRetention',
+  'transport',
+  'timeoutMs',
+  'websocketConnectTimeoutMs',
+  'streamIdleTimeoutMs',
+  'maxRequestImageBytes',
+  'maxRequestImages',
+  'imageOffloadCountQuantum',
+  'requestImageBudgetCount',
+  'requestImagePixelBudget',
+  'requestImageMaxDimension',
+  'requestImageMaxBytes',
+  'retryPolicy',
+] as const;
+const dshReasoningEffortsSchema = z.union([
+  z.literal(false),
+  z
+    .unknown()
+    .refine(hasOnlySafeOwnKeys, 'Invalid reasoning effort mapping.')
+    .pipe(
+      z.record(
+        z.string().regex(/^[A-Za-z0-9_-]{1,40}$/),
+        z.string().max(40).nullable(),
+      ),
+    ),
+]);
+const dshPiAiModelFields = {
+  name: label.optional(),
+  contextWindow: z.number().int().positive().max(100000000).optional(),
+  maxTokens: z.number().int().positive().max(10000000).optional(),
+  reasoningEfforts: dshReasoningEffortsSchema.optional(),
+  input: z.array(z.enum(['text', 'image'])).min(1).max(2).optional(),
+  compat: dshPiAiCompatSchema.optional(),
+};
+const dshPiAiModelSchema = z
+  .object({
+    id: dshModelIdSchema,
+    ...dshPiAiModelFields,
+  })
+  .strict();
+const dshPiAiModelOverrideSchema = z.object(dshPiAiModelFields).strict();
+const dshPiAiSharedProviderFields = {
+  displayName: label.optional(),
+  // Explicit non-auth routing metadata used by OpenCode Go's DSH adapter.
+  headers: dshAllowedHeadersSchema.optional(),
+  // Pure-data pi-ai routing & compatibility options matching @deepseek-ai/dsh-llm-pi-ai.
+  compat: dshPiAiCompatSchema.optional(),
+  defaultContextWindow: nativePositive.optional(),
+  defaultMaxTokens: nativePositive.optional(),
+  defaultInput: z.array(z.enum(['text', 'image'])).min(1).max(2).optional(),
+  reasoning: dshThinkingLevelSchema.optional(),
+  thinkingBudgets: dshThinkingBudgetsSchema.optional(),
+  cacheRetention: z.enum(['none', 'short', 'long']).optional(),
+  transport: z.enum(['sse', 'websocket', 'websocket-cached', 'auto']).optional(),
+  timeoutMs: z.number().int().nonnegative().max(2147483647).optional(),
+  websocketConnectTimeoutMs: z.number().int().nonnegative().max(2147483647).optional(),
+  streamIdleTimeoutMs: nativeTimer.optional(),
+  maxRequestImageBytes: nativePositive.optional(),
+  maxRequestImages: nativePositive.optional(),
+  imageOffloadCountQuantum: nativePositive.optional(),
+  requestImageBudgetCount: nativePositive.optional(),
+  requestImagePixelBudget: nativePositive.optional(),
+  requestImageMaxDimension: nativePositive.optional(),
+  requestImageMaxBytes: nativePositive.optional(),
+  retryPolicy: dshRetryPolicySchema.optional(),
+};
 /** Native Messages options remain data; never translate them into another adapter's protocol. */
 const dshOfficialOptionsSchema = z.object({
   apiKeyEnv: environmentKeySchema.optional(),
@@ -59,7 +277,7 @@ const dshOfficialOptionsSchema = z.object({
   maxTokens: nativePositive.optional(),
   defaultContextWindow: nativePositive.optional(),
   models: z.array(z.object({
-    id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/),
+    id: dshModelIdSchema,
     name: label.optional(),
     description: z.string().max(4096).optional(),
     contextWindow: nativePositive.optional(),
@@ -81,83 +299,45 @@ const dshOfficialOptionsSchema = z.object({
   fileExpiresAfterSeconds: z.number().int().min(3600).max(2592000).optional(),
   fileRefreshMarginSeconds: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER).optional(),
   fileQuotaCleanupBatch: z.number().int().min(1).max(1000).optional(),
-  retryPolicy: z.object({
-    mode: z.enum(['normal', 'always']),
-    maxRetries: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
-    retryableCodes: z.array(z.string().max(200)).max(100).optional(),
-    backoff: z.object({ initialDelayMs: nativeTimer.optional(), maxDelayMs: nativeTimer.optional(),
-      jitterRatio: z.number().min(0).max(1).optional() }).strict().optional(),
-  }).strict().optional(),
+  retryPolicy: dshRetryPolicySchema.optional(),
 }).strict();
 
 /** A data-only projection for pi-ai routes and the native DeepSeek API-key adapter. */
 export const dshProviderReferenceSchema = z
   .object({
     providers: z
-      .record(
-        z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/),
+      .unknown()
+      .refine(hasOnlySafeOwnKeys, 'Invalid provider mapping.')
+      .pipe(
         z
-          .object({
-            apiKeyEnv: environmentKeySchema,
-            adapter: z.literal('deepseek-native').optional(),
-            native_options: dshOfficialOptionsSchema.optional(),
-            // Omission means the target DSH resolves its installed catalog.
-            // Keep that native meaning for every route, without a vendor list.
-            api: z
-              .enum(['openai-completions', 'openai-responses', 'anthropic-messages'])
-              .optional(),
-            baseURL: endpoint,
-            displayName: label.optional(),
-            // Explicit non-auth routing metadata used by OpenCode Go's DSH adapter.
-            headers: z
+          .record(
+            dshRouteIdSchema,
+            z
               .object({
-                'x-opencode-session': z
-                  .string()
-                  .min(1)
-                  .max(200)
-                  .regex(/^[A-Za-z0-9._:-]+$/),
+                apiKeyEnv: environmentKeySchema,
+                adapter: z.literal('deepseek-native').optional(),
+                native_options: dshOfficialOptionsSchema.optional(),
+                // Omission means the target DSH resolves its installed catalog.
+                // Keep that native meaning for every route, without a vendor list.
+                api: z
+                  .enum(['openai-completions', 'openai-responses', 'anthropic-messages'])
+                  .optional(),
+                baseURL: endpoint,
+                ...dshPiAiSharedProviderFields,
+                models: z.array(dshPiAiModelSchema).min(1).max(256),
               })
               .strict()
-              .optional(),
-            models: z
-              .array(
-                z
-                  .object({
-                    id: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}$/),
-                    name: label.optional(),
-                    contextWindow: z.number().int().positive().max(100000000).optional(),
-                    maxTokens: z.number().int().positive().max(10000000).optional(),
-                    reasoningEfforts: z
-                      .union([
-                        z.literal(false),
-                        z.record(
-                          z.string().regex(/^[A-Za-z0-9_-]{1,40}$/),
-                          z.string().max(40).nullable(),
-                        ),
-                      ])
-                      .optional(),
-                    input: z
-                      .array(z.enum(['text', 'image']))
-                      .min(1)
-                      .max(2)
-                      .optional(),
-                  })
-                  .strict(),
-              )
-              .min(1)
-              .max(256),
-          })
-          .strict()
-          .refine(value => Boolean(value.adapter) === Boolean(value.native_options),
-            'Native options require their native adapter.')
-          .refine(value => !value.adapter || (value.api === undefined && value.headers === undefined),
-            'Native routes cannot override their protocol with pi-ai fields.')
-          .refine(value => !value.native_options ||
-            ((!value.native_options.apiKeyEnv || value.native_options.apiKeyEnv === value.apiKeyEnv) &&
-             (!value.native_options.baseURL || value.native_options.baseURL === value.baseURL)),
-            'Native routing metadata must match its runtime options.'),
-      )
-      .refine((value) => Object.keys(value).length > 0 && Object.keys(value).length <= 64),
+              .refine(value => Boolean(value.adapter) === Boolean(value.native_options),
+                'Native options require their native adapter.')
+              .refine(value => !value.adapter || PI_AI_ONLY_PROVIDER_FIELDS.every((field) => value[field] === undefined),
+                'Native routes cannot override their protocol with pi-ai fields.')
+              .refine(value => !value.native_options ||
+                ((!value.native_options.apiKeyEnv || value.native_options.apiKeyEnv === value.apiKeyEnv) &&
+                 (!value.native_options.baseURL || value.native_options.baseURL === value.baseURL)),
+                'Native routing metadata must match its runtime options.'),
+          )
+          .refine((value) => Object.keys(value).length > 0 && Object.keys(value).length <= 64),
+      ),
   })
   .strict()
   .refine(value => Object.entries(value.providers).every(([name, provider]) =>
@@ -251,19 +431,99 @@ function requirePin(actual: string, expected: string | undefined, required: bool
 
 export type DshNativeProfileData = Awaited<ReturnType<typeof readDshNativeProfile>>;
 
+function isCleanHttpOrHttpsEndpoint(value: unknown): boolean {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 2048) return false;
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === 'https:' || url.protocol === 'http:') &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
+const cleanHttpOrHttpsEndpoint = z
+  .string()
+  .min(1)
+  .max(2048)
+  .refine(
+    isCleanHttpOrHttpsEndpoint,
+    'Use a clean HTTP or HTTPS endpoint without credentials, query parameters or fragments.',
+  );
+
+/**
+ * Schema for non-selected sibling routes that may be skipped when building a native DSH
+ * profile catalog: reuses the exact same strict pure-data field schemas as
+ * `dshProviderReferenceSchema`, relaxing only non-security compatibility dimensions
+ * (clean non-HTTPS LAN `baseURL`, additional wire protocol names, optional `apiKeyEnv`/
+ * `models`, and strict `modelOverrides`). Any inline secret, unrecognized nested key,
+ * prototype-pollution key, non-allowlisted header, unsafe env key, URL credential/query,
+ * or invalid `deepseek-official` native mapping fails the whole catalog immediately.
+ */
+const dshSkippableSiblingRouteSchema = z
+  .object({
+    ...dshPiAiSharedProviderFields,
+    apiKeyEnv: environmentKeySchema.optional(),
+    api: z.string().regex(/^[a-z0-9][a-z0-9._-]{0,63}$/i).optional(),
+    baseURL: cleanHttpOrHttpsEndpoint.optional(),
+    models: z.array(dshPiAiModelSchema).max(256).optional(),
+    modelOverrides: safeRecord(
+      dshModelIdSchema,
+      dshPiAiModelOverrideSchema,
+      256,
+      'Too many model overrides.',
+    ).optional(),
+  })
+  .strict();
+
+function isSkippableUnsupportedDshSiblingRoute(id: string, raw: unknown): boolean {
+  if (id === 'deepseek-official' || !dshRouteIdSchema.safeParse(id).success) return false;
+  return dshSkippableSiblingRouteSchema.safeParse(raw).success;
+}
+
 export function parseDshProviderCatalogueData(data: DshNativeProfileData) {
-  const parsed = dshProviderReferenceSchema.safeParse({ providers: data.providers });
-  if (!parsed.success)
+  const entries = Object.entries(data.providers);
+  if (entries.length === 0 || entries.length > 64)
     fail(
       'NATIVE_CONFIG_UNSUPPORTED',
       'The DSH catalog contains unsupported routing configuration.',
     );
+  const validProviders: Record<string, DshProviderReference> = {};
+  const skipped: Array<[string, string]> = [];
+  for (const [id, raw] of entries) {
+    const parsed = dshProviderReferenceSchema.safeParse({ providers: { [id]: raw } });
+    if (parsed.success) {
+      validProviders[id] = parsed.data.providers[id];
+      continue;
+    }
+    if (!isSkippableUnsupportedDshSiblingRoute(id, raw))
+      fail(
+        'NATIVE_CONFIG_UNSUPPORTED',
+        'The DSH catalog contains unsupported routing configuration.',
+      );
+    skipped.push([id, nativeContentHash(JSON.stringify(raw))]);
+  }
+  if (!Object.keys(validProviders).length)
+    fail(
+      'NATIVE_CONFIG_UNSUPPORTED',
+      'The DSH catalog contains unsupported routing configuration.',
+    );
+  const hashPayload = skipped.length
+    ? {
+        providers: validProviders,
+        defaults: data.defaults,
+        skipped_providers: skipped.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
+      }
+    : { providers: validProviders, defaults: data.defaults };
   return {
-    providers: parsed.data.providers,
+    providers: validProviders,
     defaults: data.defaults,
-    contentHash: nativeContentHash(
-      JSON.stringify({ providers: parsed.data.providers, defaults: data.defaults }),
-    ),
+    contentHash: nativeContentHash(JSON.stringify(hashPayload)),
   };
 }
 

@@ -67,10 +67,25 @@ const DSH_PACKAGE_NAMES = new Set([
   'deepseekharness',
 ]);
 const DSH_BIN_NAMES = ['dsh', 'deepseek-harness', 'deepseekharness'] as const;
+/** Core bundles required for base DSH profile composition; never silently skipped when declared. */
+const CORE_DSH_BUNDLES = new Set(['@deepseek-ai/dsh-base']);
 
 function isContainedPath(root: string, target: string): boolean {
   const rel = path.relative(root, target);
   return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+async function resolveNearestExistingRealDir(dir: string, stopDir: string): Promise<string | null> {
+  let current = dir;
+  for (let depth = 0; depth < 32; depth++) {
+    const real = await fs.realpath(current).catch(() => null);
+    if (real) return real;
+    if (current === stopDir) break;
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return null;
 }
 
 async function readRegularPackageManifest(
@@ -367,6 +382,7 @@ export async function readDshNativeProfile(
     fail('NATIVE_CONFIG_UNSUPPORTED', 'Invalid DSH bundle list.');
   const seen = new Set<string>();
   const resolvedBundleAnchors: string[] = [];
+  const skippedBundles: string[] = [];
   const root = await read(path.join(directory, 'cordis.yml'), true);
   if (root !== null) apply(root, packageFile);
   for (const name of bundles) {
@@ -376,31 +392,67 @@ export async function readDshNativeProfile(
       name.split('/').some((part) => part === '.' || part === '..')
     )
       fail('NATIVE_CONFIG_UNSUPPORTED', 'Invalid DSH bundle reference.');
+    const isCoreBundle = CORE_DSH_BUNDLES.has(name);
     let filename: string | undefined;
     for (const anchor of bundleResolutionAnchors) {
       filename = await resolvePackageManifestFromAnchor(anchor, name);
       if (filename) break;
     }
-    if (!filename) fail('NATIVE_CONFIG_UNAVAILABLE', `Declared DSH bundle "${name}" is unavailable.`);
+    if (!filename) {
+      // Align with DSH 0.3 `skippedBundles` tolerance for missing/uninstalled optional or
+      // third-party bundles, while keeping core bundle failures and all-missing profiles fatal.
+      if (isCoreBundle)
+        fail('NATIVE_CONFIG_UNAVAILABLE', `Declared DSH bundle "${name}" is unavailable.`);
+      skippedBundles.push(name);
+      digest.update('skipped-bundle\0').update(name).update('\0');
+      continue;
+    }
     if (seen.has(filename)) continue;
     seen.add(filename);
-    resolvedBundleAnchors.push(filename);
     const data = await read(filename);
     const declared = data?.dsh?.bundle?.patch;
-    const patches = Array.isArray(declared) ? declared : [declared];
+    let patches: unknown[];
+    if (declared === undefined) {
+      if (isCoreBundle) fail('NATIVE_CONFIG_UNSUPPORTED', 'Invalid DSH bundle patch.');
+      patches = [];
+    } else if (Array.isArray(declared)) {
+      patches = declared;
+    } else if (typeof declared === 'string') {
+      patches = [declared];
+    } else {
+      fail('NATIVE_CONFIG_UNSUPPORTED', 'Invalid DSH bundle patch.');
+    }
     if (patches.length > 64) fail('NATIVE_CONFIG_UNSUPPORTED', 'Too many DSH bundle patches.');
     const bundleDir = await fs.realpath(path.dirname(filename)).catch(() => path.dirname(filename));
+    let appliedPatchCount = 0;
     for (const patch of patches) {
       if (typeof patch !== 'string' || !patch.trim() || path.isAbsolute(patch))
         fail('NATIVE_CONFIG_UNSUPPORTED', 'Invalid DSH bundle patch.');
       const patchFile = path.resolve(bundleDir, patch);
       if (!isContainedPath(bundleDir, patchFile))
         fail('NATIVE_CONFIG_UNSUPPORTED', 'Invalid DSH bundle patch.');
-      const realPatchDir = await fs.realpath(path.dirname(patchFile)).catch(() => null);
-      if (realPatchDir && !isContainedPath(bundleDir, path.join(realPatchDir, path.basename(patchFile))))
+      const realPatchDir = await resolveNearestExistingRealDir(path.dirname(patchFile), bundleDir);
+      if (realPatchDir && !isContainedPath(bundleDir, realPatchDir))
         fail('NATIVE_CONFIG_UNSUPPORTED', 'Invalid DSH bundle patch.');
-      apply(await read(patchFile), filename, undefined, true);
+      const patchRows = await read(patchFile, !isCoreBundle);
+      if (patchRows === null) {
+        digest.update('skipped-bundle-patch\0').update(name).update('\0').update(patch).update('\0');
+        continue;
+      }
+      apply(patchRows, filename, undefined, true);
+      appliedPatchCount++;
     }
+    if (patches.length > 0 && appliedPatchCount === 0) {
+      skippedBundles.push(name);
+      continue;
+    }
+    resolvedBundleAnchors.push(filename);
+  }
+  if (bundles.length > 0 && resolvedBundleAnchors.length === 0) {
+    fail(
+      'NATIVE_CONFIG_UNAVAILABLE',
+      `Declared DSH bundle "${skippedBundles[0] ?? bundles[0]}" is unavailable.`,
+    );
   }
   for (const file of [
     path.join(directory, 'cordis.patch.yml'),

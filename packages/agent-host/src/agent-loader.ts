@@ -29,19 +29,58 @@ interface DshProfileProviders {
 }
 
 /**
+ * Choose a supported provider route for an unpinned DSH profile when the native default
+ * route is unsupported (e.g. `deepseek-account`, which cannot be treated as API-key auth)
+ * or omitted while supported routes exist.
+ *
+ * Precedence:
+ * 1. The profile's own `defaults.provider` when it is present in `providers` (supported).
+ * 2. The first user-configured custom `llm-pi-ai` route (`id !== 'deepseek-official'`),
+ *    in deterministic profile declaration order — `@deepseek-ai/dsh-base` always injects
+ *    `deepseek-official` even when the user never configured `DEEPSEEK_API_KEY`, whereas
+ *    custom routes were explicitly configured by the user.
+ * 3. `deepseek-official` when it is the only supported route available (runtime still
+ *    requires `DEEPSEEK_API_KEY`; never masquerades `deepseek-account` as API-key auth).
+ *
+ * Returns `undefined` when no supported provider route exists in `providers`.
+ */
+export function selectDshDefaultProvider(
+  profile: DshProfileProviders,
+): string | undefined {
+  const nativeDefault = profile.defaults.provider;
+  if (nativeDefault && Object.hasOwn(profile.providers, nativeDefault)) {
+    return nativeDefault;
+  }
+  const customRoute = Object.keys(profile.providers).find((id) => id !== 'deepseek-official');
+  if (customRoute) return customRoute;
+  if (Object.hasOwn(profile.providers, 'deepseek-official')) return 'deepseek-official';
+  return undefined;
+}
+
+/**
  * Whether an unpinned DSH profile should import `profiles/desktop` instead of `profiles/web`
- * (callers only ask once `web` has no custom provider). Desktop wins when it selects a custom
- * route, or when `web` is absent altogether: its optional files read as an empty profile, so
- * a Desktop-only install would otherwise lose its default model and catalogue.
+ * (callers only ask once `web` has no custom provider). Desktop wins when it selects or
+ * configures a custom route (including when its native default is an unsupported route such
+ * as `deepseek-account`), or when `web` is absent altogether and Desktop has a supported
+ * route alongside an explicit native default so a Desktop-only install keeps its catalogue.
  */
 export function preferDshDesktopProfile(
   web: DshProfileProviders,
   desktop: DshProfileProviders | undefined,
 ): boolean {
-  const desktopDefault = desktop?.defaults.provider;
-  if (!desktop || !desktopDefault || !desktop.providers[desktopDefault]) return false;
-  if (desktopDefault !== 'deepseek-official') return true;
-  return Object.keys(web.providers).length === 0;
+  if (!desktop) return false;
+  if (Object.keys(web.providers).some((id) => id !== 'deepseek-official')) return false;
+  const desktopDefault = desktop.defaults.provider;
+  if (desktopDefault && Object.hasOwn(desktop.providers, desktopDefault)) {
+    if (desktopDefault !== 'deepseek-official') return true;
+    return Object.keys(web.providers).length === 0;
+  }
+  if (Object.keys(desktop.providers).some((id) => id !== 'deepseek-official')) return true;
+  return (
+    Boolean(desktopDefault) &&
+    Object.keys(desktop.providers).length > 0 &&
+    Object.keys(web.providers).length === 0
+  );
 }
 
 export const agentLoadSchema = z
@@ -210,6 +249,7 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
     const dshOptions = dshNativeResolutionOptions(profile);
     const previous = profile.native_config?.kind === 'dsh' ? profile.native_config : undefined;
     let dshProfileData: Awaited<ReturnType<typeof readDshNativeProfile>> | undefined;
+    let validatedCatalog: ReturnType<typeof parseDshProviderCatalogueData> | undefined;
     if (previous?.provider_file) {
       const selected = await readDshProviderReference(previous, false, dshOptions);
       profile.native_config = { ...previous, provider_sha256: selected.contentHash };
@@ -236,23 +276,58 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
       // providers in `profiles/desktop/cordis.patch.yml` while `profiles/web` often stays
       // on the unconfigured default. When no profile/provider was explicitly pinned yet
       // and `web` only exposes the built-in default, prefer `desktop` if it configures an
-      // explicit custom provider route.
+      // explicit custom provider route. Only schema-valid routes count for profile and
+      // fallback route selection so an unsupported sibling route (e.g. non-HTTPS LAN URL)
+      // is never chosen.
       if (!previous?.profile && !previous?.provider && nativeProfile === 'web') {
-        const webHasCustom = Object.keys(dshProfileData.providers).some(
+        if (Object.keys(dshProfileData.providers).length > 0) {
+          validatedCatalog = parseDshProviderCatalogueData(dshProfileData);
+        }
+        const webProviders = validatedCatalog?.providers ?? {};
+        const webHasCustom = Object.keys(webProviders).some(
           (id) => id !== 'deepseek-official',
         );
         if (!webHasCustom) {
           const desktopData = await readDshNativeProfile(home, 'desktop', dshOptions).catch(
             () => undefined,
           );
-          if (preferDshDesktopProfile(dshProfileData, desktopData)) {
+          let desktopCatalog: ReturnType<typeof parseDshProviderCatalogueData> | undefined;
+          if (desktopData && Object.keys(desktopData.providers).length > 0) {
+            try {
+              desktopCatalog = parseDshProviderCatalogueData(desktopData);
+            } catch {
+              desktopCatalog = undefined;
+            }
+          }
+          const desktopCandidate = desktopData
+            ? { providers: desktopCatalog?.providers ?? {}, defaults: desktopData.defaults }
+            : undefined;
+          if (
+            preferDshDesktopProfile(
+              { providers: webProviders, defaults: dshProfileData.defaults },
+              desktopCandidate,
+            )
+          ) {
             dshProfileData = desktopData!;
             nativeProfile = 'desktop';
+            validatedCatalog = desktopCatalog;
           }
         }
       }
-      const provider = previous?.provider ?? dshProfileData.defaults.provider;
-      if (provider && dshProfileData.providers[provider]) {
+      if (!previous?.provider && !validatedCatalog && Object.keys(dshProfileData.providers).length > 0) {
+        validatedCatalog = parseDshProviderCatalogueData(dshProfileData);
+      }
+      const selectableProviders = previous?.provider
+        ? dshProfileData.providers
+        : (validatedCatalog?.providers ?? {});
+      const provider =
+        previous?.provider ??
+        selectDshDefaultProvider({
+          providers: selectableProviders,
+          defaults: dshProfileData.defaults,
+        }) ??
+        dshProfileData.defaults.provider;
+      if (provider && Object.hasOwn(selectableProviders, provider)) {
         const native = nativeConfigSchema.parse({
           kind: 'dsh',
           home,
@@ -277,9 +352,11 @@ export async function loadLocalAgent(input: unknown): Promise<AgentLoadResult> {
     const selectedProvider =
       profile.native_config?.kind === 'dsh' ? profile.native_config.provider : 'deepseek-official';
     if (profile.native_config?.kind === 'dsh') {
-      const catalog = dshProfileData
-        ? parseDshProviderCatalogueData(dshProfileData)
-        : await readDshProviderCatalogue(profile.native_config, dshOptions);
+      const catalog =
+        validatedCatalog ??
+        (dshProfileData
+          ? parseDshProviderCatalogueData(dshProfileData)
+          : await readDshProviderCatalogue(profile.native_config, dshOptions));
       preloadedDshCatalogue = catalog;
       profile.native_config = { ...profile.native_config, catalog_sha256: catalog.contentHash };
       profile.environment_keys = [

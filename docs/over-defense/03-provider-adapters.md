@@ -86,6 +86,7 @@
 | Grok 单个错误模型 ID 造成整表失效 | 只做整表校验 | 两路模型来源先逐项过滤，再校验整表。保留有效默认值 | 2026-12-13，`tests/grok-profile-contracts.test.ts` |
 | Grok 热切换自定义模型时重建进程 | 热切换只检查枚举 | 与启动共用原生自定义模型能力判断。未通告或 RPC 拒绝不能视为切换成功 | 2026-12-13，`tests/grok-runtime.test.ts` |
 | DSH 未选路由过深导致选中目录清空 | 提取时过滤，递归时仍访问所有路由 | 选定路由时统一限定提取和遍历范围，保留原有预算及全量读取 | 2026-12-13，`tests/agent-models.test.ts` |
+| DSH 含缺失第三方 bundle、默认路由为 `deepseek-account` 或含新纯数据字段/非 HTTPS 兄弟路由时登记失败（2026-12-24） | 任意声明 bundle 缺失即抛 `NATIVE_CONFIG_UNAVAILABLE`；未固定路由按 `defaults.provider` 拒收且 `dshModels` 透传不可用路由默认模型；`dshProviderReferenceSchema` 缺 `dsh-llm-pi-ai` 纯数据字段且单条非 HTTPS 兄弟路由整表阻断 | 对齐 DSH 0.3 `skippedBundles` 容错跳过缺失非核心 bundle 并计入摘要，保留核心 bundle（`@deepseek-ai/dsh-base`）、全量缺失、路径穿越与软链逃逸拦截；未固定路由时仅从校验通过的受支持路由中确定性回退并清除不可用路由默认模型；按上游 `dsh-llm-pi-ai` 补齐 `reasoning`/`compat` 等严格纯数据字段，对不含安全红线的非选中不支持兄弟路由按条跳过并计入目录摘要，保留单路由严格校验、内联密钥/非白名单头/非 HTTPS 选中路由与显式不支持路由的 `NATIVE_CONFIG_UNSUPPORTED` 拦截（PV-3、PV-7） | `tests/dsh-official-discovery.test.ts`、`tests/dsh-desktop-profile-preference.test.ts`、`tests/agent-models.test.ts` |
 
 ## 5. 现存疑点和待决策
 

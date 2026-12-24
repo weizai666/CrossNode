@@ -11,10 +11,14 @@ import {
   resolveDshInstallAnchor,
 } from '../packages/agent-host/src/dsh-native.ts';
 import {
+  dshProviderReferenceSchema,
   inspectNativeConfiguration,
   nativeAgentEnvironment,
+  parseDshProviderCatalogueData,
   readDshProviderCatalogue,
+  readDshProviderReference,
 } from '../packages/agent-host/src/native-config.ts';
+import { prepareDshProfile } from '../packages/agent-host/src/dsh.ts';
 import { dshModels, readLocalModelCatalog } from '../packages/agent-host/src/model-catalog.ts';
 import { loadLocalAgent } from '../packages/agent-host/src/agent-loader.ts';
 import { runtimeSettings } from '../packages/agent-host/src/runtime-settings.ts';
@@ -615,4 +619,529 @@ test('DSH rejects path-traversal bundle names and bundle patch traversal (includ
   await assert.rejects(readDshNativeProfile(f.home, 'web', opts), {
     code: 'NATIVE_CONFIG_UNSUPPORTED',
   });
+  // Even a nonexistent nested path under a symlinked directory must still be rejected.
+  await fs.writeFile(
+    basePkg,
+    JSON.stringify({ name: '@deepseek-ai/dsh-base', dsh: { bundle: { patch: './linked/missing-sub/escape.yml' } } }),
+  );
+  await assert.rejects(readDshNativeProfile(f.home, 'web', opts), {
+    code: 'NATIVE_CONFIG_UNSUPPORTED',
+  });
+});
+
+test('DSH skips missing non-core bundles like DSH 0.3 while keeping core, all-missing and symlink gates strict', async (t) => {
+  const f = await globalNpmFixture(t);
+  const opts = { executable: process.execPath, executableArgs: [f.dshBin] };
+  const profileModules = path.join(f.profile, 'node_modules');
+  await fs.mkdir(profileModules, { recursive: true });
+
+  // Dangling directory link (like an uninstalled local plugin) and non-core bundles with
+  // omitted or missing patch files must not break a profile whose core bundles load.
+  await fs.symlink(
+    path.join(f.root, 'nonexistent-plugin-target'),
+    path.join(profileModules, 'dangling-link-bundle'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
+  const noPatchDir = path.join(profileModules, 'no-patch-bundle');
+  await fs.mkdir(noPatchDir, { recursive: true });
+  await fs.writeFile(
+    path.join(noPatchDir, 'package.json'),
+    JSON.stringify({ name: 'no-patch-bundle', version: '1.0.0' }),
+  );
+  const missingPatchDir = path.join(profileModules, 'missing-patch-bundle');
+  await fs.mkdir(missingPatchDir, { recursive: true });
+  await fs.writeFile(
+    path.join(missingPatchDir, 'package.json'),
+    JSON.stringify({ name: 'missing-patch-bundle', dsh: { bundle: { patch: './absent.yml' } } }),
+  );
+
+  await fs.writeFile(
+    path.join(f.profile, 'package.json'),
+    JSON.stringify({
+      name: 'dsh-profile-web',
+      private: true,
+      dsh: {
+        profile: {
+          bundles: [
+            '@deepseek-ai/dsh-base',
+            '@deepseek-ai/dsh-web-app',
+            'missing-community-bundle',
+            'dangling-link-bundle',
+            'no-patch-bundle',
+            'missing-patch-bundle',
+          ],
+        },
+      },
+    }),
+  );
+
+  const first = await readDshNativeProfile(f.home, 'web', opts);
+  const second = await readDshNativeProfile(f.home, 'web', opts);
+  assert.equal(first.source_hash, second.source_hash);
+  assert.ok(first.providers['deepseek-official']);
+
+  // Installing the previously skipped bundle must invalidate source_hash.
+  const installedCommunity = path.join(profileModules, 'missing-community-bundle');
+  await fs.mkdir(installedCommunity, { recursive: true });
+  await fs.writeFile(
+    path.join(installedCommunity, 'package.json'),
+    JSON.stringify({ name: 'missing-community-bundle', dsh: { bundle: { patch: './patch.yml' } } }),
+  );
+  await fs.writeFile(path.join(installedCommunity, 'patch.yml'), '[]\n');
+  const afterInstall = await readDshNativeProfile(f.home, 'web', opts);
+  assert.notEqual(afterInstall.source_hash, first.source_hash);
+
+  // Core bundle @deepseek-ai/dsh-base missing must STILL fail even when another bundle resolves.
+  await fs.writeFile(
+    path.join(f.profile, 'package.json'),
+    JSON.stringify({
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', 'missing-community-bundle'] } },
+    }),
+  );
+  await assert.rejects(readDshNativeProfile(f.home, 'web'), (error: any) => {
+    assert.equal(error?.code, 'NATIVE_CONFIG_UNAVAILABLE');
+    assert.match(String(error?.message), /@deepseek-ai\/dsh-base/);
+    return true;
+  });
+
+  // When every declared non-core bundle is unavailable (or its patch is missing), fail cleanly.
+  await fs.writeFile(
+    path.join(f.profile, 'package.json'),
+    JSON.stringify({ dsh: { profile: { bundles: ['missing-a', 'missing-b'] } } }),
+  );
+  await assert.rejects(readDshNativeProfile(f.home, 'web', opts), {
+    code: 'NATIVE_CONFIG_UNAVAILABLE',
+    message: 'Declared DSH bundle "missing-a" is unavailable.',
+  });
+  await fs.writeFile(
+    path.join(f.profile, 'package.json'),
+    JSON.stringify({ dsh: { profile: { bundles: ['missing-patch-bundle'] } } }),
+  );
+  await assert.rejects(readDshNativeProfile(f.home, 'web', opts), {
+    code: 'NATIVE_CONFIG_UNAVAILABLE',
+    message: 'Declared DSH bundle "missing-patch-bundle" is unavailable.',
+  });
+
+  // A symlinked package.json inside a non-core bundle must STILL be rejected as invalid.
+  const symlinkBundle = path.join(profileModules, 'symlink-manifest-bundle');
+  await fs.mkdir(symlinkBundle, { recursive: true });
+  const outsideManifest = path.join(f.root, 'outside-manifest.json');
+  await fs.writeFile(outsideManifest, JSON.stringify({ name: 'symlink-manifest-bundle' }));
+  try {
+    await fs.symlink(outsideManifest, path.join(symlinkBundle, 'package.json'));
+  } catch (error) {
+    // Windows without Developer Mode may disallow file symlinks (EPERM); skip only that assertion there.
+    if ((error as NodeJS.ErrnoException).code !== 'EPERM') throw error;
+    return;
+  }
+  await fs.writeFile(
+    path.join(f.profile, 'package.json'),
+    JSON.stringify({
+      dsh: { profile: { bundles: ['@deepseek-ai/dsh-base', 'symlink-manifest-bundle'] } },
+    }),
+  );
+  await assert.rejects(readDshNativeProfile(f.home, 'web', opts), {
+    code: 'NATIVE_CONFIG_INVALID',
+  });
+});
+
+test('DSH unpinned load falls back from deepseek-account to validated routes, preserves pi-ai data fields, skips non-HTTPS siblings, and keeps redlines strict', async (t) => {
+  const f = await globalNpmFixture(t);
+  const originalHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = f.home;
+  t.after(() => {
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+  });
+
+  const compatConfig = {
+    supportsDeveloperRole: true,
+    thinkingFormat: 'qwen' as const,
+    chatTemplateKwargs: {
+      enable_thinking: { $var: 'thinking.enabled' as const, omitWhenOff: true },
+    },
+  };
+  const baseProviders: Record<string, any> = {
+    // Intentionally listed first to prove fallback skips non-HTTPS siblings and picks custom-a.
+    'lan-unsecured': {
+      apiKeyEnv: 'LAN_UNSECURED_KEY',
+      api: 'openai-completions',
+      baseURL: 'http://192.168.10.20:8000/v1',
+      models: [{ id: 'lan-model' }],
+    },
+    'custom-a': {
+      apiKeyEnv: 'CUSTOM_A_KEY',
+      api: 'openai-completions',
+      baseURL: 'https://custom-a.fixture.invalid/v1',
+      displayName: 'Custom A',
+      reasoning: 'high',
+      compat: compatConfig,
+      models: [
+        {
+          id: 'custom-a-model',
+          name: 'Custom A Model',
+          compat: { supportsStore: false },
+          reasoningEfforts: { low: 'low', high: 'high' },
+        },
+      ],
+    },
+    'custom-b': {
+      apiKeyEnv: 'CUSTOM_B_KEY',
+      api: 'openai-responses',
+      baseURL: 'https://custom-b.fixture.invalid/v1',
+      cacheRetention: 'long',
+      retryPolicy: { mode: 'normal', maxRetries: 3 },
+      models: [{ id: 'custom-b-model' }],
+    },
+  };
+
+  const writeProfilePatch = async (providers: Record<string, any>, extra: any[] = []) => {
+    await fs.writeFile(
+      path.join(f.profile, 'cordis.patch.yml'),
+      JSON.stringify([
+        ...extra,
+        { id: 'default', config: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' } },
+        {
+          insert: [
+            {
+              id: 'pi-routes',
+              name: '@deepseek-ai/dsh-llm-pi-ai',
+              config: { providers },
+            },
+          ],
+        },
+      ]),
+    );
+  };
+
+  await writeProfilePatch(baseProviders);
+  await fs.writeFile(
+    path.join(f.home, '.credentials.yaml'),
+    'version: 1\nrefs:\n  CUSTOM_A_KEY: synthetic-custom-a-key\n  DEEPSEEK_API_KEY: synthetic-global-npm-key\n',
+  );
+
+  // 1. Unpinned load succeeds by falling back from deepseek-account to custom-a (skipping lan-unsecured).
+  const loaded = await loadLocalAgent({
+    location: f.dshPkg,
+    profile: { node_id: 'local', provider: 'dsh' },
+  });
+  assert.equal(loaded.loaded, true);
+  assert.equal(loaded.configuration_ready, true);
+  assert.equal(loaded.profile.native_config?.kind, 'dsh');
+  if (loaded.profile.native_config?.kind !== 'dsh') throw new Error();
+  assert.equal(loaded.profile.native_config.profile, 'web');
+  assert.equal(loaded.profile.native_config.provider, 'custom-a');
+  assert.equal(loaded.profile.dsh?.provider, 'custom-a');
+  assert.deepEqual(
+    loaded.profile.environment_keys,
+    ['CUSTOM_A_KEY', 'DEEPSEEK_API_KEY', 'CUSTOM_B_KEY'],
+  );
+  assert.equal(loaded.catalog.current_model, null);
+  assert.equal(loaded.catalog.current_model_provider, null);
+  assert.equal(loaded.catalog.current_reasoning_effort, null);
+  assert.deepEqual(
+    [...new Set(loaded.catalog.models.map((m) => m.provider))],
+    ['deepseek-official', 'custom-a', 'custom-b'],
+  );
+  assert.ok(loaded.catalog.models.every((m) => m.is_default === false));
+
+  const savedProfile = agentProfileSchema.parse({
+    ...loaded.profile,
+    id: 'account-fallback-dsh',
+    name: 'DSH Fallback',
+  });
+  const dshOptions = dshNativeResolutionOptions(savedProfile);
+
+  // Catalog, diagnostics, env isolation, controlled profile generation, and resume evidence all agree.
+  const catalog = await readLocalModelCatalog(savedProfile);
+  assert.equal(catalog.reason, null);
+  assert.equal(catalog.current_model, null);
+  assert.equal(catalog.current_model_provider, null);
+  assert.deepEqual(
+    [...new Set(catalog.models.map((m) => m.provider))],
+    ['deepseek-official', 'custom-a', 'custom-b'],
+  );
+
+  const inspected = await inspectNativeConfiguration(
+    'dsh',
+    savedProfile.native_config,
+    {},
+    true,
+    dshOptions,
+  );
+  assert.equal(inspected.status, 'valid');
+  assert.equal(inspected.binding_status, 'pinned');
+  assert.deepEqual(inspected.environment_keys, ['CUSTOM_A_KEY']);
+
+  const env = await nativeAgentEnvironment('dsh', runtimeSettings(savedProfile), {}, dshOptions);
+  assert.equal(env.CUSTOM_A_KEY, 'synthetic-custom-a-key');
+  assert.equal(env.DEEPSEEK_API_KEY, undefined);
+
+  const evidence = await captureDshResumeEvidence({
+    model: 'custom-a-model',
+    runtime: runtimeSettings(savedProfile),
+    executable: savedProfile.executable,
+    executable_args: savedProfile.executable_args,
+  });
+  assert.equal(evidence.route, 'custom-a');
+  assert.equal(evidence.model, 'custom-a-model');
+
+  // Verify prepareDshProfile forwards validated pure-data reasoning & compat fields intact.
+  const mcpConfig = path.join(f.root, 'mcp.json');
+  await fs.writeFile(
+    mcpConfig,
+    JSON.stringify({
+      mcpServers: {
+        crossnode: {
+          command: process.execPath,
+          args: [],
+          env: { CROSSNODE_BRIDGE_CONFIG: path.join(f.root, 'bridge.json') },
+        },
+      },
+    }),
+  );
+  const prepared = await prepareDshProfile({
+    dsh: { ...savedProfile.dsh!, home: path.join(f.root, 'controlled-compat') },
+    cwd: f.root,
+    mcpConfig,
+    executable: savedProfile.executable,
+    executableArgs: savedProfile.executable_args,
+    nativeConfig: savedProfile.native_config,
+  });
+  try {
+    const patchText = await fs.readFile(
+      path.join(prepared.home, 'profiles', prepared.profile, 'cordis.patch.yml'),
+      'utf8',
+    );
+    const patchRows = JSON.parse(patchText)[0].insert;
+    const piRow = patchRows.find((row: any) => row.id === 'llm-selected-provider');
+    assert.equal(piRow.config.providers['custom-a'].reasoning, 'high');
+    assert.deepEqual(piRow.config.providers['custom-a'].compat, compatConfig);
+    assert.deepEqual(piRow.config.providers['custom-a'].models[0].compat, { supportsStore: false });
+  } finally {
+    await prepared.release();
+  }
+
+  // 2. Fixing the skipped sibling to a valid HTTPS endpoint must trigger NATIVE_CONFIG_CHANGED.
+  await writeProfilePatch({
+    ...baseProviders,
+    'lan-unsecured': { ...baseProviders['lan-unsecured'], baseURL: 'https://lan.fixture.invalid/v1' },
+  });
+  await assert.rejects(
+    readDshProviderReference(loaded.profile.native_config, true, dshOptions),
+    { code: 'NATIVE_CONFIG_CHANGED' },
+  );
+  await writeProfilePatch(baseProviders);
+
+  // 3. Explicit selection of unsupported routes must STILL fail NATIVE_CONFIG_UNSUPPORTED.
+  for (const forbidden of ['deepseek-account', 'lan-unsecured']) {
+    await assert.rejects(
+      loadLocalAgent({
+        location: f.dshPkg,
+        profile: {
+          node_id: 'local',
+          provider: 'dsh',
+          native_config: { kind: 'dsh', home: f.home, profile: 'web', provider: forbidden },
+        },
+      }),
+      { code: 'NATIVE_CONFIG_UNSUPPORTED' },
+    );
+  }
+
+  // 4. Security redlines on any sibling route (including nested unknown keys, invalid shapes,
+  // and prototype-pollution keys) must STILL fail the whole profile.
+  for (const redline of [
+    { apiKey: 'inline-secret' },
+    { headers: { Authorization: 'Bearer inline-secret' } },
+    { plugin: 'file:///unsafe.mjs' },
+    { apiKeyEnv: 'NODE_OPTIONS' },
+    { baseURL: 'https://user:pass@fixture.invalid/v1' },
+    { baseURL: 'https://fixture.invalid/v1?token=secret' },
+    { compat: { unknownFlag: true } },
+    { compat: { chatTemplateKwargs: { constructor: 'bad' } } },
+    { compat: { chatTemplateArgs: { prototype: 'bad' } } },
+    { retryPolicy: { mode: 'normal', apiKey: 'inline-secret' } },
+    { thinkingBudgets: { secret: 123 } },
+    { displayName: { apiKey: 'secret' } },
+    { models: [{ id: 'm1', reasoningEfforts: { evil: { token: 'sk-1' } } }] },
+    { models: [{ id: 'm1', reasoningEfforts: { constructor: 'bad' } }] },
+    { modelOverrides: { m1: { apiKey: 'inline-secret' } } },
+    { modelOverrides: { constructor: { name: 'bad' } } },
+  ]) {
+    await writeProfilePatch({
+      ...baseProviders,
+      'bad-sibling': {
+        apiKeyEnv: 'BAD_KEY',
+        api: 'openai-completions',
+        baseURL: 'https://bad.fixture.invalid/v1',
+        models: [{ id: 'bad-model' }],
+        ...redline,
+      },
+    });
+    await assert.rejects(
+      loadLocalAgent({ location: f.dshPkg, profile: { node_id: 'local', provider: 'dsh' } }),
+      { code: 'NATIVE_CONFIG_UNSUPPORTED' },
+    );
+  }
+
+  // Own __proto__ keys (from JSON.parse or YAML) must be rejected by both direct schema
+  // validation and sibling filtering (never silently stripped by z.record).
+  const validRoute = baseProviders['custom-a'];
+  for (const badRecord of [
+    JSON.parse('{"__proto__":"bad"}'),
+    { constructor: 'bad' },
+    { prototype: 'bad' },
+  ]) {
+    assert.equal(
+      dshProviderReferenceSchema.safeParse({
+        providers: {
+          'custom-a': { ...validRoute, compat: { chatTemplateKwargs: badRecord } },
+        },
+      }).success,
+      false,
+    );
+    assert.equal(
+      dshProviderReferenceSchema.safeParse({
+        providers: {
+          'custom-a': { ...validRoute, compat: { chatTemplateArgs: badRecord } },
+        },
+      }).success,
+      false,
+    );
+    assert.equal(
+      dshProviderReferenceSchema.safeParse({
+        providers: {
+          'custom-a': {
+            ...validRoute,
+            models: [{ id: 'm1', reasoningEfforts: badRecord }],
+          },
+        },
+      }).success,
+      false,
+    );
+    assert.throws(
+      () =>
+        parseDshProviderCatalogueData({
+          providers: {
+            'custom-a': validRoute,
+            'bad-sibling': {
+              ...baseProviders['lan-unsecured'],
+              compat: { chatTemplateKwargs: badRecord },
+            },
+          },
+          defaults: {},
+          source_hash: '0'.repeat(64),
+        }),
+      { code: 'NATIVE_CONFIG_UNSUPPORTED' },
+    );
+  }
+  assert.throws(
+    () =>
+      parseDshProviderCatalogueData({
+        providers: {
+          'custom-a': validRoute,
+          'bad-override': {
+            ...baseProviders['lan-unsecured'],
+            modelOverrides: JSON.parse('{"__proto__":{"name":"bad"}}'),
+          },
+        },
+        defaults: {},
+        source_hash: '0'.repeat(64),
+      }),
+    { code: 'NATIVE_CONFIG_UNSUPPORTED' },
+  );
+  // Also verify YAML __proto__ in cordis.patch.yml is rejected end-to-end.
+  await fs.writeFile(
+    path.join(f.profile, 'cordis.patch.yml'),
+    [
+      '- id: default',
+      '  config:',
+      '    provider: deepseek-account',
+      '    model: deepseek-flash',
+      '- insert:',
+      '    - id: pi-proto',
+      '      name: "@deepseek-ai/dsh-llm-pi-ai"',
+      '      config:',
+      '        providers:',
+      '          custom-a:',
+      '            apiKeyEnv: CUSTOM_A_KEY',
+      '            api: openai-completions',
+      '            baseURL: https://custom-a.fixture.invalid/v1',
+      '            compat:',
+      '              chatTemplateKwargs:',
+      '                __proto__: bad',
+      '            models:',
+      '              - id: custom-a-model',
+    ].join('\n'),
+  );
+  await assert.rejects(
+    loadLocalAgent({ location: f.dshPkg, profile: { node_id: 'local', provider: 'dsh' } }),
+    { code: 'NATIVE_CONFIG_UNSUPPORTED' },
+  );
+
+  // Clean non-HTTPS/protocol/modelOverrides sibling routes remain skippable without breaking valid routes.
+  const catalogWithCleanSiblings = parseDshProviderCatalogueData({
+    providers: {
+      'custom-a': validRoute,
+      'google-sibling': {
+        apiKeyEnv: 'GOOGLE_KEY',
+        api: 'google-generative-ai',
+        baseURL: 'https://generativelanguage.googleapis.com/v1beta',
+        modelOverrides: { 'gemini-2.5-pro': { contextWindow: 1000000 } },
+      },
+      'lan-sibling': baseProviders['lan-unsecured'],
+    },
+    defaults: {},
+    source_hash: '0'.repeat(64),
+  });
+  assert.deepEqual(Object.keys(catalogWithCleanSiblings.providers), ['custom-a']);
+
+  // 5. Only deepseek-official available with deepseek-account default: falls back to deepseek-official
+  // without leaking deepseek-flash, and still requires DEEPSEEK_API_KEY at runtime.
+  await fs.writeFile(
+    path.join(f.profile, 'cordis.patch.yml'),
+    JSON.stringify([
+      { id: 'default', config: { provider: 'deepseek-account', model: 'deepseek-flash' } },
+    ]),
+  );
+  const officialOnly = await loadLocalAgent({
+    location: f.dshPkg,
+    profile: { node_id: 'local', provider: 'dsh' },
+  });
+  assert.equal(officialOnly.profile.native_config?.kind, 'dsh');
+  if (officialOnly.profile.native_config?.kind !== 'dsh') throw new Error();
+  assert.equal(officialOnly.profile.native_config.provider, 'deepseek-official');
+  assert.equal(officialOnly.catalog.current_model, null);
+  assert.equal(officialOnly.catalog.current_model_provider, null);
+  await fs.writeFile(path.join(f.home, '.credentials.yaml'), 'version: 1\nrefs: {}\n');
+  const officialProfile = agentProfileSchema.parse({
+    ...officialOnly.profile,
+    id: 'official-only-dsh',
+    name: 'DSH Official',
+  });
+  await assert.rejects(
+    nativeAgentEnvironment('dsh', runtimeSettings(officialProfile), {}, dshNativeResolutionOptions(officialProfile)),
+    { code: 'ENVIRONMENT_UNAVAILABLE' },
+  );
+
+  // 6. Zero supported routes with deepseek-account default must STILL fail NATIVE_CONFIG_UNSUPPORTED.
+  await writeProfilePatch(
+    { 'lan-unsecured': baseProviders['lan-unsecured'] },
+    [{ id: 'official', disabled: true }],
+  );
+  await assert.rejects(
+    loadLocalAgent({ location: f.dshPkg, profile: { node_id: 'local', provider: 'dsh' } }),
+    { code: 'NATIVE_CONFIG_UNSUPPORTED' },
+  );
+  await fs.writeFile(
+    path.join(f.profile, 'cordis.patch.yml'),
+    JSON.stringify([
+      { id: 'official', disabled: true },
+      { id: 'default', config: { provider: 'deepseek-account', model: 'deepseek-flash' } },
+    ]),
+  );
+  await assert.rejects(
+    loadLocalAgent({ location: f.dshPkg, profile: { node_id: 'local', provider: 'dsh' } }),
+    { code: 'NATIVE_CONFIG_UNSUPPORTED' },
+  );
 });

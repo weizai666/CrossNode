@@ -133,6 +133,49 @@ test('DSH only walks the selected provider without leaking defaults or nested ro
   assert.equal(dshModels(input, 'absent').reason, 'MODEL_CATALOG_EMPTY');
 });
 
+test('DSH unscoped catalog clears defaults belonging to an unsupported or absent provider route', () => {
+  const unsupportedDefault = dshModels({
+    providers: {
+      'deepseek-official': { models: [{ id: 'deepseek-flash' }, { id: 'deepseek-chat' }] },
+      qwen38: { models: [{ id: 'qwen-3.8' }] },
+    },
+    defaults: { provider: 'deepseek-account', model: 'deepseek-flash', reasoningEffort: 'high' },
+  });
+  assert.equal(unsupportedDefault.reason, null);
+  assert.equal(unsupportedDefault.current_model, null);
+  assert.equal(unsupportedDefault.current_model_provider, null);
+  assert.equal(unsupportedDefault.current_reasoning_effort, null);
+  assert.deepEqual(
+    unsupportedDefault.models.map((m) => [m.provider, m.id, m.is_default]),
+    [
+      ['deepseek-official', 'deepseek-flash', false],
+      ['deepseek-official', 'deepseek-chat', false],
+      ['qwen38', 'qwen-3.8', false],
+    ],
+  );
+
+  // Effort-only default from an unsupported provider must not leak either.
+  const effortOnly = dshModels({
+    providers: { qwen38: { models: [{ id: 'qwen-3.8' }] } },
+    defaults: { provider: 'deepseek-account', reasoningEffort: 'max' },
+  });
+  assert.equal(effortOnly.current_model, null);
+  assert.equal(effortOnly.current_reasoning_effort, null);
+
+  // Supported default provider continues to be surfaced normally.
+  const supported = dshModels({
+    providers: {
+      'deepseek-official': { models: [{ id: 'deepseek-chat' }] },
+      qwen38: { models: [{ id: 'qwen-3.8' }] },
+    },
+    defaults: { provider: 'qwen38', model: 'qwen-3.8', reasoningEffort: 'low' },
+  });
+  assert.equal(supported.current_model, 'qwen-3.8');
+  assert.equal(supported.current_model_provider, 'qwen38');
+  assert.equal(supported.current_reasoning_effort, 'low');
+  assert.equal(supported.models.find((m) => m.id === 'qwen-3.8')?.is_default, true);
+});
+
 test('DSH budgets count selected provider data and still protect unscoped reads', () => {
   const deep = Array.from({ length: 20 }).reduce<object>(child => ({ child }), {});
   for (const large of [

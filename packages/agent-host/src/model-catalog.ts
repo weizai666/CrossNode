@@ -255,6 +255,7 @@ export function dshModels(input: unknown, selectedProvider?: string): ModelCatal
   out.source = 'native_configuration';
   let visited = 0;
   let limitExceeded = false;
+  let currentEffortProvider: string | null = null;
   function walk(value: unknown, depth = 0) {
     if (!value || typeof value !== 'object') return;
     if (++visited > 20000 || depth > 18) {
@@ -275,8 +276,10 @@ export function dshModels(input: unknown, selectedProvider?: string): ModelCatal
       out.current_model = v.model;
       out.current_model_provider = v.provider;
     }
-    if (inScope && typeof v.reasoningEffort === 'string' && effortId.test(v.reasoningEffort))
+    if (inScope && typeof v.reasoningEffort === 'string' && effortId.test(v.reasoningEffort)) {
       out.current_reasoning_effort = v.reasoningEffort;
+      currentEffortProvider = typeof v.provider === 'string' ? v.provider : null;
+    }
     if (v.providers && typeof v.providers === 'object')
       for (const [provider, p] of Object.entries(v.providers) as any) {
         if (!identifier.test(provider) || !Array.isArray(p?.models)) continue;
@@ -309,6 +312,18 @@ export function dshModels(input: unknown, selectedProvider?: string): ModelCatal
   walk(input);
   // A bounded reader must never present a silently truncated list as complete.
   if (limitExceeded) return emptyModelCatalog('dsh', 'MODEL_CATALOG_LIMIT');
+  // Never surface defaults belonging to an unsupported/absent route (e.g. deepseek-account)
+  // onto supported routes in the catalog.
+  const availableProviders = new Set(
+    out.models.map((m) => m.provider).filter((p): p is string => typeof p === 'string'),
+  );
+  if (out.current_model_provider && !availableProviders.has(out.current_model_provider)) {
+    out.current_model = null;
+    out.current_model_provider = null;
+    out.current_reasoning_effort = null;
+  } else if (currentEffortProvider && !availableProviders.has(currentEffortProvider)) {
+    out.current_reasoning_effort = null;
+  }
   for (const model of out.models)
     model.is_default =
       model.id === out.current_model &&
