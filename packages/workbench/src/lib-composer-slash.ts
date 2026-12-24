@@ -1,11 +1,13 @@
-import { toTraditionalZh, type Locale } from './lib-i18n.ts';
+import { t as tr, toTraditionalZh, type Locale } from './lib-i18n.ts';
 import {
   composerSegmentsHasContent,
+  composerSegmentsLength,
   composerSegmentsPlainText,
   composerSegmentsQuotes,
   formatComposerSegments,
   formatQuotedMessage,
   normalizeComposerSegments,
+  sliceComposerSegments,
   type ComposerQuoteItem,
   type ComposerSegment,
   type ComposerSelectionRange,
@@ -14,12 +16,24 @@ import {
 export interface SlashCommandDescriptor {
   name: string;
   aliases?: string[];
+  /** Additional searchable terms (e.g. extension ID + display name) matched during non-exact fuzzy filtering. */
+  searchTerms?: readonly string[];
+  /** When true, selecting the item inserts `/<name> ` inline at the trigger range instead of promoting to a leading chip or executing an RPC. */
+  inlineInsert?: boolean;
   disabled?: boolean;
   acceptsArgument?: boolean;
   requiresArgument?: boolean;
   stageArgument?: boolean;
   preserveArgument?: boolean;
   nativeInput?: boolean | ((argument: string) => boolean);
+}
+
+export interface ComposerInlineSlashTrigger {
+  query: string;
+  /** Full-document model offset of the trigger `/`. */
+  triggerStart: number;
+  /** Full-document model offset immediately after the matched `/query` token (including absorbed continuation). */
+  triggerEnd: number;
 }
 
 export interface ComposerSlashState<T extends SlashCommandDescriptor> {
@@ -29,6 +43,8 @@ export interface ComposerSlashState<T extends SlashCommandDescriptor> {
   chipPrefixLength: number;
   chipArgsText: string;
   chipSegments: ComposerSegment[];
+  /** Active inline `/` trigger inside an active leading chip's body (for `inlineInsert` skills), or null. */
+  chipInlineTrigger: ComposerInlineSlashTrigger | null;
   matched: boolean;
   matchMode: 'prefix' | 'full' | 'inline' | null;
   query: string;
@@ -46,16 +62,92 @@ export interface ComposerSlashState<T extends SlashCommandDescriptor> {
   restCaretOffset: number;
 }
 
+const SLASH_TOKEN_SEP_RE = /[-_:.]/;
+
+function matchesTokenPrefix(candidate: string, query: string): boolean {
+  for (let i = 1; i < candidate.length; i++) {
+    if (SLASH_TOKEN_SEP_RE.test(candidate[i - 1]!) && !SLASH_TOKEN_SEP_RE.test(candidate[i]!)) {
+      if (candidate.startsWith(query, i)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Computes a match rank for a slash command against `query` (lower is better, `null` = no match):
+ * - `exact === true`: strict exact match against `name` / `aliases` only (rank 0).
+ * - `exact === false`:
+ *   - empty query -> 0 (preserves original list order)
+ *   - 0: exact match on `name` / `aliases` / `searchTerms`
+ *   - 1: prefix match
+ *   - 2: token-prefix match (after `-`, `_`, `:`, `.`)
+ *   - 3: substring match
+ */
+export function slashMatchRank(
+  command: Pick<SlashCommandDescriptor, 'name' | 'aliases' | 'searchTerms'>,
+  query: string,
+  exact: boolean,
+): number | null {
+  const normalized = query.toLowerCase();
+  if (exact) {
+    const exactNames = [command.name, ...(command.aliases ?? [])];
+    return exactNames.some((name) => name.toLowerCase() === normalized) ? 0 : null;
+  }
+  if (!normalized) return 0;
+  const candidates = [
+    command.name,
+    ...(command.aliases ?? []),
+    ...(command.searchTerms ?? []),
+  ];
+  let best: number | null = null;
+  for (const raw of candidates) {
+    const candidate = raw.toLowerCase();
+    if (!candidate) continue;
+    let rank: number | null = null;
+    if (candidate === normalized) {
+      rank = 0;
+    } else if (candidate.startsWith(normalized)) {
+      rank = 1;
+    } else if (matchesTokenPrefix(candidate, normalized)) {
+      rank = 2;
+    } else if (candidate.includes(normalized)) {
+      rank = 3;
+    }
+    if (rank !== null && (best === null || rank < best)) {
+      best = rank;
+      if (best === 0) break;
+    }
+  }
+  return best;
+}
+
 export function slashMatchesCommand(
-  command: Pick<SlashCommandDescriptor, 'name' | 'aliases'>,
+  command: Pick<SlashCommandDescriptor, 'name' | 'aliases' | 'searchTerms'>,
   query: string,
   exact: boolean,
 ): boolean {
-  const names = [command.name, ...(command.aliases ?? [])].map((name) => name.toLowerCase());
-  return exact ? names.includes(query) : names.some((name) => name.startsWith(query));
+  return slashMatchRank(command, query, exact) !== null;
+}
+
+/** Filters and stably sorts slash commands by match rank (exact > prefix > token-prefix > substring). */
+export function filterSlashCommands<
+  T extends Pick<SlashCommandDescriptor, 'name' | 'aliases' | 'searchTerms'>,
+>(commands: readonly T[], query: string, exact: boolean): T[] {
+  const normalized = query.toLowerCase();
+  if (!exact && !normalized) return [...commands];
+  const ranked: Array<{ command: T; rank: number }> = [];
+  for (const command of commands) {
+    const rank = slashMatchRank(command, normalized, exact);
+    if (rank !== null) ranked.push({ command, rank });
+  }
+  if (!exact && ranked.length > 1) {
+    ranked.sort((a, b) => a.rank - b.rank);
+  }
+  return ranked.map((entry) => entry.command);
 }
 
 export function slashCommandSupportsChip(command: SlashCommandDescriptor): boolean {
+  if (command.inlineInsert) return false;
   return Boolean(
     command.acceptsArgument ||
       command.preserveArgument ||
@@ -65,6 +157,7 @@ export function slashCommandSupportsChip(command: SlashCommandDescriptor): boole
 }
 
 export function slashCommandAcceptsArgs(command: SlashCommandDescriptor, args: string): boolean {
+  if (command.inlineInsert) return true;
   return Boolean(
     command.acceptsArgument ||
       command.preserveArgument ||
@@ -92,6 +185,56 @@ export function buildStagedSlashSegments(
 
 export function buildStagedSlashText(commandName: string, restText: string): string {
   return '/' + commandName + ' ' + restText;
+}
+
+/**
+ * Replaces `[triggerStart, triggerEnd)` in plain text with `/<commandName> ` (avoiding a
+ * duplicate space if a space already follows `triggerEnd`) and returns the new caret offset.
+ */
+export function buildInlineSlashText(
+  text: string,
+  triggerStart: number,
+  triggerEnd: number,
+  commandName: string,
+): { text: string; caret: number } {
+  const start = Math.max(0, Math.min(triggerStart, text.length));
+  const end = Math.max(start, Math.min(triggerEnd, text.length));
+  const before = text.slice(0, start);
+  const after = text.slice(end);
+  const hasFollowingSpace = after.startsWith(' ');
+  const inserted = hasFollowingSpace ? '/' + commandName : '/' + commandName + ' ';
+  return {
+    text: before + inserted + after,
+    caret: start + 1 + commandName.length + 1,
+  };
+}
+
+/**
+ * Replaces `[triggerStart, triggerEnd)` in rich segments with `/<commandName> ` (avoiding a
+ * duplicate space if a space already follows `triggerEnd`) while preserving quotes and mentions.
+ */
+export function buildInlineSlashSegments(
+  segments: readonly ComposerSegment[],
+  triggerStart: number,
+  triggerEnd: number,
+  commandName: string,
+): { segments: ComposerSegment[]; caret: number } {
+  const total = composerSegmentsLength(segments);
+  const start = Math.max(0, Math.min(triggerStart, total));
+  const end = Math.max(start, Math.min(triggerEnd, total));
+  const before = sliceComposerSegments(segments, 0, start);
+  const after = sliceComposerSegments(segments, end, total);
+  const afterFirst = after[0];
+  const hasFollowingSpace = afterFirst?.type === 'text' && afterFirst.text.startsWith(' ');
+  const inserted = hasFollowingSpace ? '/' + commandName : '/' + commandName + ' ';
+  return {
+    segments: normalizeComposerSegments([
+      ...before,
+      { type: 'text', text: inserted },
+      ...after,
+    ]),
+    caret: start + 1 + commandName.length + 1,
+  };
 }
 
 export interface SentSlashCommandInfo {
@@ -219,6 +362,7 @@ function emptySlashState<T extends SlashCommandDescriptor>(): ComposerSlashState
     chipPrefixLength: 0,
     chipArgsText: '',
     chipSegments: [],
+    chipInlineTrigger: null,
     matched: false,
     matchMode: null,
     query: '',
@@ -232,6 +376,75 @@ function emptySlashState<T extends SlashCommandDescriptor>(): ComposerSlashState
     triggerEnd: null,
     restCaretOffset: 0,
   };
+}
+
+interface ScannedInlineSlashMatch {
+  query: string;
+  segIndex: number;
+  segStart: number;
+  slashLocalIdx: number;
+  tokenEndLocal: number;
+  triggerStart: number;
+  triggerEnd: number;
+}
+
+function scanInlineSlashTrigger<T extends SlashCommandDescriptor>(
+  docSegments: readonly ComposerSegment[],
+  localCollapsedCaret: number,
+  commands: readonly T[],
+  baseOffset: number,
+  allowLeadingPos: boolean,
+): ScannedInlineSlashMatch | null {
+  let segStart = 0;
+  for (let segIndex = 0; segIndex < docSegments.length; segIndex++) {
+    const seg = docSegments[segIndex]!;
+    const segLen = seg.type === 'text' ? seg.text.length : 1;
+    const segEnd = segStart + segLen;
+    if (seg.type === 'text' && localCollapsedCaret > segStart && localCollapsedCaret <= segEnd) {
+      const segText = seg.text;
+      const localCaret = localCollapsedCaret - segStart;
+      let pos = localCaret;
+      while (pos > 0 && INLINE_SLASH_QUERY_CHAR_RE.test(segText[pos - 1]!)) {
+        pos -= 1;
+      }
+      if (pos > 0 && segText[pos - 1] === '/') {
+        const slashLocalIdx = pos - 1;
+        const isLeadingPos =
+          !allowLeadingPos && segIndex === 0 && /^\s*$/.test(segText.slice(0, slashLocalIdx));
+        const blockedByPrev =
+          slashLocalIdx > 0 && INLINE_SLASH_PREV_BLOCK_RE.test(segText[slashLocalIdx - 1]!);
+        if (!isLeadingPos && !blockedByPrev) {
+          const between = segText.slice(pos, localCaret);
+          const query = between.toLowerCase();
+          let tokenEndLocal = localCaret;
+          if (query.length > 0) {
+            const afterCaret = segText.slice(localCaret);
+            const tokenCont = afterCaret.match(/^[a-zA-Z0-9_:-]+/);
+            if (tokenCont) {
+              const combinedToken = (between + tokenCont[0]).toLowerCase();
+              if (commands.some((cmd) => slashMatchesCommand(cmd, combinedToken, false))) {
+                tokenEndLocal = localCaret + tokenCont[0].length;
+              }
+            }
+          }
+          if (segText[tokenEndLocal] !== '/') {
+            return {
+              query,
+              segIndex,
+              segStart,
+              slashLocalIdx,
+              tokenEndLocal,
+              triggerStart: baseOffset + segStart + slashLocalIdx,
+              triggerEnd: baseOffset + segStart + tokenEndLocal,
+            };
+          }
+        }
+      }
+      break;
+    }
+    segStart = segEnd;
+  }
+  return null;
 }
 
 export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
@@ -290,6 +503,26 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
       const hasTrailingContent = useRichQuotes
         ? composerSegmentsHasContent(chipSegments)
         : Boolean(restFirstTrimmedLead.trim()) || hasLegacyQuotes;
+      let chipInlineTrigger: ComposerInlineSlashTrigger | null = null;
+      if (collapsedCaret !== null && collapsedCaret > chipPrefix.length) {
+        const inlineCommands = commands.filter((cmd) => cmd.inlineInsert);
+        if (inlineCommands.length > 0) {
+          const scanned = scanInlineSlashTrigger(
+            chipSegments,
+            collapsedCaret - chipPrefix.length,
+            inlineCommands,
+            chipPrefix.length,
+            true,
+          );
+          if (scanned) {
+            chipInlineTrigger = {
+              query: scanned.query,
+              triggerStart: scanned.triggerStart,
+              triggerEnd: scanned.triggerEnd,
+            };
+          }
+        }
+      }
       return {
         chipActive: true,
         chipCommand,
@@ -297,6 +530,7 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
         chipPrefixLength: chipPrefix.length,
         chipArgsText: chipRestFirst,
         chipSegments,
+        chipInlineTrigger,
         matched: true,
         matchMode: 'full',
         query: chipRawName.toLowerCase(),
@@ -366,6 +600,7 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
             chipPrefixLength: 0,
             chipArgsText: '',
             chipSegments: [],
+            chipInlineTrigger: null,
             matched: true,
             matchMode: 'prefix',
             query,
@@ -387,132 +622,50 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
   // 3) Inline mode: user is typing `/` or `/query` at a non-leading caret position inside any text
   // segment (after whitespace, newline, CJK, punctuation, or an inline quote/`@Agent` segment).
   if (collapsedCaret !== null) {
-    let segStart = 0;
-    for (let segIndex = 0; segIndex < docSegments.length; segIndex++) {
+    const scanned = scanInlineSlashTrigger(docSegments, collapsedCaret, commands, 0, false);
+    if (scanned) {
+      const { query, segIndex, segStart, slashLocalIdx, tokenEndLocal, triggerStart, triggerEnd } =
+        scanned;
       const seg = docSegments[segIndex]!;
-      const segLen = seg.type === 'text' ? seg.text.length : 1;
-      const segEnd = segStart + segLen;
-      if (seg.type === 'text' && collapsedCaret > segStart && collapsedCaret <= segEnd) {
-        const segText = seg.text;
-        const localCaret = collapsedCaret - segStart;
-        let pos = localCaret;
-        while (pos > 0 && INLINE_SLASH_QUERY_CHAR_RE.test(segText[pos - 1]!)) {
-          pos -= 1;
-        }
-        if (pos > 0 && segText[pos - 1] === '/') {
-          const slashLocalIdx = pos - 1;
-          const isLeadingPos = segIndex === 0 && /^\s*$/.test(segText.slice(0, slashLocalIdx));
-          const blockedByPrev =
-            slashLocalIdx > 0 && INLINE_SLASH_PREV_BLOCK_RE.test(segText[slashLocalIdx - 1]!);
-          if (!isLeadingPos && !blockedByPrev) {
-            const between = segText.slice(pos, localCaret);
-            const query = between.toLowerCase();
-            let tokenEndLocal = localCaret;
-            if (query.length > 0) {
-              const afterCaret = segText.slice(localCaret);
-              const tokenCont = afterCaret.match(/^[a-zA-Z0-9_:-]+/);
-              if (tokenCont) {
-                const combinedToken = (between + tokenCont[0]).toLowerCase();
-                if (commands.some((cmd) => slashMatchesCommand(cmd, combinedToken, false))) {
-                  tokenEndLocal = localCaret + tokenCont[0].length;
-                }
-              }
-            }
-            if (segText[tokenEndLocal] !== '/') {
-              const prevSegs = docSegments.slice(0, segIndex);
-              const nextSegs = docSegments.slice(segIndex + 1);
-              let cleanBefore = segText.slice(0, slashLocalIdx);
-              let cleanAfter = segText.slice(tokenEndLocal);
-              const beforeEndsSpace = /[ \t]$/.test(cleanBefore);
-              const afterStartsSpace = /^[ \t]/.test(cleanAfter);
-              const atLineOrDocEnd =
-                cleanAfter.startsWith('\n') || (cleanAfter.length === 0 && nextSegs.length === 0);
+      const segText = seg.type === 'text' ? seg.text : '';
+      const prevSegs = docSegments.slice(0, segIndex);
+      const nextSegs = docSegments.slice(segIndex + 1);
+      let cleanBefore = segText.slice(0, slashLocalIdx);
+      let cleanAfter = segText.slice(tokenEndLocal);
+      const beforeEndsSpace = /[ \t]$/.test(cleanBefore);
+      const afterStartsSpace = /^[ \t]/.test(cleanAfter);
+      const atLineOrDocEnd =
+        cleanAfter.startsWith('\n') || (cleanAfter.length === 0 && nextSegs.length === 0);
 
-              if (beforeEndsSpace && afterStartsSpace) {
-                const beforeIsLineIndent = /(?:^|\n)[ \t]+$/.test(cleanBefore);
-                cleanBefore = beforeIsLineIndent ? cleanBefore : cleanBefore.replace(/[ \t]+$/, ' ');
-                cleanAfter = cleanAfter.replace(/^[ \t]+/, '');
-              } else if (beforeEndsSpace && atLineOrDocEnd) {
-                cleanBefore = cleanBefore.replace(/[ \t]+$/, '');
-              } else if (afterStartsSpace && cleanBefore.endsWith('\n')) {
-                cleanAfter = cleanAfter.replace(/^[ \t]+/, '');
-              }
-
-              const mergedSegText = cleanBefore + cleanAfter;
-              const restSegments = normalizeComposerSegments([
-                ...prevSegs,
-                ...(mergedSegText ? [{ type: 'text' as const, text: mergedSegText }] : []),
-                ...nextSegs,
-              ]);
-              const restCaretOffset = segStart + cleanBefore.length;
-              const restText = useRichQuotes ? composerSegmentsPlainText(restSegments) : mergedSegText;
-              const hasRichQuotes = useRichQuotes && composerSegmentsQuotes(restSegments).length > 0;
-              const hasLegacyQuotes = !useRichQuotes && legacyQuotes.length > 0;
-              const args = useRichQuotes
-                ? formatComposerSegments(restSegments)
-                : hasLegacyQuotes
-                  ? formatQuotedMessage(legacyQuotes, mergedSegText.trim())
-                  : mergedSegText;
-              const hasTrailingContent = useRichQuotes
-                ? composerSegmentsHasContent(restSegments)
-                : Boolean(mergedSegText.trim()) || hasLegacyQuotes;
-
-              return {
-                chipActive: false,
-                chipCommand: undefined,
-                chipRawName: '',
-                chipPrefixLength: 0,
-                chipArgsText: '',
-                chipSegments: [],
-                matched: true,
-                matchMode: 'inline',
-                query,
-                args,
-                restText,
-                restSegments,
-                hasTrailingContent,
-                hasTrailingQuotes: hasRichQuotes || hasLegacyQuotes,
-                exactFilter: false,
-                triggerStart: segStart + slashLocalIdx,
-                triggerEnd: segStart + tokenEndLocal,
-                restCaretOffset,
-              };
-            }
-          }
-        }
-        break;
+      if (beforeEndsSpace && afterStartsSpace) {
+        const beforeIsLineIndent =
+          segIndex === 0 ? /(?:^|\n)[ \t]+$/.test(cleanBefore) : /\n[ \t]+$/.test(cleanBefore);
+        cleanBefore = beforeIsLineIndent ? cleanBefore : cleanBefore.replace(/[ \t]+$/, ' ');
+        cleanAfter = cleanAfter.replace(/^[ \t]+/, '');
+      } else if (beforeEndsSpace && atLineOrDocEnd) {
+        cleanBefore = cleanBefore.replace(/[ \t]+$/, '');
+      } else if (afterStartsSpace && cleanBefore.endsWith('\n')) {
+        cleanAfter = cleanAfter.replace(/^[ \t]+/, '');
       }
-      segStart = segEnd;
-    }
-  }
 
-  // 4) Full-text fallback (leading `/` only):
-  // - Always allowed when `selection === null` (e.g. programmatic fill or before selection sync).
-  // - When caret is known and outside the prefix (Branch 2 didn't match), only match when a
-  //   non-empty command token is present with whitespace (e.g. `/compact foo` no-arg warning)
-  //   or without trailing content (e.g. `|/plan`), never when caret moved into body after `/ `.
-  const fullMatch = leadSlash ? firstText.match(/^\s*\/([a-zA-Z0-9_:-]*)(?:\s+([\s\S]*))?$/) : null;
-  if (fullMatch && leadSlash) {
-    const query = (fullMatch[1] ?? '').toLowerCase();
-    const hasSpace = /^\s*\/[a-zA-Z0-9_:-]*\s/.test(firstText);
-    const restFirstRaw = (fullMatch[2] ?? '').replace(/^[ \t]+/, '');
-    const restSegments = normalizeComposerSegments([
-      ...(restFirstRaw ? [{ type: 'text' as const, text: restFirstRaw }] : []),
-      ...trailingSegs,
-    ]);
-    const hasRichQuotes = useRichQuotes && composerSegmentsQuotes(restSegments).length > 0;
-    const hasLegacyQuotes = !useRichQuotes && legacyQuotes.length > 0;
-    const args = useRichQuotes
-      ? formatComposerSegments(restSegments)
-      : hasLegacyQuotes
-        ? formatQuotedMessage(legacyQuotes, restFirstRaw.trim())
-        : restFirstRaw;
-    const hasTrailingContent = useRichQuotes
-      ? composerSegmentsHasContent(restSegments)
-      : Boolean(restFirstRaw.trim()) || hasLegacyQuotes;
-    if (selection === null || (query.length > 0 && (hasSpace || !hasTrailingContent))) {
-      const exactFilter = query.length > 0 && hasSpace && hasTrailingContent;
-      const slashIdx = leadSlash[1]!.length;
+      const mergedSegText = cleanBefore + cleanAfter;
+      const restSegments = normalizeComposerSegments([
+        ...prevSegs,
+        ...(mergedSegText ? [{ type: 'text' as const, text: mergedSegText }] : []),
+        ...nextSegs,
+      ]);
+      const restCaretOffset = segStart + cleanBefore.length;
+      const restText = useRichQuotes ? composerSegmentsPlainText(restSegments) : mergedSegText;
+      const hasRichQuotes = useRichQuotes && composerSegmentsQuotes(restSegments).length > 0;
+      const hasLegacyQuotes = !useRichQuotes && legacyQuotes.length > 0;
+      const args = useRichQuotes
+        ? formatComposerSegments(restSegments)
+        : hasLegacyQuotes
+          ? formatQuotedMessage(legacyQuotes, mergedSegText.trim())
+          : mergedSegText;
+      const hasTrailingContent = useRichQuotes
+        ? composerSegmentsHasContent(restSegments)
+        : Boolean(mergedSegText.trim()) || hasLegacyQuotes;
 
       return {
         chipActive: false,
@@ -521,21 +674,221 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
         chipPrefixLength: 0,
         chipArgsText: '',
         chipSegments: [],
+        chipInlineTrigger: null,
         matched: true,
-        matchMode: 'full',
+        matchMode: 'inline',
         query,
         args,
-        restText: restFirstRaw,
+        restText,
         restSegments,
         hasTrailingContent,
         hasTrailingQuotes: hasRichQuotes || hasLegacyQuotes,
-        exactFilter,
-        triggerStart: slashIdx,
-        triggerEnd: slashIdx + 1 + query.length,
-        restCaretOffset: 0,
+        exactFilter: false,
+        triggerStart,
+        triggerEnd,
+        restCaretOffset,
       };
     }
   }
 
+  // 4) Full-text fallback (leading `/` only):
+  // - Always allowed when `selection === null` (e.g. programmatic fill or before selection sync).
+  // - When caret is known and outside the prefix (Branch 2 didn't match), only match when a
+  //   non-empty command token is present with whitespace (e.g. `/compact foo` no-arg warning)
+  //   or without trailing content (e.g. `|/plan`), never when caret moved into body after `/ `.
+  // - Inline-insert extension skills followed by whitespace (e.g. `/wrangler ` or `/wrangler deploy`)
+  //   must NOT re-open the slash menu or block plain-text sending.
+  const fullMatch = leadSlash ? firstText.match(/^\s*\/([a-zA-Z0-9_:-]*)(?:\s+([\s\S]*))?$/) : null;
+  if (fullMatch && leadSlash) {
+    const query = (fullMatch[1] ?? '').toLowerCase();
+    const hasSpace = /^\s*\/[a-zA-Z0-9_:-]*\s/.test(firstText);
+    const matchesInlineSkillWithSpace =
+      hasSpace &&
+      query.length > 0 &&
+      commands.some((cmd) => cmd.inlineInsert && slashMatchesCommand(cmd, query, true)) &&
+      !commands.some((cmd) => !cmd.inlineInsert && slashMatchesCommand(cmd, query, true));
+    if (!matchesInlineSkillWithSpace) {
+      const restFirstRaw = (fullMatch[2] ?? '').replace(/^[ \t]+/, '');
+      const restSegments = normalizeComposerSegments([
+        ...(restFirstRaw ? [{ type: 'text' as const, text: restFirstRaw }] : []),
+        ...trailingSegs,
+      ]);
+      const hasRichQuotes = useRichQuotes && composerSegmentsQuotes(restSegments).length > 0;
+      const hasLegacyQuotes = !useRichQuotes && legacyQuotes.length > 0;
+      const args = useRichQuotes
+        ? formatComposerSegments(restSegments)
+        : hasLegacyQuotes
+          ? formatQuotedMessage(legacyQuotes, restFirstRaw.trim())
+          : restFirstRaw;
+      const hasTrailingContent = useRichQuotes
+        ? composerSegmentsHasContent(restSegments)
+        : Boolean(restFirstRaw.trim()) || hasLegacyQuotes;
+      if (selection === null || (query.length > 0 && (hasSpace || !hasTrailingContent))) {
+        const exactFilter = query.length > 0 && hasSpace && hasTrailingContent;
+        const slashIdx = leadSlash[1]!.length;
+
+        return {
+          chipActive: false,
+          chipCommand: undefined,
+          chipRawName: '',
+          chipPrefixLength: 0,
+          chipArgsText: '',
+          chipSegments: [],
+          chipInlineTrigger: null,
+          matched: true,
+          matchMode: 'full',
+          query,
+          args,
+          restText: restFirstRaw,
+          restSegments,
+          hasTrailingContent,
+          hasTrailingQuotes: hasRichQuotes || hasLegacyQuotes,
+          exactFilter,
+          triggerStart: slashIdx,
+          triggerEnd: slashIdx + 1 + query.length,
+          restCaretOffset: 0,
+        };
+      }
+    }
+  }
+
   return emptySlashState<T>();
+}
+
+export interface ExtensionSkillPreviewLike {
+  snapshot?: {
+    extensions?: ReadonlyArray<{
+      definition?: {
+        id?: string;
+        kind?: string;
+        enabled?: boolean;
+        metadata?: { name?: string; description?: string; version?: string };
+      };
+    }>;
+  } | null;
+  preview_extensions?: ReadonlyArray<{
+    definition?: {
+      id?: string;
+      kind?: string;
+      enabled?: boolean;
+      metadata?: { name?: string; description?: string; version?: string };
+    };
+  }> | null;
+}
+
+export interface ExtensionSkillSlashItem extends SlashCommandDescriptor {
+  name: string;
+  searchTerms: string[];
+  badge: string;
+  inlineInsert: true;
+  description: string;
+  argumentHint: string;
+  disabled: boolean;
+  run: () => boolean;
+}
+
+function clipSkillDescription(raw: string | undefined, version: string | undefined): string {
+  const normalized = (raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!normalized) return version ? `Skill v${version}` : 'Skill';
+  if (normalized.length <= 220) return normalized;
+  return normalized.slice(0, 219).trimEnd() + '…';
+}
+
+/**
+ * Projects enabled Crossnode skill extensions into inline-insertable composer slash items,
+ * deduplicating against built-in/native commands and disambiguating shared display names by ID.
+ */
+export function buildExtensionSkillSlashCommands(
+  preview: ExtensionSkillPreviewLike | null | undefined,
+  existingCommands: ReadonlyArray<Pick<SlashCommandDescriptor, 'name' | 'aliases'>>,
+  options: { blocked: boolean },
+): ExtensionSkillSlashItem[] {
+  const records = Array.isArray(preview?.snapshot?.extensions)
+    ? preview.snapshot.extensions
+    : Array.isArray(preview?.preview_extensions)
+      ? preview.preview_extensions
+      : [];
+  if (!records.length) return [];
+
+  const existingNames = new Set<string>();
+  for (const command of existingCommands) {
+    existingNames.add(command.name.toLowerCase());
+    for (const alias of command.aliases ?? []) {
+      existingNames.add(alias.toLowerCase());
+    }
+  }
+
+  type SkillCandidate = {
+    id: string;
+    metaName: string;
+    preferredName: string;
+    description: string;
+  };
+  const candidates: SkillCandidate[] = [];
+  for (const record of records) {
+    const def = record?.definition;
+    if (!def || def.kind !== 'skill' || def.enabled === false) continue;
+    const id = typeof def.id === 'string' ? def.id.trim() : '';
+    if (!id) continue;
+    const metaName = typeof def.metadata?.name === 'string' ? def.metadata.name.trim() : '';
+    const cleanMetaName = metaName.replace(/^\/+/, '');
+    const preferredName = cleanMetaName && !/\s/.test(cleanMetaName) ? cleanMetaName : id;
+    candidates.push({
+      id,
+      metaName,
+      preferredName,
+      description: clipSkillDescription(def.metadata?.description, def.metadata?.version),
+    });
+  }
+
+  // Deterministic ordering so an extension whose ID matches its display name keeps the canonical name
+  // when multiple extensions share the same `metadata.name`.
+  candidates.sort((a, b) => {
+    const aExact = a.id.toLowerCase() === a.preferredName.toLowerCase() ? 0 : 1;
+    const bExact = b.id.toLowerCase() === b.preferredName.toLowerCase() ? 0 : 1;
+    if (aExact !== bExact) return aExact - bExact;
+    return a.id.localeCompare(b.id);
+  });
+
+  const usedSkillNames = new Set<string>();
+  const out: ExtensionSkillSlashItem[] = [];
+  for (const candidate of candidates) {
+    const preferredKey = candidate.preferredName.toLowerCase();
+    if (existingNames.has(preferredKey)) continue;
+    let resolvedName = candidate.preferredName;
+    let resolvedKey = preferredKey;
+    if (usedSkillNames.has(resolvedKey)) {
+      resolvedName = candidate.id;
+      resolvedKey = candidate.id.toLowerCase();
+      if (existingNames.has(resolvedKey) || usedSkillNames.has(resolvedKey)) continue;
+    }
+    usedSkillNames.add(resolvedKey);
+
+    const searchTerms: string[] = [];
+    const seenTerms = new Set<string>();
+    for (const term of [candidate.id, candidate.metaName]) {
+      const key = term.toLowerCase();
+      if (term && !seenTerms.has(key)) {
+        seenTerms.add(key);
+        searchTerms.push(term);
+      }
+    }
+
+    out.push({
+      name: resolvedName,
+      searchTerms,
+      badge: 'Skill',
+      inlineInsert: true,
+      description: candidate.description,
+      argumentHint:
+        candidate.id !== resolvedName
+          ? candidate.id
+          : tr('插入 Skill 引用', 'Insert skill reference'),
+      disabled: options.blocked,
+      run: () => true,
+    });
+  }
+
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return out;
 }

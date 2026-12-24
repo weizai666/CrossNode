@@ -742,6 +742,7 @@
 .chat-slash-menu > button {
   display:flex;
   align-items:center;
+  gap:8px;
   width:100%;
   border:0;
   border-radius:7px;
@@ -758,11 +759,24 @@
 .chat-slash-menu > button[aria-disabled="true"] { opacity:.45; cursor:not-allowed; }
 .chat-slash-name {
   display:block;
+  flex:1;
   min-width:0;
   overflow:hidden;
   text-overflow:ellipsis;
   white-space:nowrap;
   font-weight:500;
+}
+.chat-slash-badge {
+  flex-shrink:0;
+  padding:1px 6px;
+  border-radius:999px;
+  border:1px solid var(--line-2);
+  background:var(--paper-2);
+  color:var(--ink-3);
+  font-size:11px;
+  line-height:1.35;
+  font-weight:500;
+  letter-spacing:0.01em;
 }
 .chat-slash-tooltip {
   position:fixed;

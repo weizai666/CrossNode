@@ -1,10 +1,10 @@
 import { t as tr, useLocale as useChatLocale } from './lib-i18n.ts';
 import { liveLabels } from './lib-chat-i18n.ts';
-import { useCallback, useEffect, useRef, useSyncExternalStore, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { intents, mutate, newId, read, replayIntent, type Data } from './lib-api.ts';
 import { href, useResource } from './lib-hooks.ts';
 import { useOnChange, useVisiblePoll } from './lib-hooks2.ts';
-import { useEventCallback, useStore } from './lib-store.ts';
+import { useEventCallback, useStore, useSystemTick } from './lib-store.ts';
 import { featureFlag, useCapabilities } from './lib-caps.ts';
 import { Button, ErrorNote, Notice, useAction } from './ui-kit.tsx';
 import { Icon } from './ui-icons.tsx';
@@ -22,11 +22,49 @@ import { modelCatalogKey, sharedModelCatalogCache } from './lib-model-catalog-ca
 import { modelCatalogLookupProfile } from './lib-model-catalog-profile.ts';
 import { codexFastChoice, selectedCatalogModel } from './lib-model-display.ts';
 import { buildConversationUpdateParams, updateConversationWithRebase } from './sessions/quick-settings.ts';
-import { KNOWN_SLASH_COMMAND_LABELS } from './lib-composer-slash.ts';
+import {
+  buildExtensionSkillSlashCommands,
+  KNOWN_SLASH_COMMAND_LABELS,
+} from './lib-composer-slash.ts';
 
 function nativeSlashLabel(name: string, fallback: string): string {
   const entry = KNOWN_SLASH_COMMAND_LABELS[name.toLowerCase()];
   return entry ? tr(entry.zh, entry.en) : fallback;
+}
+
+type ExtensionPreviewData = Data<'extensions.preview'>;
+type ExtensionProvider = 'claude' | 'codex' | 'dsh' | 'antigravity' | 'minimax' | 'zcode' | 'grok' | 'pi';
+const VALID_EXTENSION_PROVIDERS = new Set<ExtensionProvider>([
+  'claude',
+  'codex',
+  'dsh',
+  'antigravity',
+  'minimax',
+  'zcode',
+  'grok',
+  'pi',
+]);
+
+const EXT_SKILL_CACHE_MAX = 64;
+const EXT_SKILL_CACHE_TTL_MS = 30_000;
+const extSkillPreviewCache = new Map<string, { data: ExtensionPreviewData; at: number }>();
+
+function peekExtensionPreviewCache(key: string): { data: ExtensionPreviewData; fresh: boolean } | undefined {
+  const entry = extSkillPreviewCache.get(key);
+  if (!entry) return undefined;
+  extSkillPreviewCache.delete(key);
+  extSkillPreviewCache.set(key, entry);
+  return { data: entry.data, fresh: Date.now() - entry.at < EXT_SKILL_CACHE_TTL_MS };
+}
+
+function setExtensionPreviewCache(key: string, data: ExtensionPreviewData): void {
+  if (extSkillPreviewCache.has(key)) {
+    extSkillPreviewCache.delete(key);
+  } else if (extSkillPreviewCache.size >= EXT_SKILL_CACHE_MAX) {
+    const oldest = extSkillPreviewCache.keys().next().value;
+    if (oldest !== undefined) extSkillPreviewCache.delete(oldest);
+  }
+  extSkillPreviewCache.set(key, { data, at: Date.now() });
 }
 
 type Conversation = Data<'conversations.get'>;
@@ -118,7 +156,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
   ) => Promise<boolean>;
   children: (controls: { modeIndicator: ReactNode; busy: boolean; slashCommands: SlashCommand[] }) => ReactNode;
 }) {
-  useChatLocale();
+  const chatLocale = useChatLocale();
   const capabilities = useCapabilities();
   const compactEnabled = nativeCapabilities?.functions.compact.supported === true && featureFlag(capabilities, 'conversation_native_compaction') === true;
   const planEnabled = nativeCapabilities?.functions.plan.supported === true && featureFlag(capabilities, 'conversation_plan_mode') === true;
@@ -224,6 +262,69 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
   };
   const isAntigravity = c.agent_profile?.provider === 'antigravity';
   const codexFast = c.agent_profile?.provider === 'codex' && nativeCapabilities?.codex_modes?.fast_mode.supported === true;
+  const systemTick = useSystemTick();
+  const rawExtProvider = c.agent_profile?.provider;
+  const validExtensionProvider =
+    rawExtProvider && VALID_EXTENSION_PROVIDERS.has(rawExtProvider as ExtensionProvider)
+      ? (rawExtProvider as ExtensionProvider)
+      : null;
+  const extensionAgentProfileId = c.agent_profile_id ?? c.agent_profile?.id ?? undefined;
+  const extensionIds = c.settings?.extension_ids;
+  const disabledExtensionIds = c.settings?.disabled_extension_ids;
+  const extensionIdsKey = extensionIds ? extensionIds.join(',') : '__default__';
+  const disabledExtensionIdsKey = (disabledExtensionIds ?? []).join(',');
+  const extPreviewKey =
+    c.project_id && validExtensionProvider && extensionAgentProfileId
+      ? `${c.project_id}\0${validExtensionProvider}\0${extensionAgentProfileId}\0${extensionIdsKey}\0${disabledExtensionIdsKey}`
+      : null;
+  const extensionSelectionRef = useRef({ extensionIds, disabledExtensionIds });
+  extensionSelectionRef.current = { extensionIds, disabledExtensionIds };
+  const [extPreview, setExtPreview] = useState<ExtensionPreviewData | null>(() =>
+    extPreviewKey ? (peekExtensionPreviewCache(extPreviewKey)?.data ?? null) : null,
+  );
+  const lastExtSignalRef = useRef(systemTick);
+  useEffect(() => {
+    const signalChanged = lastExtSignalRef.current !== systemTick;
+    lastExtSignalRef.current = systemTick;
+    if (!extPreviewKey || !c.project_id || !validExtensionProvider || !extensionAgentProfileId) {
+      setExtPreview(null);
+      return;
+    }
+    const cached = peekExtensionPreviewCache(extPreviewKey);
+    setExtPreview(cached?.data ?? null);
+    if (!signalChanged && cached?.fresh) return;
+    const controller = new AbortController();
+    const { extensionIds: currentExtIds, disabledExtensionIds: currentDisabledExtIds } =
+      extensionSelectionRef.current;
+    read(
+      'extensions.preview',
+      {
+        project_id: c.project_id,
+        session_id: 'composer-slash-preview',
+        provider: validExtensionProvider,
+        agent_profile_id: extensionAgentProfileId,
+        ...(currentExtIds !== undefined ? { extension_ids: currentExtIds } : {}),
+        disabled_extension_ids: currentDisabledExtIds ?? [],
+      },
+      controller.signal,
+    )
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        setExtensionPreviewCache(extPreviewKey, data);
+        setExtPreview(data);
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        if (!cached) setExtPreview(null);
+      });
+    return () => controller.abort();
+  }, [
+    c.project_id,
+    extPreviewKey,
+    validExtensionProvider,
+    extensionAgentProfileId,
+    systemTick,
+  ]);
   const catalogKey = (isAntigravity || codexFast) && c.agent_profile
     ? modelCatalogKey(modelCatalogLookupProfile(c.agent_profile))
     : null;
@@ -537,7 +638,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
   }] : [];
 
   const dshNativePlan = c.agent_profile?.provider === 'dsh' && nativeCapabilities?.functions.plan.implementation === 'native';
-  const slashCommands: SlashCommand[] = [
+  const baseSlashCommands: SlashCommand[] = [
     ...swarmSlashCommands,
     ...(planEnabled ? [{
       name: 'plan',
@@ -583,6 +684,18 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     ...sideQuestionSlashCommands,
     ...nativeSlashCommands,
   ];
+  const existingCommandKey = baseSlashCommands
+    .map((command) => [command.name, ...(command.aliases ?? [])].join(','))
+    .join('|');
+  const extensionSkillCommands = useMemo(
+    () => {
+      void chatLocale;
+      return buildExtensionSkillSlashCommands(extPreview, baseSlashCommands, { blocked });
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [extPreview, existingCommandKey, blocked, chatLocale],
+  );
+  const slashCommands: SlashCommand[] = [...baseSlashCommands, ...extensionSkillCommands];
 
   return <>
     {g ? <div className="session-goal" data-status={g.status}>

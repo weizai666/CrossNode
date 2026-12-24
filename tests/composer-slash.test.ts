@@ -2,13 +2,19 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
   analyzeComposerSlash,
+  buildExtensionSkillSlashCommands,
+  buildInlineSlashSegments,
+  buildInlineSlashText,
   buildStagedSlashSegments,
   buildStagedSlashText,
   composerSegmentsHaveSlash,
+  filterSlashCommands,
   formatNativeSlashPayload,
   parseSentSlashCommand,
   slashCommandAcceptsArgs,
+  slashCommandSupportsChip,
   slashMatchesCommand,
+  slashMatchRank,
   type SlashCommandDescriptor,
 } from '../packages/workbench/src/lib-composer-slash.ts';
 import { mentionQuoteItem, type ComposerSegment } from '../packages/workbench/src/lib-quote.ts';
@@ -536,4 +542,485 @@ test('inline slash blocks URLs, paths, slash compounds, dates, comments, range s
   assert.equal(withActiveChip.chipActive, true);
   assert.equal(withActiveChip.chipCommand?.name, 'plan');
   assert.equal(withActiveChip.matchMode, 'full');
+  assert.equal(withActiveChip.chipInlineTrigger, null);
+});
+
+test('filterSlashCommands ranks exact > prefix > token-prefix > substring and preserves strict exact mode', () => {
+  const catalog: SlashCommandDescriptor[] = [
+    { name: 'aplane', inlineInsert: true },
+    { name: 'my-plan', inlineInsert: true },
+    { name: 'planner', inlineInsert: true },
+    { name: 'plan', acceptsArgument: true },
+    { name: 'new', aliases: ['clear'] },
+    { name: 'affiliate-article-writer', inlineInsert: true },
+    { name: 'lovebichon-article-writer', inlineInsert: true },
+    { name: 'anime-2d-h3-pipeline', inlineInsert: true },
+    { name: 'minimax-h3-video-reverse', inlineInsert: true },
+    { name: 'h3-prompt', inlineInsert: true },
+    { name: 'code-review', inlineInsert: true },
+    { name: 'my_skill:v2.0', inlineInsert: true },
+    {
+      name: 'apifox-success-case-builder-2',
+      searchTerms: ['apifox-success-case-builder-2', 'apifox-success-case-builder'],
+      inlineInsert: true,
+    },
+  ];
+
+  // Empty query preserves exact original ordering (built-ins before skills)
+  assert.deepEqual(
+    filterSlashCommands(catalog, '', false).map((c) => c.name),
+    catalog.map((c) => c.name),
+  );
+
+  // Multi-level rank ordering for 'plan': exact (0) > prefix (1) > token-prefix (2) > substring (3)
+  assert.deepEqual(
+    filterSlashCommands(catalog, 'plan', false).map((c) => c.name),
+    ['plan', 'planner', 'my-plan', 'aplane'],
+  );
+  assert.equal(slashMatchRank(catalog[3]!, 'plan', false), 0);
+  assert.equal(slashMatchRank(catalog[2]!, 'plan', false), 1);
+  assert.equal(slashMatchRank(catalog[1]!, 'plan', false), 2);
+  assert.equal(slashMatchRank(catalog[0]!, 'plan', false), 3);
+
+  // Token-prefix queries after '-', '_', ':', '.'
+  assert.deepEqual(
+    filterSlashCommands(catalog, 'writer', false).map((c) => c.name),
+    ['affiliate-article-writer', 'lovebichon-article-writer'],
+  );
+  assert.deepEqual(
+    filterSlashCommands(catalog, 'h3', false).map((c) => c.name),
+    ['h3-prompt', 'anime-2d-h3-pipeline', 'minimax-h3-video-reverse'],
+  );
+  assert.deepEqual(
+    filterSlashCommands(catalog, 'review', false).map((c) => c.name),
+    ['code-review'],
+  );
+  assert.deepEqual(
+    filterSlashCommands(catalog, 'v2', false).map((c) => c.name),
+    ['my_skill:v2.0'],
+  );
+  assert.deepEqual(
+    filterSlashCommands(catalog, 'apifox-success-case-builder', false).map((c) => c.name),
+    ['apifox-success-case-builder-2'],
+  );
+
+  // Exact mode strictly matches only name / aliases (never prefix, token-prefix, substring, or searchTerms)
+  assert.deepEqual(
+    filterSlashCommands(catalog, 'plan', true).map((c) => c.name),
+    ['plan'],
+  );
+  assert.deepEqual(
+    filterSlashCommands(catalog, 'clear', true).map((c) => c.name),
+    ['new'],
+  );
+  assert.deepEqual(filterSlashCommands(catalog, 'writer', true), []);
+  assert.deepEqual(filterSlashCommands(catalog, 'apifox-success-case-builder', true), []);
+});
+
+test('inlineInsert skills never activate chips, accept surrounding text, and insert cleanly in place', () => {
+  const skillCmd: SlashCommandDescriptor = {
+    name: 'wrangler',
+    inlineInsert: true,
+    searchTerms: ['wrangler'],
+  };
+  const apifoxCmd: SlashCommandDescriptor = {
+    name: 'apifox-cli',
+    inlineInsert: true,
+    searchTerms: ['apifox-cli'],
+  };
+  const mixedCommands: SlashCommandDescriptor[] = [...commands, skillCmd, apifoxCmd];
+
+  assert.equal(slashCommandSupportsChip(skillCmd), false);
+  assert.equal(slashCommandAcceptsArgs(skillCmd, '部署 worker'), true);
+
+  // Leading `/wrangler ` or `/wrangler deploy` does not trigger chip or re-open full-text menu
+  for (const [text, selection] of [
+    ['/wrangler ', { start: 10, end: 10 }],
+    ['/wrangler 帮我部署', { start: 14, end: 14 }],
+    ['/wrangler 帮我部署', null],
+  ] as const) {
+    const state = analyzeComposerSlash({
+      useRichQuotes: false,
+      segments: [],
+      text,
+      legacyQuotes: [],
+      selection,
+      commands: mixedCommands,
+    });
+    assert.equal(state.chipActive, false);
+    assert.equal(state.matched, false, `must not re-trigger for "${text}"`);
+  }
+
+  // Moving caret back inside `/wran|gler 帮我部署` still allows editing the token
+  const editLeadingSkill = analyzeComposerSlash({
+    useRichQuotes: false,
+    segments: [],
+    text: '/wrangler 帮我部署',
+    legacyQuotes: [],
+    selection: { start: 5, end: 5 },
+    commands: mixedCommands,
+  });
+  assert.equal(editLeadingSkill.matched, true);
+  assert.equal(editLeadingSkill.matchMode, 'prefix');
+  assert.equal(editLeadingSkill.triggerStart, 0);
+  assert.equal(editLeadingSkill.triggerEnd, 9);
+
+  // Plain-text inline replacements: beginning, mid-sentence with trailing space, CJK direct, multiple skills
+  assert.deepEqual(buildInlineSlashText('/apif', 0, 5, 'apifox-cli'), {
+    text: '/apifox-cli ',
+    caret: 12,
+  });
+  assert.deepEqual(buildInlineSlashText('请用 /apif 检查', 3, 8, 'apifox-cli'), {
+    text: '请用 /apifox-cli 检查',
+    caret: 15,
+  });
+  assert.deepEqual(buildInlineSlashText('请用/apif检查', 2, 7, 'apifox-cli'), {
+    text: '请用/apifox-cli 检查',
+    caret: 14,
+  });
+  const afterFirst = buildInlineSlashText('先用 /wr', 3, 6, 'wrangler');
+  assert.deepEqual(afterFirst, { text: '先用 /wrangler ', caret: 13 });
+  const secondDraft = afterFirst.text + '再用 /apif';
+  const afterSecond = buildInlineSlashText(secondDraft, 16, 21, 'apifox-cli');
+  assert.deepEqual(afterSecond, {
+    text: '先用 /wrangler 再用 /apifox-cli ',
+    caret: 28,
+  });
+
+  // Rich-segment inline replacement preserves quotes and mentions with exact caret
+  const q1 = { id: 'q-inline-skill', text: '接口返回 500' };
+  const mention = mentionQuoteItem('m-codex', {
+    profileId: 'p-codex',
+    provider: 'codex',
+    name: 'Codex',
+  });
+  const richDoc: ComposerSegment[] = [
+    { type: 'quote', quote: mention },
+    { type: 'text', text: ' 请用 /apif ' },
+    { type: 'quote', quote: q1 },
+  ];
+  const richRes = buildInlineSlashSegments(richDoc, 5, 10, 'apifox-cli');
+  assert.deepEqual(richRes.segments, [
+    { type: 'quote', quote: mention },
+    { type: 'text', text: ' 请用 /apifox-cli ' },
+    { type: 'quote', quote: q1 },
+  ]);
+  assert.equal(richRes.caret, 17);
+});
+
+test('active leading chip supports inline skill triggers in its body while preserving chip and URL/path guards', () => {
+  const mixedCommands: SlashCommandDescriptor[] = [
+    ...commands,
+    { name: 'swarm', acceptsArgument: true, requiresArgument: true },
+    { name: 'apifox-cli', inlineInsert: true },
+    { name: 'affiliate-article-writer', inlineInsert: true },
+    { name: 'minimax-h3-video-reverse', inlineInsert: true },
+  ];
+
+  // 1) Immediately at the start of chip body: `/swarm /apif`
+  const atBodyStart = analyzeComposerSlash({
+    useRichQuotes: false,
+    segments: [],
+    text: '/swarm /apif',
+    legacyQuotes: [],
+    selection: { start: 12, end: 12 },
+    commands: mixedCommands,
+  });
+  assert.equal(atBodyStart.chipActive, true);
+  assert.equal(atBodyStart.chipCommand?.name, 'swarm');
+  assert.equal(atBodyStart.chipPrefixLength, 7);
+  assert.deepEqual(atBodyStart.chipInlineTrigger, {
+    query: 'apif',
+    triggerStart: 7,
+    triggerEnd: 12,
+  });
+
+  // 2) Mid-sentence inside chip body + inline insert keeps chip prefix and avoids double space
+  const midBody = analyzeComposerSlash({
+    useRichQuotes: false,
+    segments: [],
+    text: '/swarm 请用 /writer 写稿',
+    legacyQuotes: [],
+    selection: { start: 17, end: 17 },
+    commands: mixedCommands,
+  });
+  assert.equal(midBody.chipActive, true);
+  assert.deepEqual(midBody.chipInlineTrigger, {
+    query: 'writer',
+    triggerStart: 10,
+    triggerEnd: 17,
+  });
+  const replaced = buildInlineSlashText(
+    '/swarm 请用 /writer 写稿',
+    midBody.chipInlineTrigger!.triggerStart,
+    midBody.chipInlineTrigger!.triggerEnd,
+    'affiliate-article-writer',
+  );
+  assert.equal(replaced.text, '/swarm 请用 /affiliate-article-writer 写稿');
+  assert.equal(replaced.caret, 36);
+  assert.equal(replaced.caret - midBody.chipPrefixLength, 29);
+
+  // 3) CJK direct attachment inside `/plan ` chip body
+  const cjkInsidePlan = analyzeComposerSlash({
+    useRichQuotes: false,
+    segments: [],
+    text: '/plan 用/h3分析',
+    legacyQuotes: [],
+    selection: { start: 10, end: 10 },
+    commands: mixedCommands,
+  });
+  assert.equal(cjkInsidePlan.chipActive, true);
+  assert.equal(cjkInsidePlan.chipCommand?.name, 'plan');
+  assert.deepEqual(cjkInsidePlan.chipInlineTrigger, {
+    query: 'h3',
+    triggerStart: 7,
+    triggerEnd: 10,
+  });
+
+  // 4) Rich segments with `@Agent` capsule inside `/swarm ` chip body
+  const mention = mentionQuoteItem('m-1', {
+    profileId: 'p-codex',
+    provider: 'codex',
+    name: 'Codex',
+  });
+  const swarmRich: ComposerSegment[] = [
+    { type: 'text', text: '/swarm ' },
+    { type: 'quote', quote: mention },
+    { type: 'text', text: ' 用/apif吧' },
+  ];
+  const richInsideSwarm = analyzeComposerSlash({
+    useRichQuotes: true,
+    segments: swarmRich,
+    text: '',
+    legacyQuotes: [],
+    selection: { start: 15, end: 15 },
+    commands: mixedCommands,
+  });
+  assert.equal(richInsideSwarm.chipActive, true);
+  assert.equal(richInsideSwarm.chipCommand?.name, 'swarm');
+  assert.deepEqual(richInsideSwarm.chipInlineTrigger, {
+    query: 'apif',
+    triggerStart: 10,
+    triggerEnd: 15,
+  });
+  const richInserted = buildInlineSlashSegments(
+    swarmRich,
+    richInsideSwarm.chipInlineTrigger!.triggerStart,
+    richInsideSwarm.chipInlineTrigger!.triggerEnd,
+    'apifox-cli',
+  );
+  assert.deepEqual(richInserted.segments, [
+    { type: 'text', text: '/swarm ' },
+    { type: 'quote', quote: mention },
+    { type: 'text', text: ' 用/apifox-cli 吧' },
+  ]);
+  assert.equal(richInserted.caret, 22);
+
+  // 5) URL, path, and double-slash guards still block inline trigger inside active chip
+  for (const [text, caret] of [
+    ['/swarm 访问 https://example.com/apif', 34],
+    ['/swarm 检查 src/apif', 18],
+    ['/swarm //comment', 9],
+    ['/swarm /etc/hosts', 11],
+    ['/swarm /etc/hosts', 17],
+  ] as const) {
+    const blocked = analyzeComposerSlash({
+      useRichQuotes: false,
+      segments: [],
+      text,
+      legacyQuotes: [],
+      selection: { start: caret, end: caret },
+      commands: mixedCommands,
+    });
+    assert.equal(blocked.chipActive, true);
+    assert.equal(blocked.chipInlineTrigger, null, `must block chip inline trigger for "${text}"@${caret}`);
+  }
+});
+
+test('inline slash collapses double spaces after an inline quote while preserving real newline indents', () => {
+  const q1 = { id: 'q-space', text: '上下文引用' };
+  const afterQuoteDoubleSpace = analyzeComposerSlash({
+    useRichQuotes: true,
+    segments: [
+      { type: 'quote', quote: q1 },
+      { type: 'text', text: '  /pl  foo' },
+    ],
+    text: '',
+    legacyQuotes: [],
+    selection: { start: 6, end: 6 },
+    commands,
+  });
+  assert.equal(afterQuoteDoubleSpace.matched, true);
+  assert.equal(afterQuoteDoubleSpace.matchMode, 'inline');
+  assert.deepEqual(afterQuoteDoubleSpace.restSegments, [
+    { type: 'quote', quote: q1 },
+    { type: 'text', text: ' foo' },
+  ]);
+  assert.equal(afterQuoteDoubleSpace.restCaretOffset, 2);
+
+  // Real newline indent inside segIndex > 0 stays preserved
+  const afterQuoteNewlineIndent = analyzeComposerSlash({
+    useRichQuotes: true,
+    segments: [
+      { type: 'quote', quote: q1 },
+      { type: 'text', text: ' intro\n  /pl  foo' },
+    ],
+    text: '',
+    legacyQuotes: [],
+    selection: { start: 13, end: 13 },
+    commands,
+  });
+  assert.equal(afterQuoteNewlineIndent.matched, true);
+  assert.deepEqual(afterQuoteNewlineIndent.restSegments, [
+    { type: 'quote', quote: q1 },
+    { type: 'text', text: ' intro\n  foo' },
+  ]);
+});
+
+test('buildExtensionSkillSlashCommands filters enabled skills, resolves duplicates, skips built-ins, and degrades safely', () => {
+  const longDesc = 'A'.repeat(260);
+  const preview = {
+    snapshot: null,
+    preview_extensions: [
+      {
+        definition: {
+          id: 'mcp-github',
+          kind: 'mcp',
+          enabled: true,
+          metadata: { name: 'github' },
+        },
+      },
+      {
+        definition: {
+          id: 'disabled-skill',
+          kind: 'skill',
+          enabled: false,
+          metadata: { name: 'disabled-skill', description: 'Should be skipped', version: '1.0.0' },
+        },
+      },
+      {
+        definition: {
+          id: 'grill-me',
+          kind: 'skill',
+          enabled: true,
+          metadata: { name: 'grill-me', description: 'Collides with native command', version: '1.0.0' },
+        },
+      },
+      {
+        definition: {
+          id: 'clear',
+          kind: 'skill',
+          enabled: true,
+          metadata: { name: 'clear', description: 'Collides with /new alias', version: '1.0.0' },
+        },
+      },
+      {
+        definition: {
+          id: 'apifox-success-case-builder-2',
+          kind: 'skill',
+          enabled: true,
+          metadata: {
+            name: 'apifox-success-case-builder',
+            description: 'Duplicate display name copy',
+            version: '1.2.0',
+          },
+        },
+      },
+      {
+        definition: {
+          id: 'apifox-success-case-builder',
+          kind: 'skill',
+          enabled: true,
+          metadata: {
+            name: 'apifox-success-case-builder',
+            description: 'Primary case builder',
+            version: '1.0.0',
+          },
+        },
+      },
+      {
+        definition: {
+          id: 'spaced-skill',
+          kind: 'skill',
+          enabled: true,
+          metadata: {
+            name: 'My Spaced Skill',
+            description: '',
+            version: '2.3.4',
+          },
+        },
+      },
+      {
+        definition: {
+          id: 'ext-custom-01',
+          kind: 'skill',
+          enabled: true,
+          metadata: {
+            name: 'custom-helper',
+            description: 'Custom helper skill',
+            version: '1.0.0',
+          },
+        },
+      },
+      {
+        definition: {
+          id: 'wrangler',
+          kind: 'skill',
+          enabled: true,
+          metadata: {
+            name: 'wrangler',
+            description: longDesc,
+            version: '1.0.0',
+          },
+        },
+      },
+    ],
+  };
+
+  const built = buildExtensionSkillSlashCommands(
+    preview,
+    [
+      { name: 'new', aliases: ['clear'] },
+      { name: 'grill-me' },
+    ],
+    { blocked: false },
+  );
+
+  assert.deepEqual(
+    built.map((item) => item.name),
+    [
+      'apifox-success-case-builder',
+      'apifox-success-case-builder-2',
+      'custom-helper',
+      'spaced-skill',
+      'wrangler',
+    ],
+  );
+
+  const dup = built.find((item) => item.name === 'apifox-success-case-builder-2')!;
+  assert.equal(dup.badge, 'Skill');
+  assert.equal(dup.inlineInsert, true);
+  assert.equal(dup.disabled, false);
+  assert.deepEqual(dup.searchTerms, ['apifox-success-case-builder-2', 'apifox-success-case-builder']);
+
+  const custom = built.find((item) => item.name === 'custom-helper')!;
+  assert.equal(custom.argumentHint, 'ext-custom-01');
+  assert.deepEqual(custom.searchTerms, ['ext-custom-01', 'custom-helper']);
+
+  const spaced = built.find((item) => item.name === 'spaced-skill')!;
+  assert.equal(spaced.description, 'Skill v2.3.4');
+  assert.deepEqual(spaced.searchTerms, ['spaced-skill', 'My Spaced Skill']);
+
+  const wrangler = built.find((item) => item.name === 'wrangler')!;
+  assert.equal(wrangler.description.length, 220);
+  assert.ok(wrangler.description.endsWith('…'));
+
+  // Blocked flag propagates to disabled
+  const blockedItems = buildExtensionSkillSlashCommands(preview, [], { blocked: true });
+  assert.ok(blockedItems.every((item) => item.disabled === true));
+
+  // Malformed / null / empty payloads degrade cleanly to []
+  assert.deepEqual(buildExtensionSkillSlashCommands(null, [], { blocked: false }), []);
+  assert.deepEqual(buildExtensionSkillSlashCommands(undefined, [], { blocked: false }), []);
+  assert.deepEqual(buildExtensionSkillSlashCommands({} as any, [], { blocked: false }), []);
 });

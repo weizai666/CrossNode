@@ -693,3 +693,497 @@ test('non-leading inline / works in both InlineQuoteInput and textarea with chip
   assert.deepEqual(errors, []);
   await context.close();
 });
+
+test('extension skills support fuzzy search, Skill badge, inline insert at any position, and active chip coexistence in rich and plain composers', {timeout:45000}, async t => {
+  const browser = await testBrowser(t);
+  if (!browser) return;
+  const source = path.resolve('packages/workbench/src').replaceAll('\\', '/');
+  const built = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      loader: 'tsx',
+      contents: `
+        import ${JSON.stringify(source + '/styles.css')};
+        import ${JSON.stringify(source + '/styles-theme.css')};
+        import ${JSON.stringify(source + '/styles-chat.css')};
+        import React, { useState } from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { ChatComposer } from ${JSON.stringify(source + '/ui-conversation.tsx')};
+        import ${JSON.stringify(source + '/styles-redesign.css')};
+        window.sent = [];
+        window.planCalls = [];
+        window.swarmCalls = [];
+        const inlineMention = {
+          candidates: () => [
+            { profile: { id: 'p-codex', name: 'Codex', provider: 'codex' }, used: false, reusable: false },
+          ],
+        };
+        const commands = [
+          { name: 'swarm', description: 'Swarm', argumentHint: '<task>', acceptsArgument: true, requiresArgument: true, inlineMention, run: (arg, _ids, mentions) => { window.swarmCalls.push({ arg, mentions }); return true; } },
+          { name: 'plan', description: 'Plan', argumentHint: '[optional task]', acceptsArgument: true, run: (arg) => { window.planCalls.push(arg); return true; } },
+          { name: 'new', description: 'New conversation', run: () => true },
+          { name: 'affiliate-article-writer', searchTerms: ['affiliate-article-writer'], badge: 'Skill', inlineInsert: true, description: 'Write affiliate articles', argumentHint: '插入 Skill 引用', run: () => true },
+          { name: 'apifox-cli', searchTerms: ['apifox-cli'], badge: 'Skill', inlineInsert: true, description: 'Apifox CLI helper', argumentHint: '插入 Skill 引用', run: () => true },
+          { name: 'h3-prompt', searchTerms: ['h3-prompt'], badge: 'Skill', inlineInsert: true, description: 'MiniMax H3 prompt', argumentHint: '插入 Skill 引用', run: () => true },
+          { name: 'lovebichon-article-writer', searchTerms: ['lovebichon-article-writer'], badge: 'Skill', inlineInsert: true, description: 'Write bichon articles', argumentHint: '插入 Skill 引用', run: () => true },
+          { name: 'minimax-h3-video-reverse', searchTerms: ['minimax-h3-video-reverse'], badge: 'Skill', inlineInsert: true, description: 'Reverse video to H3 prompt', argumentHint: '插入 Skill 引用', run: () => true },
+          { name: 'research', searchTerms: ['research'], badge: 'Skill', inlineInsert: true, description: 'Investigate primary sources', argumentHint: '插入 Skill 引用', run: () => true },
+          { name: 'wrangler', searchTerms: ['wrangler'], badge: 'Skill', inlineInsert: true, description: 'Cloudflare Wrangler CLI', argumentHint: '插入 Skill 引用', run: () => true },
+        ];
+        function App() {
+          const [mode, setMode] = useState('rich');
+          window.setMode = setMode;
+          return (
+            <div style={{ width: 640, margin: '260px auto 24px', padding: 12 }}>
+              {mode === 'rich'
+                ? <ChatComposer key="rich" provider="antigravity" inlineQuoteKey="test-ext-skill-rich" inlineMention={inlineMention} onSend={async (text) => { window.sent.push(text); return true; }} slashCommands={commands} />
+                : <ChatComposer key="plain" provider="codex" onSend={async (text) => { window.sent.push(text); return true; }} slashCommands={commands} />}
+            </div>
+          );
+        }
+        createRoot(document.getElementById('root')).render(<App />);
+      `,
+    },
+    bundle: true,
+    write: false,
+    outdir: 'memory',
+    format: 'esm',
+    jsx: 'automatic',
+    loader: { '.png': 'dataurl', '.jpg': 'dataurl', '.webp': 'dataurl', '.mp4': 'dataurl', '.woff2': 'dataurl', '.svg': 'dataurl' },
+  });
+  const js = built.outputFiles.find((f) => f.path.endsWith('.js'))!.contents;
+  const css = built.outputFiles.find((f) => f.path.endsWith('.css'))!.contents;
+  const server = createServer((req, res) => {
+    if (req.url === '/app.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(js); return; }
+    if (req.url === '/app.css') { res.setHeader('Content-Type', 'text/css'); res.end(css); return; }
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+
+  const context = await browser.newContext({ viewport: { width: 760, height: 640 } });
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('http://127.0.0.1:' + (server.address() as { port: number }).port);
+
+  const menu = page.locator('.chat-slash-menu');
+  const chip = page.locator('.chat-slash-chip');
+  const rich = page.locator('.chat-input.composer-rich-input');
+
+  const pasteRich = (text: string) =>
+    rich.evaluate((root, value) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', value);
+      root.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    }, text);
+
+  // --- PART 1: Rich InlineQuoteInput ---
+  // 1a) Fuzzy search (`/writer` & `/h3`) + Skill badge rendering + beginning inline insert & plain Enter send
+  await rich.click();
+  await page.keyboard.type('/writer');
+  await menu.waitFor({ state: 'visible' });
+  const writerNames = await menu.locator('.chat-slash-name').allTextContents();
+  assert.deepEqual(writerNames, ['/affiliate-article-writer', '/lovebichon-article-writer']);
+  const writerBadges = await menu.locator('.chat-slash-badge').allTextContents();
+  assert.deepEqual(writerBadges, ['Skill', 'Skill']);
+  const menuBox = await menu.boundingBox();
+  assert.ok(menuBox && menuBox.width >= 260 && menuBox.width <= 282, `expected wider menu (~280px), got ${menuBox?.width}`);
+
+  await page.keyboard.press('Control+A');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.type('/h3');
+  await menu.waitFor({ state: 'visible' });
+  assert.deepEqual(await menu.locator('.chat-slash-name').allTextContents(), [
+    '/h3-prompt',
+    '/minimax-h3-video-reverse',
+  ]);
+
+  await page.keyboard.press('Control+A');
+  await page.keyboard.press('Backspace');
+  await page.keyboard.type('/wr');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Enter');
+  await menu.waitFor({ state: 'detached' });
+  assert.equal(await chip.count(), 0, 'inline skill must not promote to a leading chip');
+  assert.equal(await page.evaluate(() => (window as any).sent.length), 0, 'selecting skill must not submit immediately');
+  await page.keyboard.type('帮我部署');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 1);
+  assert.equal(await page.evaluate(() => (window as any).sent[0]), '/wrangler 帮我部署');
+
+  // 1b) Mid-sentence with existing trailing space, direct CJK, and multiple skills in one message
+  await rich.click();
+  await page.keyboard.type('先用 /res 再用/writer写稿');
+  await rich.evaluate((root) => {
+    const sel = window.getSelection();
+    const node = root.firstChild!;
+    const range = document.createRange();
+    range.setStart(node, 7); // right after `先用 /res`
+    range.collapse(true);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  });
+  await menu.waitFor({ state: 'visible' });
+  await menu.getByRole('option', { name: /\/research/ }).click();
+  await menu.waitFor({ state: 'detached' });
+  assert.equal(await rich.textContent(), '先用 /research 再用/writer写稿');
+
+  // Move pointer clear of the popup area so stationary mouse hover does not alter default keyboard selection
+  await page.mouse.move(10, 10);
+  // Now move caret right after `/writer` (offset 22: `先用 /research 再用/writer`) and insert via Tab
+  await rich.evaluate((root) => {
+    const sel = window.getSelection();
+    const node = root.firstChild!;
+    const range = document.createRange();
+    range.setStart(node, 22);
+    range.collapse(true);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  });
+  await menu.waitFor({ state: 'visible' });
+  assert.deepEqual(await menu.locator('.chat-slash-name').allTextContents(), [
+    '/affiliate-article-writer',
+    '/lovebichon-article-writer',
+  ]);
+  await page.keyboard.press('Tab');
+  await menu.waitFor({ state: 'detached' });
+  await page.keyboard.type('深度');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 2);
+  assert.equal(
+    await page.evaluate(() => (window as any).sent[1]),
+    '先用 /research 再用/affiliate-article-writer 深度写稿',
+  );
+
+  // 1c) Inside active `/swarm` chip with `@Codex` mention: `/` shows ONLY extension skills, inline insert keeps chip & mention
+  await rich.click();
+  await page.keyboard.type('/sw');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Enter');
+  await chip.waitFor({ state: 'visible' });
+  await page.keyboard.type('@');
+  const mentionMenu = page.locator('.call-mention-menu');
+  await mentionMenu.waitFor({ state: 'visible' });
+  await mentionMenu.getByRole('option', { name: /Codex/ }).click();
+  await rich.locator('.composer-mention-inline').waitFor({ state: 'visible' });
+
+  // Paste protection inside active chip
+  await pasteRich('参考 /wrangler');
+  await page.waitForTimeout(80);
+  assert.equal(await menu.count(), 0, 'pasting /wrangler inside active chip must not open menu');
+
+  // Manual `/` inside active chip opens skill-only menu (no /plan, /swarm, /new)
+  await page.keyboard.type(' 请用 /');
+  await menu.waitFor({ state: 'visible' });
+  const chipMenuNames = await menu.locator('.chat-slash-name').allTextContents();
+  assert.ok(!chipMenuNames.includes('/swarm') && !chipMenuNames.includes('/plan') && !chipMenuNames.includes('/new'));
+  assert.ok(chipMenuNames.includes('/apifox-cli') && chipMenuNames.includes('/wrangler'));
+
+  // Escape anchor inside active chip suppresses reopen for same token, new `/` re-opens
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'detached' });
+  await page.keyboard.type('apif');
+  assert.equal(await menu.count(), 0);
+  await page.keyboard.type(' 再用 /apif');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Enter');
+  await menu.waitFor({ state: 'detached' });
+  assert.equal(await chip.count(), 1, '/swarm chip must remain active after inline skill insert');
+  assert.equal(await rich.locator('.composer-mention-inline').count(), 1, '@Codex capsule must remain intact');
+
+  // Zero-match inside active chip auto-hides and does not block submitting `/swarm`
+  await page.keyboard.type('排查 /etc');
+  assert.equal(await menu.count(), 0);
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).swarmCalls.length === 1);
+  const swarmCall = await page.evaluate(() => (window as any).swarmCalls[0]);
+  assert.equal(swarmCall.arg, '@Codex 参考 /wrangler 请用 /apif 再用 /apifox-cli 排查 /etc');
+  assert.equal(swarmCall.mentions.length, 1);
+  assert.equal(swarmCall.mentions[0].name, 'Codex');
+
+  // --- PART 2: Plain <textarea> ---
+  await page.evaluate(() => (window as any).setMode('plain'));
+  const textarea = page.locator('textarea.chat-input');
+  await textarea.waitFor({ state: 'visible' });
+
+  // 2a) Beginning inline insert + multiple skills + plain Enter send
+  await textarea.click();
+  await page.keyboard.type('/wr');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Enter');
+  await menu.waitFor({ state: 'detached' });
+  assert.equal(await textarea.inputValue(), '/wrangler ');
+  await page.keyboard.type('结合 /h3');
+  await menu.waitFor({ state: 'visible' });
+  await menu.getByRole('option', { name: /\/minimax-h3-video-reverse/ }).click();
+  await menu.waitFor({ state: 'detached' });
+  assert.equal(await textarea.inputValue(), '/wrangler 结合 /minimax-h3-video-reverse ');
+  await page.keyboard.type('处理视频');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 3);
+  assert.equal(
+    await page.evaluate(() => (window as any).sent[2]),
+    '/wrangler 结合 /minimax-h3-video-reverse 处理视频',
+  );
+
+  // 2b) Active `/plan` chip in <textarea> + `/` at start of body -> skill-only menu + Tab inline insert + Enter runs `/plan`
+  await textarea.click();
+  await page.keyboard.type('/plan ');
+  await chip.waitFor({ state: 'visible' });
+  await page.keyboard.type('/writer');
+  await menu.waitFor({ state: 'visible' });
+  assert.deepEqual(await menu.locator('.chat-slash-name').allTextContents(), [
+    '/affiliate-article-writer',
+    '/lovebichon-article-writer',
+  ]);
+  await page.keyboard.press('Tab');
+  await menu.waitFor({ state: 'detached' });
+  assert.equal(await chip.count(), 1);
+  assert.equal(await textarea.inputValue(), '/affiliate-article-writer ');
+  await page.keyboard.type('生成大纲');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).planCalls.length === 1);
+  assert.equal(await page.evaluate(() => (window as any).planCalls[0]), '/affiliate-article-writer 生成大纲');
+
+  assert.deepEqual(errors, []);
+  await context.close();
+});
+
+test('ConversationControls loads enabled extension skills via extensions.preview, deduplicates, allows active-turn insertion, and degrades silently on RPC failure', {timeout:35000}, async t => {
+  const browser = await testBrowser(t);
+  if (!browser) return;
+  const source = path.resolve('packages/workbench/src').replaceAll('\\', '/');
+  const built = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      loader: 'tsx',
+      contents: `
+        import ${JSON.stringify(source + '/styles.css')};
+        import ${JSON.stringify(source + '/styles-theme.css')};
+        import ${JSON.stringify(source + '/styles-chat.css')};
+        import React, { useState } from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { ChatComposer } from ${JSON.stringify(source + '/ui-conversation.tsx')};
+        import { ConversationControls } from ${JSON.stringify(source + '/ui-session-controls.tsx')};
+        import { bumpProjectSignal } from ${JSON.stringify(source + '/lib-store.ts')};
+        import { setLocale } from ${JSON.stringify(source + '/lib-i18n.ts')};
+        import ${JSON.stringify(source + '/styles-redesign.css')};
+        window.sent = [];
+        window.bumpProject = (projectId) => bumpProjectSignal(projectId, 'turn.updated');
+        window.setLocale = setLocale;
+        function App() {
+          const [projectId, setProjectId] = useState('proj-ext-ok');
+          const [disabledExtensionIds, setDisabledExtensionIds] = useState([]);
+          window.setProjectId = setProjectId;
+          window.setDisabledExtensionIds = setDisabledExtensionIds;
+          const chat = {
+            id: 'conv-fixed',
+            project_id: projectId,
+            revision: 1,
+            status: 'active',
+            agent_profile_id: 'profile-agy',
+            agent_profile: { id: 'profile-agy', name: 'Antigravity', provider: 'antigravity' },
+            runtime_options: {},
+            settings: { work_mode: 'default', disabled_extension_ids: disabledExtensionIds },
+          };
+          const nativeCapabilities = {
+            provider: 'antigravity',
+            functions: {
+              goal: { supported: false },
+              plan: { supported: true, implementation: 'native' },
+              compact: { supported: false },
+            },
+            slash_commands: [
+              { name: 'grill-me', description: 'Native grill-me workflow', accepts_argument: true },
+            ],
+          };
+          return (
+            <div style={{ width: 640, margin: '260px auto 24px', padding: 12 }}>
+              <ConversationControls
+                key="controls:conv-fixed"
+                conversation={chat}
+                nativeCapabilities={nativeCapabilities}
+                active={true}
+                blocked={false}
+                onChanged={() => {}}
+                onAccepted={() => {}}
+                onContext={() => {}}
+                onNewConversation={() => true}
+              >
+                {({ slashCommands }) => (
+                  <ChatComposer
+                    provider="antigravity"
+                    active={true}
+                    allowWhileActive={true}
+                    onSend={async (text) => { window.sent.push(text); return true; }}
+                    slashCommands={slashCommands}
+                  />
+                )}
+              </ConversationControls>
+            </div>
+          );
+        }
+        createRoot(document.getElementById('root')).render(<App />);
+      `,
+    },
+    bundle: true,
+    write: false,
+    outdir: 'memory',
+    format: 'esm',
+    jsx: 'automatic',
+    loader: { '.png': 'dataurl', '.jpg': 'dataurl', '.webp': 'dataurl', '.mp4': 'dataurl', '.woff2': 'dataurl', '.svg': 'dataurl' },
+  });
+  const js = built.outputFiles.find((f) => f.path.endsWith('.js'))!.contents;
+  const css = built.outputFiles.find((f) => f.path.endsWith('.css'))!.contents;
+  const rpcMethods: string[] = [];
+  const previewRequests: Array<{ project_id: string; disabled_extension_ids?: string[] }> = [];
+  const heldPreview: { release: (() => void) | null } = { release: null };
+  const server = createServer(async (req, res) => {
+    if (req.url === '/app.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(js); return; }
+    if (req.url === '/app.css') { res.setHeader('Content-Type', 'text/css'); res.end(css); return; }
+    if (req.url === '/api/v1/rpc') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const request = JSON.parse(body);
+      rpcMethods.push(request.method);
+      if (request.method === 'system.capabilities') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ api_version: '1', request_id: request.request_id, ok: true, data: { features: { conversation_plan_mode: true } } }));
+        return;
+      }
+      if (request.method === 'extensions.preview') {
+        previewRequests.push(request.params);
+        if (request.params.project_id === 'proj-ext-fail') {
+          res.statusCode = 500;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ api_version: '1', request_id: request.request_id, ok: false, error: { code: 'INTERNAL', message: 'Simulated preview error' } }));
+          return;
+        }
+        const disabledSet = new Set<string>(request.params.disabled_extension_ids ?? []);
+        if (disabledSet.has('wrangler')) {
+          await new Promise<void>((resolve) => { heldPreview.release = resolve; });
+        }
+        const allRecords = [
+          { definition: { id: 'grill-me', kind: 'skill', enabled: true, metadata: { name: 'grill-me', description: 'Duplicate native command', version: '1.0.0' } } },
+          { definition: { id: 'disabled-skill', kind: 'skill', enabled: false, metadata: { name: 'disabled-skill', description: 'Disabled', version: '1.0.0' } } },
+          { definition: { id: 'mcp-server', kind: 'mcp', enabled: true, name: 'mcp-server' } },
+          { definition: { id: 'apifox-success-case-builder', kind: 'skill', enabled: true, metadata: { name: 'apifox-success-case-builder', description: 'Case builder 1', version: '1.0.0' } } },
+          { definition: { id: 'apifox-success-case-builder-2', kind: 'skill', enabled: true, metadata: { name: 'apifox-success-case-builder', description: 'Case builder 2', version: '1.1.0' } } },
+          { definition: { id: 'affiliate-article-writer', kind: 'skill', enabled: true, metadata: { name: 'affiliate-article-writer', description: 'Write affiliate articles', version: '1.0.0' } } },
+          { definition: { id: 'wrangler', kind: 'skill', enabled: true, metadata: { name: 'wrangler', description: 'Deploy Workers', version: '1.0.0' } } },
+        ].filter((entry) => !disabledSet.has(entry.definition.id));
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          api_version: '1',
+          request_id: request.request_id,
+          ok: true,
+          data: {
+            snapshot: {
+              extensions: allRecords,
+            },
+            preview_extensions: [],
+            blocking_issues: [],
+          },
+        }));
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ api_version: '1', request_id: request.request_id, ok: true, data: null }));
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+
+  const page = await browser.newPage({ viewport: { width: 760, height: 640 } });
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('http://127.0.0.1:' + (server.address() as { port: number }).port);
+
+  const textarea = page.locator('textarea.chat-input');
+  const menu = page.locator('.chat-slash-menu');
+  await textarea.click();
+  await page.keyboard.type('/');
+  await menu.waitFor({ state: 'visible' });
+  await menu.locator('.chat-slash-name', { hasText: '/wrangler' }).waitFor({ state: 'visible' });
+
+  const allNames = await menu.locator('.chat-slash-name').allTextContents();
+  assert.equal(allNames.filter((n) => n === '/grill-me').length, 1, 'duplicate /grill-me skill must be skipped');
+  assert.ok(!allNames.includes('/disabled-skill'), 'disabled skill must be excluded');
+  assert.ok(!allNames.includes('/mcp-server'), 'MCP extension must not appear in slash menu');
+  assert.ok(allNames.includes('/apifox-success-case-builder'));
+  assert.ok(allNames.includes('/apifox-success-case-builder-2'));
+  assert.ok(allNames.includes('/affiliate-article-writer'));
+
+  // During active turn with allowWhileActive, native /grill-me is disabled but extension skill /wrangler stays enabled!
+  assert.equal(await menu.getByRole('option', { name: '/grill-me' }).getAttribute('aria-disabled'), 'true');
+  assert.equal(await menu.getByRole('option', { name: /\/wrangler/ }).getAttribute('aria-disabled'), null);
+
+  // High-frequency project SSE ticks (e.g. turn.updated) must NOT bust the 30s preview cache
+  const previewCountAfterLoad = previewRequests.length;
+  await page.evaluate(() => {
+    (window as any).bumpProject('proj-ext-ok');
+    (window as any).bumpProject('proj-ext-ok');
+    (window as any).bumpProject('proj-ext-ok');
+  });
+  await page.waitForTimeout(100);
+  assert.equal(previewRequests.length, previewCountAfterLoad, 'bumpProjectSignal must not refetch fresh extensions.preview');
+
+  // Switching locale updates the memoized skill tooltip hint dynamically
+  await menu.getByRole('option', { name: /\/wrangler/ }).hover();
+  assert.equal(await page.locator('.chat-slash-tooltip-hint').textContent(), '插入 Skill 引用');
+  await page.evaluate(() => (window as any).setLocale('en'));
+  await page.waitForFunction(
+    () => document.querySelector('.chat-slash-tooltip-hint')?.textContent === 'Insert skill reference',
+  );
+  await page.evaluate(() => (window as any).setLocale('zh-CN'));
+
+  // Fuzzy query `/writer` and insert inline while active turn is running
+  await page.keyboard.type('writer');
+  assert.deepEqual(await menu.locator('.chat-slash-name').allTextContents(), ['/affiliate-article-writer']);
+  await page.keyboard.press('Enter');
+  await menu.waitFor({ state: 'detached' });
+  assert.equal(await textarea.inputValue(), '/affiliate-article-writer ');
+  await page.keyboard.type('补充一段');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 1);
+  assert.equal(await page.evaluate(() => (window as any).sent[0]), '/affiliate-article-writer 补充一段');
+
+  // In-place key change (same ConversationControls instance, uncached key) immediately clears stale skills before response resolves
+  await page.evaluate(() => (window as any).setDisabledExtensionIds(['wrangler']));
+  await page.waitForTimeout(60);
+  await textarea.click();
+  await page.keyboard.type('/');
+  await menu.waitFor({ state: 'visible' });
+  const inFlightNames = await menu.locator('.chat-slash-name').allTextContents();
+  assert.ok(!inFlightNames.includes('/wrangler'), 'stale skills from previous key must clear immediately on uncached key switch');
+  assert.ok(!inFlightNames.includes('/affiliate-article-writer'), 'stale skills must not bleed while new key is loading');
+  assert.ok(heldPreview.release, 'expected held extensions.preview request for updated disabled_extension_ids');
+  heldPreview.release();
+  await menu.locator('.chat-slash-name', { hasText: '/affiliate-article-writer' }).waitFor({ state: 'visible' });
+  const updatedNames = await menu.locator('.chat-slash-name').allTextContents();
+  assert.ok(!updatedNames.includes('/wrangler'), 'disabled wrangler must remain absent after refresh');
+  await page.keyboard.press('Escape');
+  await textarea.fill('');
+
+  // In-place switch (same instance, no remount) to a project whose extensions.preview fails with 500 -> clears stale skills and degrades silently
+  await page.evaluate(() => {
+    (window as any).setDisabledExtensionIds([]);
+    (window as any).setProjectId('proj-ext-fail');
+  });
+  await page.waitForTimeout(150);
+  await textarea.click();
+  await page.keyboard.type('/');
+  await menu.waitFor({ state: 'visible' });
+  const fallbackNames = await menu.locator('.chat-slash-name').allTextContents();
+  assert.ok(fallbackNames.includes('/new'));
+  assert.ok(!fallbackNames.includes('/wrangler'));
+  assert.ok(!fallbackNames.includes('/affiliate-article-writer'));
+  assert.equal(await page.locator('.notice, .error-note').count(), 0, 'RPC failure must degrade silently');
+  assert.ok(rpcMethods.includes('extensions.preview'));
+  assert.deepEqual(errors, []);
+});

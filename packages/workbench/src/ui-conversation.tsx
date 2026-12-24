@@ -39,9 +39,12 @@ import {
 } from "./lib-composer-keys.ts";
 import {
   analyzeComposerSlash,
+  buildInlineSlashSegments,
+  buildInlineSlashText,
   buildStagedSlashSegments,
   buildStagedSlashText,
   composerSegmentsHaveSlash,
+  filterSlashCommands,
   formatNativeSlashPayload,
   slashCommandAcceptsArgs,
   slashCommandSupportsChip,
@@ -982,6 +985,12 @@ export function ChatMessage({
 export type SlashCommand = {
   name: string;
   aliases?: string[];
+  /** Additional searchable terms (e.g. extension ID + display name) matched during fuzzy filtering. */
+  searchTerms?: readonly string[];
+  /** Optional lightweight badge rendered on the right edge of the popup row (e.g. `'Skill'`). */
+  badge?: string;
+  /** When true, selecting the item inserts `/<name> ` inline at the trigger position without promoting to a leading chip or executing an RPC. */
+  inlineInsert?: boolean;
   description: string;
   argumentHint?: string;
   disabled?: boolean;
@@ -1494,6 +1503,10 @@ export function ChatComposer({
             updateSegments(
               activeInlinePrefix ? [{ type: 'text', text: activeInlinePrefix }, ...nextBody] : nextBody,
             );
+            syncSlashSelection({
+              start: activeInlinePrefix.length + caret,
+              end: activeInlinePrefix.length + caret,
+            });
             requestAnimationFrame(() => focusComposerInput(caret));
             return;
           }
@@ -1501,6 +1514,10 @@ export function ChatComposer({
           const token = '@' + profile.name + ' ';
           updateText(activeInlinePrefix + head + token + origin.after);
           const caret = (head + token).length;
+          syncSlashSelection({
+            start: activeInlinePrefix.length + caret,
+            end: activeInlinePrefix.length + caret,
+          });
           requestAnimationFrame(() => focusComposerInput(caret));
         },
       }
@@ -1568,35 +1585,57 @@ export function ChatComposer({
     requestAnimationFrame(() => focusComposerInput());
   };
   const hasLegacyQuote = !useRichQuotes && quotes.length > 0 && Boolean(onRemoveQuote);
-  const slashFiltered = slashCommands.filter(command =>
-    slashMatchesCommand(command, slashQuery, slashState.exactFilter));
+  const chipInlineActive = slashChipActive && slashState.chipInlineTrigger !== null;
+  const activeSlashTriggered = chipInlineActive || (slashState.matched && !slashChipActive);
+  const activeTriggerStart = chipInlineActive
+    ? slashState.chipInlineTrigger!.triggerStart
+    : slashChipActive
+      ? null
+      : slashState.triggerStart;
+  const activeTriggerEnd = chipInlineActive
+    ? slashState.chipInlineTrigger!.triggerEnd
+    : slashChipActive
+      ? null
+      : slashState.triggerEnd;
+  const activeMenuQuery = chipInlineActive ? slashState.chipInlineTrigger!.query : slashQuery;
+  const activeExactFilter = chipInlineActive ? false : slashState.exactFilter;
+  const activeMenuMode: 'prefix' | 'full' | 'inline' | 'chip-inline' | null = chipInlineActive
+    ? 'chip-inline'
+    : slashChipActive
+      ? null
+      : slashState.matchMode;
+  const menuCandidateCommands = chipInlineActive
+    ? slashCommands.filter(command => command.inlineInsert)
+    : slashCommands;
+  const slashFiltered = filterSlashCommands(menuCandidateCommands, activeMenuQuery, activeExactFilter);
   const inlineZeroMatch =
-    slashState.matchMode === 'inline' && slashQuery.length > 0 && slashFiltered.length === 0;
+    (chipInlineActive || slashState.matchMode === 'inline') &&
+    activeMenuQuery.length > 0 &&
+    slashFiltered.length === 0;
   const slashDismissed =
     dismissedSlash !== null &&
     (dismissedSlash.kind === 'all' ||
-      (slashState.triggerStart !== null && dismissedSlash.start === slashState.triggerStart));
+      (activeTriggerStart !== null && dismissedSlash.start === activeTriggerStart));
   const slashOpen =
-    slashState.matched &&
-    !slashChipActive &&
+    activeSlashTriggered &&
     !slashDismissed &&
     !slashComposing &&
     !summon.open &&
     !chipSummon.open &&
     !inlineZeroMatch &&
-    slashCommands.length > 0;
+    menuCandidateCommands.length > 0;
   useEffect(() => {
     if (
       dismissedSlash?.kind === 'anchor' &&
-      (!slashState.matched || slashState.triggerStart !== dismissedSlash.start)
+      (!activeSlashTriggered || activeTriggerStart !== dismissedSlash.start)
     ) {
       setDismissedSlash(null);
     }
-  }, [dismissedSlash, slashState.matched, slashState.triggerStart]);
+  }, [dismissedSlash, activeSlashTriggered, activeTriggerStart]);
   useEffect(() => {
     setSlashIndex(0);
     setHoveredSlash(null);
-  }, [slashState.triggerStart, slashState.matchMode]);
+  }, [activeTriggerStart, activeMenuMode]);
   const reconcileSlashAfterEdit = (
     nextSegments: readonly ComposerSegment[],
     nextText: string,
@@ -1612,13 +1651,16 @@ export function ChatComposer({
         selection: nextSelection,
         commands: slashCommands,
       });
+      const nextInlineStart = nextSlash.chipActive
+        ? (nextSlash.chipInlineTrigger?.triggerStart ?? null)
+        : nextSlash.matched && nextSlash.matchMode === 'inline'
+          ? nextSlash.triggerStart
+          : null;
       if (
-        nextSlash.matched &&
-        nextSlash.matchMode === 'inline' &&
-        nextSlash.triggerStart !== null &&
-        !(slashOpen && slashState.triggerStart === nextSlash.triggerStart)
+        nextInlineStart !== null &&
+        !(slashOpen && activeTriggerStart === nextInlineStart)
       ) {
-        setDismissedSlash({ kind: 'anchor', start: nextSlash.triggerStart });
+        setDismissedSlash({ kind: 'anchor', start: nextInlineStart });
         return;
       }
     }
@@ -1634,9 +1676,17 @@ export function ChatComposer({
       return prev;
     });
   };
+  const inputBlocked = disabled || (active && !allowWhileActive);
+  const blocked = inputBlocked || busy || submitting || stopping;
   const commandRejectsArgs = (command: SlashCommand) =>
-    slashState.hasTrailingContent && !slashCommandAcceptsArgs(command, slashArgs);
-  const enabledCommands = slashFiltered.filter(command => !command.disabled && !commandRejectsArgs(command));
+    !command.inlineInsert &&
+    slashState.hasTrailingContent &&
+    !slashCommandAcceptsArgs(command, slashArgs);
+  const commandDisabled = (command: SlashCommand) =>
+    command.inlineInsert
+      ? Boolean(command.disabled || inputBlocked)
+      : Boolean(command.disabled || blocked || externalSendBlocked || commandRejectsArgs(command));
+  const enabledCommands = slashFiltered.filter(command => !commandDisabled(command));
   const selected = enabledCommands[Math.min(slashIndex, enabledCommands.length - 1)];
   const selectedCommandName = selected?.name ?? null;
   const tooltipCommand = (hoveredSlash ? slashFiltered.find(command => command.name === hoveredSlash) : undefined) ?? selected ?? slashFiltered[0];
@@ -1652,10 +1702,10 @@ export function ChatComposer({
     const place = () => {
       if (!composer.current || !slashPanel.current) return;
       const box = composer.current.getBoundingClientRect();
-      const width = Math.min(220, box.width, window.innerWidth - 16);
+      const width = Math.min(280, box.width, window.innerWidth - 16);
       const height = slashPanel.current.getBoundingClientRect().height;
       let desiredLeft = box.left;
-      if (slashState.matchMode === 'inline' && useRichQuotes) {
+      if ((activeMenuMode === 'inline' || activeMenuMode === 'chip-inline') && useRichQuotes) {
         const root = richInputRef.current?.getElement();
         const sel = window.getSelection();
         if (root && sel && sel.rangeCount > 0 && root.contains(sel.anchorNode)) {
@@ -1684,7 +1734,7 @@ export function ChatComposer({
     window.addEventListener('resize', place);
     document.addEventListener('scroll', place, true);
     return () => { observer.disconnect(); window.removeEventListener('resize', place); document.removeEventListener('scroll', place, true); };
-  }, [slashOpen, slashFiltered.length, slashState.matchMode, slashState.triggerStart, useRichQuotes]);
+  }, [slashOpen, slashFiltered.length, activeMenuMode, activeTriggerStart, useRichQuotes]);
   useLayoutEffect(() => {
     if (!slashOpen || !selectedCommandName || hoveredSlash) return;
     slashItems.current.get(selectedCommandName)?.scrollIntoView({ block: 'nearest' });
@@ -1785,12 +1835,43 @@ export function ChatComposer({
       requestAnimationFrame(() => focusComposerInput());
     }
   };
+  const insertInlineSlashCommand = (command: SlashCommand) => {
+    if (activeTriggerStart === null || activeTriggerEnd === null) return;
+    let modelCaret: number;
+    if (useRichQuotes) {
+      const result = buildInlineSlashSegments(
+        segmentsRef.current,
+        activeTriggerStart,
+        activeTriggerEnd,
+        command.name,
+      );
+      updateSegments(result.segments);
+      modelCaret = result.caret;
+    } else {
+      const result = buildInlineSlashText(
+        text,
+        activeTriggerStart,
+        activeTriggerEnd,
+        command.name,
+      );
+      updateText(result.text);
+      modelCaret = result.caret;
+    }
+    const visibleCaret = slashChipActive
+      ? Math.max(0, modelCaret - slashState.chipPrefixLength)
+      : modelCaret;
+    syncSlashSelection({ start: modelCaret, end: modelCaret });
+    setDismissedSlash(null);
+    setHoveredSlash(null);
+    setSlashIndex(0);
+    pendingStageCaretRef.current = visibleCaret;
+  };
   useLayoutEffect(() => {
     if (pendingStageCaretRef.current === null) return;
     const caret = pendingStageCaretRef.current;
     pendingStageCaretRef.current = null;
     focusComposerInput(caret);
-  }, [slashChipActive, slashChipRawName, segments, text, focusComposerInput]);
+  }, [slashChipActive, slashChipRawName, segments, text, slashSelection, focusComposerInput]);
   const dismissSlashChip = () => {
     if (useRichQuotes) updateSegments(slashChipSegments);
     else updateText(slashChipArgs);
@@ -1800,6 +1881,11 @@ export function ChatComposer({
     requestAnimationFrame(() => focusComposerInput(0));
   };
   const runSlash = async (command: SlashCommand) => {
+    if (command.inlineInsert) {
+      if (command.disabled || inputBlocked) return;
+      insertInlineSlashCommand(command);
+      return;
+    }
     if (command.disabled || blocked || externalSendBlocked || submittingRef.current) return;
     if (commandRejectsArgs(command)) return;
     const nativeEmptyAllowed = typeof command.nativeInput === 'function' && command.nativeInput(slashArgs);
@@ -1959,8 +2045,6 @@ export function ChatComposer({
       if (optimisticClear) focusComposerInput();
     }
   };
-  const inputBlocked = disabled || (active && !allowWhileActive);
-  const blocked = inputBlocked || busy || submitting || stopping;
   const hasContent = useRichQuotes
     ? composerSegmentsHasContent(segments) || attachments.items.length > 0 || !!externalCanSend
     : !!text.trim() || attachments.items.length > 0 || quotes.length > 0 || !!externalCanSend;
@@ -2087,6 +2171,10 @@ export function ChatComposer({
     return true;
   };
   const submit = async (deliveryMode?: DeliveryMode) => {
+    if (slashOpen && selected?.inlineInsert) {
+      if (!selected.disabled && !inputBlocked) insertInlineSlashCommand(selected);
+      return;
+    }
     const submittedAt = performance.now();
     const canSubmitText = useRichQuotes
       ? composerSegmentsHasContent(segmentsRef.current)
@@ -2096,7 +2184,7 @@ export function ChatComposer({
       slashState.matched &&
       slashState.matchMode !== 'inline' &&
       (!slashState.hasTrailingContent || slashState.matchMode === 'full')
-        ? slashCommands.find(command => slashMatchesCommand(command, slashQuery, true))
+        ? slashCommands.find(command => !command.inlineInsert && slashMatchesCommand(command, slashQuery, true))
         : undefined
     );
     if (slashOpen || exact) {
@@ -2241,11 +2329,11 @@ export function ChatComposer({
         )
       ) : null}
       <div className="chat-composer-full" hidden={unfocusedHidden}>
-      {!unfocusedHidden && slashOpen && createPortal(<div className="chat-slash-menu" ref={slashPanel} id={slashId} role="listbox" aria-label={tr("会话命令", "Conversation commands")}
+      {!unfocusedHidden && slashOpen && createPortal(<div className="chat-slash-menu" ref={slashPanel} id={slashId} role="listbox" aria-label={chipInlineActive ? tr("扩展 Skill", "Extension skills") : tr("会话命令", "Conversation commands")}
         onMouseLeave={() => setHoveredSlash(null)}
         style={{left:slashPosition?.left ?? 0,top:slashPosition?.top ?? 0,width:slashPosition?.width ?? 0,visibility:slashPosition ? 'visible' : 'hidden'}}>
         {slashFiltered.length ? slashFiltered.map(command => {
-          const itemDisabled = command.disabled || !!blocked || externalSendBlocked || commandRejectsArgs(command);
+          const itemDisabled = commandDisabled(command);
           return <button
             type="button"
             role="option"
@@ -2263,7 +2351,7 @@ export function ChatComposer({
               }
             }}
             onClick={() => void runSlash(command)}
-          ><span className="chat-slash-name">/{command.name}</span></button>;
+          ><span className="chat-slash-name">/{command.name}</span>{command.badge ? <span className="chat-slash-badge">{command.badge}</span> : null}</button>;
         })
           : <div className="chat-slash-empty">{tr("没有匹配的命令", "No matching commands")}</div>}
       </div>, document.body)}
@@ -2362,16 +2450,23 @@ export function ChatComposer({
               onChange={(nextSegments, nextSelection, meta) => {
                 if (slashChipActive && slashChipCommand) {
                   const prefix = '/' + slashChipRawName + ' ';
-                  updateSegments([
+                  const fullSegments = normalizeComposerSegments([
                     { type: 'text', text: prefix },
                     ...nextSegments,
                   ]);
-                  syncSlashSelection(
-                    nextSelection
-                      ? { start: prefix.length + nextSelection.start, end: prefix.length + nextSelection.end }
-                      : null,
+                  const bodyHasSlash = composerSegmentsHaveSlash(nextSegments);
+                  if (slashComposingRef.current && bodyHasSlash) setSlashComposing(true);
+                  const resolvedSelection = nextSelection
+                    ? { start: prefix.length + nextSelection.start, end: prefix.length + nextSelection.end }
+                    : null;
+                  updateSegments(fullSegments);
+                  syncSlashSelection(resolvedSelection);
+                  reconcileSlashAfterEdit(
+                    fullSegments,
+                    '',
+                    resolvedSelection,
+                    meta?.source === 'paste',
                   );
-                  setDismissedSlash(null);
                   setSlashIndex(0);
                   setHoveredSlash(null);
                   return;
@@ -2393,7 +2488,17 @@ export function ChatComposer({
                 setHoveredSlash(null);
               }}
               onSelectionChange={(nextSelection) => {
-                if (slashChipActive) return;
+                if (slashChipActive) {
+                  if (composerSegmentsHaveSlash(slashChipSegments)) {
+                    const prefixLen = slashState.chipPrefixLength;
+                    syncSlashSelection(
+                      nextSelection
+                        ? { start: prefixLen + nextSelection.start, end: prefixLen + nextSelection.end }
+                        : null,
+                    );
+                  }
+                  return;
+                }
                 if (composerSegmentsHaveSlash(segmentsRef.current)) {
                   syncSlashSelection(nextSelection);
                 } else if (slashSelection !== null) {
@@ -2448,8 +2553,8 @@ export function ChatComposer({
               }}
               onKeyDown={(event, meta) => {
                 if (summon.handleKeyDown(event) || chipSummon.handleKeyDown(event)) {
-                  if (event.key === 'Escape' && slashState.matched && slashState.triggerStart !== null) {
-                    setDismissedSlash({ kind: 'anchor', start: slashState.triggerStart });
+                  if (event.key === 'Escape' && activeSlashTriggered && activeTriggerStart !== null) {
+                    setDismissedSlash({ kind: 'anchor', start: activeTriggerStart });
                   }
                   return true;
                 }
@@ -2464,15 +2569,16 @@ export function ChatComposer({
                     event.preventDefault();
                     event.stopPropagation();
                     setDismissedSlash(
-                      slashState.triggerStart !== null
-                        ? { kind: 'anchor', start: slashState.triggerStart }
+                      activeTriggerStart !== null
+                        ? { kind: 'anchor', start: activeTriggerStart }
                         : { kind: 'all' },
                     );
                     return true;
                   }
-                  if (event.key === 'Tab' && selected && !selected.disabled) {
+                  if (event.key === 'Tab' && selected && !commandDisabled(selected)) {
                     event.preventDefault();
-                    stageSlashCommand(selected);
+                    if (selected.inlineInsert) insertInlineSlashCommand(selected);
+                    else stageSlashCommand(selected);
                     return true;
                   }
                   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -2566,11 +2672,17 @@ export function ChatComposer({
                 }
                 if (slashChipActive && slashChipCommand) {
                   const prefix = '/' + slashChipRawName + ' ';
-                  updateText(prefix + value);
-                  syncSlashSelection(
-                    liveSel ? { start: prefix.length + liveSel.start, end: prefix.length + liveSel.end } : null,
-                  );
-                  setDismissedSlash(null);
+                  const fullText = prefix + value;
+                  const bodyHasSlash = value.includes('/');
+                  if ((slashComposingRef.current || inputEvent.isComposing) && bodyHasSlash) {
+                    setSlashComposing(true);
+                  }
+                  const resolvedSelection = liveSel
+                    ? { start: prefix.length + liveSel.start, end: prefix.length + liveSel.end }
+                    : null;
+                  updateText(fullText);
+                  syncSlashSelection(resolvedSelection);
+                  reconcileSlashAfterEdit([], fullText, resolvedSelection, isPaste);
                 } else {
                   const hasSlash = value.includes('/');
                   if ((slashComposingRef.current || inputEvent.isComposing) && hasSlash) {
@@ -2587,7 +2699,16 @@ export function ChatComposer({
                 }
               }}
               onSelect={(event) => {
-                if (slashChipActive) return;
+                if (slashChipActive) {
+                  if (event.currentTarget.value.includes('/')) {
+                    const prefixLen = slashState.chipPrefixLength;
+                    syncSlashSelection({
+                      start: prefixLen + event.currentTarget.selectionStart,
+                      end: prefixLen + event.currentTarget.selectionEnd,
+                    });
+                  }
+                  return;
+                }
                 if (event.currentTarget.value.includes('/')) {
                   syncSlashSelection({
                     start: event.currentTarget.selectionStart,
@@ -2625,7 +2746,15 @@ export function ChatComposer({
                 slashComposingRef.current = false;
                 setSlashComposing(false);
                 const target = event.currentTarget;
-                if (!slashChipActive) {
+                if (slashChipActive) {
+                  if (target.value.includes('/')) {
+                    const prefixLen = slashState.chipPrefixLength;
+                    syncSlashSelection({
+                      start: prefixLen + target.selectionStart,
+                      end: prefixLen + target.selectionEnd,
+                    });
+                  }
+                } else {
                   syncSlashSelection(
                     target.value.includes('/')
                       ? { start: target.selectionStart, end: target.selectionEnd }
@@ -2653,8 +2782,8 @@ export function ChatComposer({
                   (event.shiftKey && event.key === 'Insert');
                 if (!isPasteShortcut) textareaPastedRef.current = false;
                 if (summon.handleKeyDown(event) || chipSummon.handleKeyDown(event)) {
-                  if (event.key === 'Escape' && slashState.matched && slashState.triggerStart !== null) {
-                    setDismissedSlash({ kind: 'anchor', start: slashState.triggerStart });
+                  if (event.key === 'Escape' && activeSlashTriggered && activeTriggerStart !== null) {
+                    setDismissedSlash({ kind: 'anchor', start: activeTriggerStart });
                   }
                   return;
                 }
@@ -2679,15 +2808,16 @@ export function ChatComposer({
                     event.preventDefault();
                     event.stopPropagation();
                     setDismissedSlash(
-                      slashState.triggerStart !== null
-                        ? { kind: 'anchor', start: slashState.triggerStart }
+                      activeTriggerStart !== null
+                        ? { kind: 'anchor', start: activeTriggerStart }
                         : { kind: 'all' },
                     );
                     return;
                   }
-                  if (event.key === 'Tab' && selected && !selected.disabled) {
+                  if (event.key === 'Tab' && selected && !commandDisabled(selected)) {
                     event.preventDefault();
-                    stageSlashCommand(selected);
+                    if (selected.inlineInsert) insertInlineSlashCommand(selected);
+                    else stageSlashCommand(selected);
                     return;
                   }
                   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
