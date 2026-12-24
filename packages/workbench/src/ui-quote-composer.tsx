@@ -606,7 +606,11 @@ export interface InlineQuoteInputHandle {
 
 export interface InlineQuoteInputProps {
   segments: readonly ComposerSegment[];
-  onChange: (next: ComposerSegment[], selection?: ComposerSelectionRange) => void;
+  onChange: (
+    next: ComposerSegment[],
+    selection?: ComposerSelectionRange,
+    meta?: { source?: 'input' | 'paste' | 'programmatic' },
+  ) => void;
   onSelectionChange?: (selection: ComposerSelectionRange) => void;
   className?: string;
   placeholder?: string;
@@ -702,7 +706,12 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
     const lastTypingSnapshotAtRef = useRef(0);
     const observerRef = useRef<MutationObserver | null>(null);
     const syncFromDomInputRef = useRef<
-      ((allowSentinelCleanup: boolean, inserted: string | null, previousPlainOverride?: string) => void) | null
+      ((
+        allowSentinelCleanup: boolean,
+        inserted: string | null,
+        previousPlainOverride?: string,
+        source?: 'input' | 'paste',
+      ) => void) | null
     >(null);
 
     const [openQuoteId, setOpenQuoteId] = useState<string | null>(null);
@@ -761,11 +770,24 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
       return { start: len, end: len };
     }, []);
 
+    const notifySelectionChange = useCallback((next: ComposerSelectionRange) => {
+      const prev = lastSelectionRef.current;
+      lastSelectionRef.current = next;
+      if (!prev || prev.start !== next.start || prev.end !== next.end) {
+        onSelectionChangeRef.current?.(next);
+      }
+    }, []);
+
     const commitProgrammatic = useCallback(
       (
         nextSegments: ComposerSegment[],
         nextSelection: ComposerSelectionRange,
-        options?: { focus?: boolean; recordUndo?: boolean; prevSelection?: ComposerSelectionRange },
+        options?: {
+          focus?: boolean;
+          recordUndo?: boolean;
+          prevSelection?: ComposerSelectionRange;
+          source?: 'input' | 'paste' | 'programmatic';
+        },
       ) => {
         const prev = segmentsRef.current;
         if (options?.recordUndo !== false) {
@@ -778,7 +800,11 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
         lastSelectionRef.current = nextSelection;
         keepHistoryOnSyncRef.current = true;
         if (options?.focus) pendingFocusRef.current = true;
-        onChangeRef.current(nextSegments, nextSelection);
+        onChangeRef.current(
+          nextSegments,
+          nextSelection,
+          options?.source ? { source: options.source } : undefined,
+        );
       },
       [currentRangeOrEnd, pushUndo],
     );
@@ -786,7 +812,7 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
     const focusAt = useCallback(
       (caret?: number) => {
         const root = editorRef.current;
-        if (!root || disabled) return;
+        if (!root || disabled || isComposingRef.current) return;
         const len = composerSegmentsLength(segmentsRef.current);
         const target = Math.max(0, Math.min(caret ?? len, len));
         root.focus({ preventScroll: true });
@@ -933,17 +959,12 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
         if (!root || isComposingRef.current) return;
         const live = readDomSelectionRange(root);
         if (live) {
-          const next = { start: live.start, end: live.end };
-          const prev = lastSelectionRef.current;
-          lastSelectionRef.current = next;
-          if (!prev || prev.start !== next.start || prev.end !== next.end) {
-            onSelectionChangeRef.current?.(next);
-          }
+          notifySelectionChange({ start: live.start, end: live.end });
         }
       };
       document.addEventListener('selectionchange', handleSelectionChange);
       return () => document.removeEventListener('selectionchange', handleSelectionChange);
-    }, []);
+    }, [notifySelectionChange]);
 
     // Close peek card if its quote was deleted or on outside click / Escape.
     useEffect(() => {
@@ -1025,7 +1046,12 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
     }, [openQuote]);
 
     const syncFromDomInput = useCallback(
-      (allowSentinelCleanup: boolean, inserted: string | null, previousPlainOverride?: string) => {
+      (
+        allowSentinelCleanup: boolean,
+        inserted: string | null,
+        previousPlainOverride?: string,
+        source: 'input' | 'paste' = 'input',
+      ) => {
         const root = editorRef.current;
         if (!root) return;
         const preservedSelection = cleanStrayArrowCharsInDom(root);
@@ -1064,6 +1090,7 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
         const nextLen = composerSegmentsLength(nextSegments);
         const caret = Math.min(liveRange?.end ?? nextLen, nextLen);
         const nextSelection = { start: Math.min(liveRange?.start ?? caret, caret), end: caret };
+        const prevSelection = lastSelectionRef.current;
         if (liveRange) {
           lastSelectionRef.current = nextSelection;
         }
@@ -1099,7 +1126,14 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
         observerRef.current?.takeRecords();
         lastEmittedRef.current = nextSegments;
         if (segmentsChanged) {
-          onChange(nextSegments, nextSelection);
+          onChange(nextSegments, nextSelection, { source });
+        } else if (
+          liveRange &&
+          (!prevSelection ||
+            prevSelection.start !== nextSelection.start ||
+            prevSelection.end !== nextSelection.end)
+        ) {
+          onSelectionChangeRef.current?.(nextSelection);
         }
 
         if (allowSentinelCleanup && onTextEdited) {
@@ -1322,10 +1356,10 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
             const nextFocus = live.focus - 1;
             const nextAnchor = event.shiftKey ? live.anchor : nextFocus;
             applyDomSelection(root, nextAnchor, nextFocus);
-            lastSelectionRef.current = {
+            notifySelectionChange({
               start: Math.min(nextAnchor, nextFocus),
               end: Math.max(nextAnchor, nextFocus),
-            };
+            });
             return;
           }
         }
@@ -1336,10 +1370,10 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
             const nextFocus = live.focus + 1;
             const nextAnchor = event.shiftKey ? live.anchor : nextFocus;
             applyDomSelection(root, nextAnchor, nextFocus);
-            lastSelectionRef.current = {
+            notifySelectionChange({
               start: Math.min(nextAnchor, nextFocus),
               end: Math.max(nextAnchor, nextFocus),
-            };
+            });
             return;
           }
         }
@@ -1446,7 +1480,7 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
               commitProgrammatic(
                 result.segments,
                 { start: result.caret, end: result.caret },
-                { focus: true, recordUndo: true, prevSelection: range },
+                { focus: true, recordUndo: true, prevSelection: range, source: 'paste' },
               );
               return;
             }
@@ -1470,7 +1504,7 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
       commitProgrammatic(
         result.segments,
         { start: result.caret, end: result.caret },
-        { focus: true, recordUndo: true, prevSelection: range },
+        { focus: true, recordUndo: true, prevSelection: range, source: 'paste' },
       );
       const root = editorRef.current;
       if (root && onTextEdited && !composerSegmentsEqual(prevSegments, result.segments)) {
@@ -1540,13 +1574,17 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
           data-has-quote={composerSegmentsQuotes(segments).length > 0 ? '1' : '0'}
           data-placeholder={isEmpty && placeholder ? placeholder : undefined}
           spellCheck={true}
-          onInput={(event) => syncFromDomInput(!isComposingRef.current, (event.nativeEvent as InputEvent).data)}
+          onInput={(event) => {
+            const inputEvent = event.nativeEvent as InputEvent;
+            const source = inputEvent.inputType === 'insertFromPaste' ? 'paste' : 'input';
+            syncFromDomInput(!isComposingRef.current, inputEvent.data, undefined, source);
+          }}
           onKeyDown={handleKeyDown}
           onKeyUp={(event) => {
             const root = editorRef.current;
             if (root && !isComposingRef.current) {
               const live = readDomSelectionRange(root);
-              if (live) lastSelectionRef.current = { start: live.start, end: live.end };
+              if (live) notifySelectionChange({ start: live.start, end: live.end });
             }
             onKeyUp?.(event);
           }}
@@ -1555,7 +1593,7 @@ export const InlineQuoteInput = forwardRef<InlineQuoteInputHandle, InlineQuoteIn
             const root = editorRef.current;
             if (root && !isComposingRef.current) {
               const live = readDomSelectionRange(root);
-              if (live) lastSelectionRef.current = { start: live.start, end: live.end };
+              if (live) notifySelectionChange({ start: live.start, end: live.end });
             }
           }}
           onClick={handleClick}

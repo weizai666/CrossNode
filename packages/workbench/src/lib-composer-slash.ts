@@ -1,6 +1,7 @@
 import { toTraditionalZh, type Locale } from './lib-i18n.ts';
 import {
   composerSegmentsHasContent,
+  composerSegmentsPlainText,
   composerSegmentsQuotes,
   formatComposerSegments,
   formatQuotedMessage,
@@ -29,7 +30,7 @@ export interface ComposerSlashState<T extends SlashCommandDescriptor> {
   chipArgsText: string;
   chipSegments: ComposerSegment[];
   matched: boolean;
-  matchMode: 'prefix' | 'full' | null;
+  matchMode: 'prefix' | 'full' | 'inline' | null;
   query: string;
   args: string;
   restText: string;
@@ -37,6 +38,12 @@ export interface ComposerSlashState<T extends SlashCommandDescriptor> {
   hasTrailingContent: boolean;
   hasTrailingQuotes: boolean;
   exactFilter: boolean;
+  /** Model offset of the trigger `/` when matched, or null. */
+  triggerStart: number | null;
+  /** Model offset immediately after the matched `/query` token (including absorbed continuation), or null. */
+  triggerEnd: number | null;
+  /** Caret model offset inside `restSegments` / `restText` after removing the matched `/query` token. */
+  restCaretOffset: number;
 }
 
 export function slashMatchesCommand(
@@ -67,6 +74,10 @@ export function slashCommandAcceptsArgs(command: SlashCommandDescriptor, args: s
 
 export function hasLeadingSlash(text: string): boolean {
   return /^\s*\//.test(text);
+}
+
+export function composerSegmentsHaveSlash(segments: readonly ComposerSegment[]): boolean {
+  return segments.some((seg) => seg.type === 'text' && seg.text.includes('/'));
 }
 
 export function buildStagedSlashSegments(
@@ -193,6 +204,13 @@ export function formatNativeSlashPayload(
   return '/' + commandName + separator + args;
 }
 
+const INLINE_SLASH_QUERY_CHAR_RE = /[a-zA-Z0-9_:-]/;
+// Characters that immediately precede `/` in URLs, filesystem paths, comments, dates, fractions,
+// or Latin slash-compounds (e.g. `https://`, `src/app.ts`, `./a`, `../b`, `~/x`, `C:\a/b`,
+// `and/or`, `2026/12/24`, `1/2`, `//`). Whitespace, newlines, CJK, punctuation, brackets, and
+// atomic quote/`@Agent` segments are allowed to precede an inline `/` command trigger.
+const INLINE_SLASH_PREV_BLOCK_RE = /[A-Za-z0-9._~:/\\-]/;
+
 function emptySlashState<T extends SlashCommandDescriptor>(): ComposerSlashState<T> {
   return {
     chipActive: false,
@@ -210,6 +228,9 @@ function emptySlashState<T extends SlashCommandDescriptor>(): ComposerSlashState
     hasTrailingContent: false,
     hasTrailingQuotes: false,
     exactFilter: false,
+    triggerStart: null,
+    triggerEnd: null,
+    restCaretOffset: 0,
   };
 }
 
@@ -227,10 +248,10 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
     : text
       ? [{ type: 'text', text }]
       : [];
+  if (!docSegments.length) return emptySlashState<T>();
+
   const firstSeg = docSegments[0];
   const firstText = firstSeg?.type === 'text' ? firstSeg.text : '';
-  if (!firstText) return emptySlashState<T>();
-
   const trailingSegs = docSegments.slice(1);
   const collapsedCaret =
     selection && selection.start === selection.end ? selection.start : null;
@@ -239,7 +260,7 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
   // Require selection to be null or at/after the `/cmd ` prefix so typing `/` at index 0
   // before an English sentence like "plan the migration" opens the slash menu instead of
   // silently hijacking the word "plan" into a chip.
-  const chipMatch = firstText.match(/^(\s*\/([a-zA-Z0-9_:-]+)\s)([\s\S]*)$/);
+  const chipMatch = firstText ? firstText.match(/^(\s*\/([a-zA-Z0-9_:-]+)\s)([\s\S]*)$/) : null;
   if (chipMatch) {
     const chipPrefix = chipMatch[1]!;
     const chipRawName = chipMatch[2]!;
@@ -285,80 +306,193 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
         hasTrailingContent,
         hasTrailingQuotes: hasRichQuotes || hasLegacyQuotes,
         exactFilter: true,
+        triggerStart: chipPrefix.indexOf('/'),
+        triggerEnd: chipPrefix.length,
+        restCaretOffset: 0,
       };
     }
   }
 
-  const leadSlash = firstText.match(/^(\s*)\//);
-  if (!leadSlash) return emptySlashState<T>();
-  const afterSlash = leadSlash[1]!.length + 1;
+  const leadSlash = firstText ? firstText.match(/^(\s*)\//) : null;
 
   // 2) Caret-prefix mode: user is typing `/` or `/query` at the start of the composer
   // (including right before existing CJK/English text or inline quotes).
-  if (collapsedCaret !== null && collapsedCaret >= afterSlash && collapsedCaret <= firstText.length) {
-    const between = firstText.slice(afterSlash, collapsedCaret);
-    const isQueryChars = /^[a-zA-Z0-9_:-]*$/.test(between);
-    const isSpaceOnly = !isQueryChars && /^[ \t]+$/.test(between);
-    if (isQueryChars || isSpaceOnly) {
-      const query = isSpaceOnly ? '' : between.toLowerCase();
-      let tailStart = collapsedCaret;
+  if (leadSlash) {
+    const slashIdx = leadSlash[1]!.length;
+    const afterSlash = slashIdx + 1;
+    if (collapsedCaret !== null && collapsedCaret >= afterSlash && collapsedCaret <= firstText.length) {
+      const between = firstText.slice(afterSlash, collapsedCaret);
+      const isQueryChars = /^[a-zA-Z0-9_:-]*$/.test(between);
+      const isSpaceOnly = !isQueryChars && /^[ \t]+$/.test(between);
+      if (isQueryChars || isSpaceOnly) {
+        const query = isSpaceOnly ? '' : between.toLowerCase();
+        let tailStart = collapsedCaret;
 
-      // When editing inside an existing command token (e.g. `/pl|an`), keep replacing the full
-      // command token rather than leaving the suffix (`an`) behind as trailing arguments.
-      if (!isSpaceOnly && query.length > 0) {
-        const afterCaret = firstText.slice(collapsedCaret);
-        const tokenCont = afterCaret.match(/^[a-zA-Z0-9_:-]+/);
-        if (tokenCont) {
-          const combinedToken = (between + tokenCont[0]).toLowerCase();
-          if (commands.some((cmd) => slashMatchesCommand(cmd, combinedToken, false))) {
-            tailStart = collapsedCaret + tokenCont[0].length;
+        // When editing inside an existing command token (e.g. `/pl|an`), keep replacing the full
+        // command token rather than leaving the suffix (`an`) behind as trailing arguments.
+        if (!isSpaceOnly && query.length > 0) {
+          const afterCaret = firstText.slice(collapsedCaret);
+          const tokenCont = afterCaret.match(/^[a-zA-Z0-9_:-]+/);
+          if (tokenCont) {
+            const combinedToken = (between + tokenCont[0]).toLowerCase();
+            if (commands.some((cmd) => slashMatchesCommand(cmd, combinedToken, false))) {
+              tailStart = collapsedCaret + tokenCont[0].length;
+            }
           }
         }
+
+        // Suffix path guard: do not trigger inside multi-segment paths or `//` (e.g. `/etc|/hosts`, `/api|/v1`).
+        if (isSpaceOnly || firstText[tailStart] !== '/') {
+          const restFirstRaw = firstText.slice(tailStart).replace(/^[ \t]+/, '');
+          const restSegments = normalizeComposerSegments([
+            ...(restFirstRaw ? [{ type: 'text' as const, text: restFirstRaw }] : []),
+            ...trailingSegs,
+          ]);
+          const hasRichQuotes = useRichQuotes && composerSegmentsQuotes(restSegments).length > 0;
+          const hasLegacyQuotes = !useRichQuotes && legacyQuotes.length > 0;
+          const args = useRichQuotes
+            ? formatComposerSegments(restSegments)
+            : hasLegacyQuotes
+              ? formatQuotedMessage(legacyQuotes, restFirstRaw.trim())
+              : restFirstRaw;
+          const hasTrailingContent = useRichQuotes
+            ? composerSegmentsHasContent(restSegments)
+            : Boolean(restFirstRaw.trim()) || hasLegacyQuotes;
+
+          return {
+            chipActive: false,
+            chipCommand: undefined,
+            chipRawName: '',
+            chipPrefixLength: 0,
+            chipArgsText: '',
+            chipSegments: [],
+            matched: true,
+            matchMode: 'prefix',
+            query,
+            args,
+            restText: restFirstRaw,
+            restSegments,
+            hasTrailingContent,
+            hasTrailingQuotes: hasRichQuotes || hasLegacyQuotes,
+            exactFilter: false,
+            triggerStart: slashIdx,
+            triggerEnd: tailStart,
+            restCaretOffset: 0,
+          };
+        }
       }
-
-      const restFirstRaw = firstText.slice(tailStart).replace(/^[ \t]+/, '');
-      const restSegments = normalizeComposerSegments([
-        ...(restFirstRaw ? [{ type: 'text' as const, text: restFirstRaw }] : []),
-        ...trailingSegs,
-      ]);
-      const hasRichQuotes = useRichQuotes && composerSegmentsQuotes(restSegments).length > 0;
-      const hasLegacyQuotes = !useRichQuotes && legacyQuotes.length > 0;
-      const args = useRichQuotes
-        ? formatComposerSegments(restSegments)
-        : hasLegacyQuotes
-          ? formatQuotedMessage(legacyQuotes, restFirstRaw.trim())
-          : restFirstRaw;
-      const hasTrailingContent = useRichQuotes
-        ? composerSegmentsHasContent(restSegments)
-        : Boolean(restFirstRaw.trim()) || hasLegacyQuotes;
-
-      return {
-        chipActive: false,
-        chipCommand: undefined,
-        chipRawName: '',
-        chipPrefixLength: 0,
-        chipArgsText: '',
-        chipSegments: [],
-        matched: true,
-        matchMode: 'prefix',
-        query,
-        args,
-        restText: restFirstRaw,
-        restSegments,
-        hasTrailingContent,
-        hasTrailingQuotes: hasRichQuotes || hasLegacyQuotes,
-        exactFilter: false,
-      };
     }
   }
 
-  // 3) Full-text fallback:
+  // 3) Inline mode: user is typing `/` or `/query` at a non-leading caret position inside any text
+  // segment (after whitespace, newline, CJK, punctuation, or an inline quote/`@Agent` segment).
+  if (collapsedCaret !== null) {
+    let segStart = 0;
+    for (let segIndex = 0; segIndex < docSegments.length; segIndex++) {
+      const seg = docSegments[segIndex]!;
+      const segLen = seg.type === 'text' ? seg.text.length : 1;
+      const segEnd = segStart + segLen;
+      if (seg.type === 'text' && collapsedCaret > segStart && collapsedCaret <= segEnd) {
+        const segText = seg.text;
+        const localCaret = collapsedCaret - segStart;
+        let pos = localCaret;
+        while (pos > 0 && INLINE_SLASH_QUERY_CHAR_RE.test(segText[pos - 1]!)) {
+          pos -= 1;
+        }
+        if (pos > 0 && segText[pos - 1] === '/') {
+          const slashLocalIdx = pos - 1;
+          const isLeadingPos = segIndex === 0 && /^\s*$/.test(segText.slice(0, slashLocalIdx));
+          const blockedByPrev =
+            slashLocalIdx > 0 && INLINE_SLASH_PREV_BLOCK_RE.test(segText[slashLocalIdx - 1]!);
+          if (!isLeadingPos && !blockedByPrev) {
+            const between = segText.slice(pos, localCaret);
+            const query = between.toLowerCase();
+            let tokenEndLocal = localCaret;
+            if (query.length > 0) {
+              const afterCaret = segText.slice(localCaret);
+              const tokenCont = afterCaret.match(/^[a-zA-Z0-9_:-]+/);
+              if (tokenCont) {
+                const combinedToken = (between + tokenCont[0]).toLowerCase();
+                if (commands.some((cmd) => slashMatchesCommand(cmd, combinedToken, false))) {
+                  tokenEndLocal = localCaret + tokenCont[0].length;
+                }
+              }
+            }
+            if (segText[tokenEndLocal] !== '/') {
+              const prevSegs = docSegments.slice(0, segIndex);
+              const nextSegs = docSegments.slice(segIndex + 1);
+              let cleanBefore = segText.slice(0, slashLocalIdx);
+              let cleanAfter = segText.slice(tokenEndLocal);
+              const beforeEndsSpace = /[ \t]$/.test(cleanBefore);
+              const afterStartsSpace = /^[ \t]/.test(cleanAfter);
+              const atLineOrDocEnd =
+                cleanAfter.startsWith('\n') || (cleanAfter.length === 0 && nextSegs.length === 0);
+
+              if (beforeEndsSpace && afterStartsSpace) {
+                const beforeIsLineIndent = /(?:^|\n)[ \t]+$/.test(cleanBefore);
+                cleanBefore = beforeIsLineIndent ? cleanBefore : cleanBefore.replace(/[ \t]+$/, ' ');
+                cleanAfter = cleanAfter.replace(/^[ \t]+/, '');
+              } else if (beforeEndsSpace && atLineOrDocEnd) {
+                cleanBefore = cleanBefore.replace(/[ \t]+$/, '');
+              } else if (afterStartsSpace && cleanBefore.endsWith('\n')) {
+                cleanAfter = cleanAfter.replace(/^[ \t]+/, '');
+              }
+
+              const mergedSegText = cleanBefore + cleanAfter;
+              const restSegments = normalizeComposerSegments([
+                ...prevSegs,
+                ...(mergedSegText ? [{ type: 'text' as const, text: mergedSegText }] : []),
+                ...nextSegs,
+              ]);
+              const restCaretOffset = segStart + cleanBefore.length;
+              const restText = useRichQuotes ? composerSegmentsPlainText(restSegments) : mergedSegText;
+              const hasRichQuotes = useRichQuotes && composerSegmentsQuotes(restSegments).length > 0;
+              const hasLegacyQuotes = !useRichQuotes && legacyQuotes.length > 0;
+              const args = useRichQuotes
+                ? formatComposerSegments(restSegments)
+                : hasLegacyQuotes
+                  ? formatQuotedMessage(legacyQuotes, mergedSegText.trim())
+                  : mergedSegText;
+              const hasTrailingContent = useRichQuotes
+                ? composerSegmentsHasContent(restSegments)
+                : Boolean(mergedSegText.trim()) || hasLegacyQuotes;
+
+              return {
+                chipActive: false,
+                chipCommand: undefined,
+                chipRawName: '',
+                chipPrefixLength: 0,
+                chipArgsText: '',
+                chipSegments: [],
+                matched: true,
+                matchMode: 'inline',
+                query,
+                args,
+                restText,
+                restSegments,
+                hasTrailingContent,
+                hasTrailingQuotes: hasRichQuotes || hasLegacyQuotes,
+                exactFilter: false,
+                triggerStart: segStart + slashLocalIdx,
+                triggerEnd: segStart + tokenEndLocal,
+                restCaretOffset,
+              };
+            }
+          }
+        }
+        break;
+      }
+      segStart = segEnd;
+    }
+  }
+
+  // 4) Full-text fallback (leading `/` only):
   // - Always allowed when `selection === null` (e.g. programmatic fill or before selection sync).
   // - When caret is known and outside the prefix (Branch 2 didn't match), only match when a
   //   non-empty command token is present with whitespace (e.g. `/compact foo` no-arg warning)
   //   or without trailing content (e.g. `|/plan`), never when caret moved into body after `/ `.
-  const fullMatch = firstText.match(/^\s*\/([a-zA-Z0-9_:-]*)(?:\s+([\s\S]*))?$/);
-  if (fullMatch) {
+  const fullMatch = leadSlash ? firstText.match(/^\s*\/([a-zA-Z0-9_:-]*)(?:\s+([\s\S]*))?$/) : null;
+  if (fullMatch && leadSlash) {
     const query = (fullMatch[1] ?? '').toLowerCase();
     const hasSpace = /^\s*\/[a-zA-Z0-9_:-]*\s/.test(firstText);
     const restFirstRaw = (fullMatch[2] ?? '').replace(/^[ \t]+/, '');
@@ -378,6 +512,7 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
       : Boolean(restFirstRaw.trim()) || hasLegacyQuotes;
     if (selection === null || (query.length > 0 && (hasSpace || !hasTrailingContent))) {
       const exactFilter = query.length > 0 && hasSpace && hasTrailingContent;
+      const slashIdx = leadSlash[1]!.length;
 
       return {
         chipActive: false,
@@ -395,6 +530,9 @@ export function analyzeComposerSlash<T extends SlashCommandDescriptor>(input: {
         hasTrailingContent,
         hasTrailingQuotes: hasRichQuotes || hasLegacyQuotes,
         exactFilter,
+        triggerStart: slashIdx,
+        triggerEnd: slashIdx + 1 + query.length,
+        restCaretOffset: 0,
       };
     }
   }

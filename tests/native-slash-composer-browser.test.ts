@@ -362,3 +362,334 @@ test('staged slash chip indents only the first line while wrapped and multiline 
   assert.ok(plainMetrics.textIndent >= plainMetrics.chipWidth + 4, 'textarea first line must indent past slash chip');
   assert.deepEqual(errors, []);
 });
+
+test('non-leading inline / works in both InlineQuoteInput and textarea with chip promotion, caret retention, Escape anchor, paste guard, IME safety, and plain send', { timeout: 60000 }, async (t) => {
+  const browser = await testBrowser(t);
+  if (!browser) return;
+  const source = path.resolve('packages/workbench/src').replaceAll('\\', '/');
+  const built = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      loader: 'tsx',
+      contents: `
+        import ${JSON.stringify(source + '/styles.css')};
+        import ${JSON.stringify(source + '/styles-theme.css')};
+        import ${JSON.stringify(source + '/styles-chat.css')};
+        import React, { useState } from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { ChatComposer } from ${JSON.stringify(source + '/ui-conversation.tsx')};
+        import ${JSON.stringify(source + '/styles-redesign.css')};
+        window.sent = [];
+        window.planCalls = [];
+        window.swarmCalls = [];
+        window.newCalls = 0;
+        const inlineMention = {
+          candidates: () => [
+            { profile: { id: 'p-codex', name: 'Codex', provider: 'codex' }, used: false, reusable: false },
+          ],
+        };
+        const commands = [
+          { name: 'plan', description: 'Plan', argumentHint: '[optional task]', acceptsArgument: true, run: (arg) => { window.planCalls.push(arg); return true; } },
+          { name: 'boost', description: 'Boost', argumentHint: '[task]', acceptsArgument: true, stageArgument: true, nativeInput: true, run: () => true },
+          { name: 'swarm', description: 'Swarm', argumentHint: '<task>', acceptsArgument: true, requiresArgument: true, inlineMention, run: (arg, _ids, mentions) => { window.swarmCalls.push({ arg, mentions }); return true; } },
+          { name: 'new', description: 'New conversation', run: () => { window.newCalls++; return true; } },
+        ];
+        function App() {
+          const [mode, setMode] = useState('rich');
+          const [quoteReq, setQuoteReq] = useState(null);
+          window.setMode = setMode;
+          window.insertQuote = (id, text) => setQuoteReq({ id, capture: { text } });
+          return (
+            <div style={{ width: 620, margin: '260px auto 24px', padding: 12 }}>
+              {mode === 'rich'
+                ? <ChatComposer key="rich" provider="antigravity" inlineQuoteKey="test-inline-slash-rich" quoteInsertRequest={quoteReq} inlineMention={inlineMention} onSend={async (text) => { window.sent.push(text); return true; }} slashCommands={commands} />
+                : <ChatComposer key="plain" provider="codex" onSend={async (text) => { window.sent.push(text); return true; }} slashCommands={commands} />}
+            </div>
+          );
+        }
+        createRoot(document.getElementById('root')).render(<App />);
+      `,
+    },
+    bundle: true,
+    write: false,
+    outdir: 'memory',
+    format: 'esm',
+    jsx: 'automatic',
+    loader: { '.png': 'dataurl', '.jpg': 'dataurl', '.webp': 'dataurl', '.mp4': 'dataurl', '.woff2': 'dataurl', '.svg': 'dataurl' },
+  });
+  const js = built.outputFiles.find((f) => f.path.endsWith('.js'))!.contents;
+  const css = built.outputFiles.find((f) => f.path.endsWith('.css'))!.contents;
+  const server = createServer((req, res) => {
+    if (req.url === '/app.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(js); return; }
+    if (req.url === '/app.css') { res.setHeader('Content-Type', 'text/css'); res.end(css); return; }
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+
+  const context = await browser.newContext({ viewport: { width: 760, height: 640 } });
+  const page = await context.newPage();
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('http://127.0.0.1:' + (server.address() as { port: number }).port);
+
+  const menu = page.locator('.chat-slash-menu');
+  const chip = page.locator('.chat-slash-chip');
+  const rich = page.locator('.chat-input.composer-rich-input');
+
+  const pasteRich = (text: string) =>
+    rich.evaluate((root, value) => {
+      const clipboardData = new DataTransfer();
+      clipboardData.setData('text/plain', value);
+      root.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    }, text);
+
+  // --- PART 1: Rich InlineQuoteInput ---
+  // 1a) Direct CJK attachment mid-sentence: `帮我用审查` -> move caret between `用` and `审`, type `/bo`, stage `/boost`, verify caret stays at offset 3!
+  await rich.click();
+  await page.keyboard.type('帮我用审查');
+  await rich.evaluate((root) => {
+    const sel = window.getSelection();
+    const textNode = root.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 3);
+    range.collapse(true);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  });
+  await page.keyboard.type('/');
+  await menu.waitFor({ state: 'visible' });
+  assert.equal(await menu.getByRole('option', { name: '/boost' }).getAttribute('aria-disabled'), null);
+  assert.equal(await menu.getByRole('option', { name: '/new' }).getAttribute('aria-disabled'), 'true');
+  // Verify menu stays inside viewport and does not overlap composer
+  const menuBounds = await menu.boundingBox();
+  const composerBounds = await page.locator('.chat-composer').boundingBox();
+  assert.ok(menuBounds && composerBounds);
+  assert.ok(menuBounds.x >= 0 && menuBounds.y >= 0 && menuBounds.x + menuBounds.width <= 760);
+  assert.ok(menuBounds.y + menuBounds.height <= composerBounds.y + 1 || menuBounds.y >= composerBounds.y + composerBounds.height - 1);
+
+  await page.keyboard.type('bo');
+  await menu.getByRole('option', { name: '/boost' }).click();
+  await chip.waitFor({ state: 'visible' });
+  assert.match((await chip.innerText()).trim(), /^\/boost/);
+  // Caret must remain between `用` and `审`, so typing `深度` produces `帮我用深度审查`
+  await page.keyboard.type('深度');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 1);
+  assert.equal(await page.evaluate(() => (window as any).sent[0]), '/boost 帮我用深度审查');
+
+  // 1b) Inline quote + non-leading `/pl` -> keyboard Enter promotes to leading chip, preserves quote & caret at end, next Enter runs `/plan`
+  await page.evaluate(() => (window as any).insertQuote('q-inline-1', '非开头引用上下文'));
+  await rich.locator('.composer-quote-inline').first().waitFor({ state: 'visible' });
+  await page.keyboard.type(' 帮我分析 /pl');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Enter');
+  await chip.waitFor({ state: 'visible' });
+  assert.equal(await rich.locator('.composer-quote-inline').count(), 1);
+  assert.equal(await page.evaluate(() => (window as any).planCalls.length), 0);
+  await page.keyboard.type('一下');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).planCalls.length === 1);
+  assert.equal(await page.evaluate(() => (window as any).planCalls[0]), '> 非开头引用上下文\n\n帮我分析一下');
+
+  // 1c) Non-leading `/` immediately after an inline quote (`[quote]/bo`)
+  await page.evaluate(() => (window as any).insertQuote('q-inline-2', '紧贴引用内容'));
+  await rich.locator('.composer-quote-inline').first().waitFor({ state: 'visible' });
+  await page.keyboard.type('/bo');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Enter');
+  await chip.waitFor({ state: 'visible' });
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 2);
+  assert.equal(await page.evaluate(() => (window as any).sent[1]), '/boost\n\n> 紧贴引用内容');
+
+  // 1d) Non-leading `/` after `@Agent` capsule preserves mention when promoted to `/swarm`
+  await rich.click();
+  await page.keyboard.type('@');
+  const mentionMenu = page.locator('.call-mention-menu');
+  await mentionMenu.waitFor({ state: 'visible' });
+  assert.equal(await menu.count(), 0, 'slash and mention menus must be mutually exclusive');
+  await mentionMenu.getByRole('option', { name: /Codex/ }).click();
+  await rich.locator('.composer-mention-inline').waitFor({ state: 'visible' });
+  await page.keyboard.type('修一下 bug /sw');
+  await menu.waitFor({ state: 'visible' });
+  assert.equal(await mentionMenu.count(), 0);
+  await page.keyboard.press('Enter');
+  await chip.waitFor({ state: 'visible' });
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).swarmCalls.length === 1);
+  const swarmCall = await page.evaluate(() => (window as any).swarmCalls[0]);
+  assert.equal(swarmCall.arg, '@Codex 修一下 bug');
+  assert.equal(swarmCall.mentions.length, 1);
+  assert.equal(swarmCall.mentions[0].name, 'Codex');
+
+  // 1e) Non-leading zero-match `/etc` auto-hides popup and Enter sends plain text
+  await rich.click();
+  await page.keyboard.type('查看 /etc');
+  assert.equal(await menu.count(), 0, 'non-leading zero-match /etc must stay closed');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 3);
+  assert.equal(await page.evaluate(() => (window as any).sent[2]), '查看 /etc');
+
+  // 1f) Escape anchor: dismissing `讨论 /sw` stays closed while typing `arm`, Enter sends plain text without invoking `/swarm`
+  await rich.click();
+  await page.keyboard.type('讨论 /sw');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'detached' });
+  await page.keyboard.type('arm');
+  assert.equal(await menu.count(), 0, 'continuing to type on dismissed / token must not reopen popup');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 4);
+  assert.equal(await page.evaluate(() => (window as any).sent[3]), '讨论 /swarm');
+  assert.equal(await page.evaluate(() => (window as any).swarmCalls.length), 1);
+
+  // 1g) Typing a new `/` after Escape opens menu again
+  await rich.click();
+  await page.keyboard.type('讨论 /sw');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'detached' });
+  await page.keyboard.type(' 再用 /bo');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'detached' });
+  await page.keyboard.press('Control+a');
+  await page.keyboard.press('Backspace');
+
+  // 1h) Paste protection: pasting sentence/URL with `/` does not open menu; manual `/` afterwards opens menu
+  await rich.click();
+  await pasteRich('请参考 /plan');
+  assert.equal(await menu.count(), 0, 'pasting text with inline /plan must not open menu');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 5);
+  assert.equal(await page.evaluate(() => (window as any).sent[4]), '请参考 /plan');
+  assert.equal(await page.evaluate(() => (window as any).planCalls.length), 1);
+
+  await rich.click();
+  await pasteRich('https://example.com/plan');
+  assert.equal(await menu.count(), 0);
+  await page.keyboard.type(' /bo');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+a');
+  await page.keyboard.press('Backspace');
+
+  // 1i) IME composition safety in InlineQuoteInput
+  await rich.click();
+  await page.keyboard.type('帮我用');
+  await rich.dispatchEvent('compositionstart');
+  await page.keyboard.insertText('/');
+  assert.equal(await menu.count(), 0, 'must not open slash menu while IME is composing');
+  await rich.evaluate((root) => {
+    root.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '/' }));
+  });
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+
+  // --- PART 2: Plain <textarea> ---
+  await page.evaluate(() => (window as any).setMode('plain'));
+  const textarea = page.locator('textarea.chat-input');
+  await textarea.waitFor({ state: 'visible' });
+
+  // 2a) Mid-sentence CJK direct attach + caret preservation after staging `/plan`
+  await textarea.click();
+  await page.keyboard.type('帮我用审查');
+  await textarea.evaluate((el: HTMLTextAreaElement) => { el.setSelectionRange(3, 3); });
+  await page.keyboard.type('/pl');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Enter');
+  await chip.waitFor({ state: 'visible' });
+  assert.equal(await textarea.inputValue(), '帮我用审查');
+  const caretAfterStage = await textarea.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd]);
+  assert.deepEqual(caretAfterStage, [3, 3]);
+  await page.keyboard.type('代码');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).planCalls.length === 2);
+  assert.equal(await page.evaluate(() => (window as any).planCalls[1]), '帮我用代码审查');
+
+  // 2b) End-of-sentence space + `/bo` -> Tab promotes to `/boost` chip, trims redundant space, Enter sends
+  await textarea.click();
+  await page.keyboard.type('帮我分析 /bo');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Tab');
+  await chip.waitFor({ state: 'visible' });
+  assert.equal(await textarea.inputValue(), '帮我分析');
+  assert.deepEqual(
+    await textarea.evaluate((el: HTMLTextAreaElement) => [el.selectionStart, el.selectionEnd]),
+    [4, 4],
+  );
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 6);
+  assert.equal(await page.evaluate(() => (window as any).sent[5]), '/boost 帮我分析');
+
+  // 2c) Non-leading zero-match `/etc` auto-hides and sends as plain text
+  await textarea.click();
+  await page.keyboard.type('查看 /etc');
+  assert.equal(await menu.count(), 0);
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 7);
+  assert.equal(await page.evaluate(() => (window as any).sent[6]), '查看 /etc');
+
+  // 2d) Escape anchor in textarea: continuing to type stays closed, Enter sends plain text, new `/` re-opens
+  await textarea.click();
+  await page.keyboard.type('讨论 /sw');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'detached' });
+  await page.keyboard.type('arm');
+  assert.equal(await menu.count(), 0);
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 8);
+  assert.equal(await page.evaluate(() => (window as any).sent[7]), '讨论 /swarm');
+  assert.equal(await page.evaluate(() => (window as any).swarmCalls.length), 1);
+
+  await textarea.click();
+  await page.keyboard.type('讨论 /sw');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await menu.waitFor({ state: 'detached' });
+  await page.keyboard.type(' /bo');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await textarea.fill('');
+
+  // 2e) Paste protection in textarea (synthetic paste + insertFromPaste input event)
+  await textarea.click();
+  await textarea.evaluate((el: HTMLTextAreaElement) => {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', '请参考 /plan');
+    el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+    setter.call(el, '请参考 /plan');
+    el.setSelectionRange(9, 9);
+    el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: '请参考 /plan' }));
+  });
+  assert.equal(await menu.count(), 0, 'pasting into textarea with /plan must not open menu');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => (window as any).sent.length === 9);
+  assert.equal(await page.evaluate(() => (window as any).sent[8]), '请参考 /plan');
+  // Typing `/` manually after paste works normally
+  await textarea.click();
+  await page.keyboard.type('再来 /bo');
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+  await textarea.fill('');
+
+  // 2f) IME composition safety in textarea
+  await textarea.click();
+  await page.keyboard.type('帮我用');
+  await textarea.dispatchEvent('compositionstart');
+  await page.keyboard.insertText('/');
+  assert.equal(await menu.count(), 0, 'textarea must not open slash menu while IME is composing');
+  await textarea.evaluate((el) => {
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '/' }));
+  });
+  await menu.waitFor({ state: 'visible' });
+  await page.keyboard.press('Escape');
+
+  assert.equal(await page.evaluate(() => (window as any).newCalls), 0);
+  assert.deepEqual(errors, []);
+  await context.close();
+});

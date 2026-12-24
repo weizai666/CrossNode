@@ -41,8 +41,8 @@ import {
   analyzeComposerSlash,
   buildStagedSlashSegments,
   buildStagedSlashText,
+  composerSegmentsHaveSlash,
   formatNativeSlashPayload,
-  hasLeadingSlash,
   slashCommandAcceptsArgs,
   slashCommandSupportsChip,
   slashMatchesCommand,
@@ -1421,7 +1421,20 @@ export function ChatComposer({
   });
   const picker = useRef<HTMLInputElement>(null);
   const [dragging, setDragging] = useState(false);
-  const [dismissedSlash, setDismissedSlash] = useState(false);
+  const [dismissedSlash, setDismissedSlash] = useState<
+    null | { kind: 'all' } | { kind: 'anchor'; start: number }
+  >(null);
+  const [slashComposing, setSlashComposing] = useState(false);
+  const slashComposingRef = useRef(false);
+  const textareaPastedRef = useRef(false);
+  const textareaPasteTimerRef = useRef<number | null>(null);
+  const pendingStageCaretRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (textareaPasteTimerRef.current !== null) {
+      window.clearTimeout(textareaPasteTimerRef.current);
+      textareaPasteTimerRef.current = null;
+    }
+  }, []);
   const [slashIndex, setSlashIndex] = useState(0);
   const [hoveredSlash, setHoveredSlash] = useState<string | null>(null);
   const [slashSelection, setSlashSelection] = useState<ComposerSelectionRange | null>(null);
@@ -1555,9 +1568,72 @@ export function ChatComposer({
     requestAnimationFrame(() => focusComposerInput());
   };
   const hasLegacyQuote = !useRichQuotes && quotes.length > 0 && Boolean(onRemoveQuote);
-  const slashOpen = slashState.matched && !slashChipActive && !dismissedSlash && slashCommands.length > 0;
   const slashFiltered = slashCommands.filter(command =>
     slashMatchesCommand(command, slashQuery, slashState.exactFilter));
+  const inlineZeroMatch =
+    slashState.matchMode === 'inline' && slashQuery.length > 0 && slashFiltered.length === 0;
+  const slashDismissed =
+    dismissedSlash !== null &&
+    (dismissedSlash.kind === 'all' ||
+      (slashState.triggerStart !== null && dismissedSlash.start === slashState.triggerStart));
+  const slashOpen =
+    slashState.matched &&
+    !slashChipActive &&
+    !slashDismissed &&
+    !slashComposing &&
+    !summon.open &&
+    !chipSummon.open &&
+    !inlineZeroMatch &&
+    slashCommands.length > 0;
+  useEffect(() => {
+    if (
+      dismissedSlash?.kind === 'anchor' &&
+      (!slashState.matched || slashState.triggerStart !== dismissedSlash.start)
+    ) {
+      setDismissedSlash(null);
+    }
+  }, [dismissedSlash, slashState.matched, slashState.triggerStart]);
+  useEffect(() => {
+    setSlashIndex(0);
+    setHoveredSlash(null);
+  }, [slashState.triggerStart, slashState.matchMode]);
+  const reconcileSlashAfterEdit = (
+    nextSegments: readonly ComposerSegment[],
+    nextText: string,
+    nextSelection: ComposerSelectionRange | null,
+    isPaste: boolean,
+  ) => {
+    if (isPaste) {
+      const nextSlash = analyzeComposerSlash({
+        useRichQuotes,
+        segments: nextSegments,
+        text: nextText,
+        legacyQuotes: quotes,
+        selection: nextSelection,
+        commands: slashCommands,
+      });
+      if (
+        nextSlash.matched &&
+        nextSlash.matchMode === 'inline' &&
+        nextSlash.triggerStart !== null &&
+        !(slashOpen && slashState.triggerStart === nextSlash.triggerStart)
+      ) {
+        setDismissedSlash({ kind: 'anchor', start: nextSlash.triggerStart });
+        return;
+      }
+    }
+    setDismissedSlash(prev => {
+      if (!prev) return null;
+      if (prev.kind === 'all') return null;
+      const modelText = useRichQuotes ? composerSegmentsModelText(nextSegments) : nextText;
+      if (modelText[prev.start] !== '/') return null;
+      if (!nextSelection || nextSelection.start !== nextSelection.end) return null;
+      if (nextSelection.start <= prev.start) return null;
+      const tokenSlice = modelText.slice(prev.start + 1, nextSelection.start);
+      if (!/^[a-zA-Z0-9_:-]*$/.test(tokenSlice)) return null;
+      return prev;
+    });
+  };
   const commandRejectsArgs = (command: SlashCommand) =>
     slashState.hasTrailingContent && !slashCommandAcceptsArgs(command, slashArgs);
   const enabledCommands = slashFiltered.filter(command => !command.disabled && !commandRejectsArgs(command));
@@ -1578,8 +1654,27 @@ export function ChatComposer({
       const box = composer.current.getBoundingClientRect();
       const width = Math.min(220, box.width, window.innerWidth - 16);
       const height = slashPanel.current.getBoundingClientRect().height;
-      const left = Math.max(8, Math.min(box.left, window.innerWidth - width - 8));
-      const top = Math.max(8, Math.min(box.top - height - 8, window.innerHeight - height - 8));
+      let desiredLeft = box.left;
+      if (slashState.matchMode === 'inline' && useRichQuotes) {
+        const root = richInputRef.current?.getElement();
+        const sel = window.getSelection();
+        if (root && sel && sel.rangeCount > 0 && root.contains(sel.anchorNode)) {
+          const range = sel.getRangeAt(0).cloneRange();
+          range.collapse(true);
+          const rect = range.getClientRects()[0] ?? range.getBoundingClientRect();
+          if (rect && (rect.left > 0 || rect.top > 0 || rect.width > 0 || rect.height > 0)) {
+            desiredLeft = Math.max(box.left, Math.min(rect.left, Math.max(box.left, box.right - width)));
+          }
+        }
+      }
+      const left = Math.max(8, Math.min(desiredLeft, window.innerWidth - width - 8));
+      const aboveTop = box.top - height - 8;
+      const belowTop = box.bottom + 8;
+      const top = aboveTop >= 8
+        ? aboveTop
+        : belowTop + height <= window.innerHeight - 8
+          ? belowTop
+          : Math.max(8, Math.min(aboveTop, window.innerHeight - height - 8));
       setSlashPosition(previous => previous?.left === left && previous.top === top && previous.width === width ? previous : {left,top,width});
     };
     place();
@@ -1589,7 +1684,7 @@ export function ChatComposer({
     window.addEventListener('resize', place);
     document.addEventListener('scroll', place, true);
     return () => { observer.disconnect(); window.removeEventListener('resize', place); document.removeEventListener('scroll', place, true); };
-  }, [slashOpen, slashFiltered.length]);
+  }, [slashOpen, slashFiltered.length, slashState.matchMode, slashState.triggerStart, useRichQuotes]);
   useLayoutEffect(() => {
     if (!slashOpen || !selectedCommandName || hoveredSlash) return;
     slashItems.current.get(selectedCommandName)?.scrollIntoView({ block: 'nearest' });
@@ -1666,6 +1761,7 @@ export function ChatComposer({
   const stageSlashCommand = (command: SlashCommand) => {
     const wantsSpace = slashCommandSupportsChip(command);
     const prefixLen = command.name.length + (wantsSpace ? 2 : 1);
+    const bodyCaret = wantsSpace ? slashState.restCaretOffset : undefined;
     if (useRichQuotes) {
       updateSegments(
         wantsSpace
@@ -1679,17 +1775,27 @@ export function ChatComposer({
           : '/' + command.name,
       );
     }
-    syncSlashSelection({ start: prefixLen, end: prefixLen });
-    setDismissedSlash(!wantsSpace);
+    const nextSelectionOffset = prefixLen + (bodyCaret ?? 0);
+    syncSlashSelection({ start: nextSelectionOffset, end: nextSelectionOffset });
+    setDismissedSlash(wantsSpace ? null : { kind: 'anchor', start: 0 });
     setHoveredSlash(null);
     setSlashIndex(0);
-    requestAnimationFrame(() => focusComposerInput(wantsSpace ? 0 : undefined));
+    pendingStageCaretRef.current = bodyCaret ?? null;
+    if (bodyCaret === undefined) {
+      requestAnimationFrame(() => focusComposerInput());
+    }
   };
+  useLayoutEffect(() => {
+    if (pendingStageCaretRef.current === null) return;
+    const caret = pendingStageCaretRef.current;
+    pendingStageCaretRef.current = null;
+    focusComposerInput(caret);
+  }, [slashChipActive, slashChipRawName, segments, text, focusComposerInput]);
   const dismissSlashChip = () => {
     if (useRichQuotes) updateSegments(slashChipSegments);
     else updateText(slashChipArgs);
     syncSlashSelection({ start: 0, end: 0 });
-    setDismissedSlash(false);
+    setDismissedSlash(null);
     setHoveredSlash(null);
     requestAnimationFrame(() => focusComposerInput(0));
   };
@@ -1743,7 +1849,7 @@ export function ChatComposer({
       }
       attachments.removeMany(submittedAttachments, { persist: false });
       syncSlashSelection(null);
-      setDismissedSlash(false); setSlashIndex(0);
+      setDismissedSlash(null); setSlashIndex(0);
       let sent = false;
       try {
         sent = !!(await onSend(payload, submittedAttachmentIds, undefined, submittedAttachmentRecords));
@@ -1808,7 +1914,7 @@ export function ChatComposer({
       }
       attachments.removeMany(submittedAttachments, { persist: false });
       syncSlashSelection(null);
-      setDismissedSlash(false);
+      setDismissedSlash(null);
       setSlashIndex(0);
     }
     let succeeded = false;
@@ -1828,7 +1934,7 @@ export function ChatComposer({
         }
         attachments.removeMany(submittedAttachments);
         syncSlashSelection(null);
-        setDismissedSlash(false);
+        setDismissedSlash(null);
         setSlashIndex(0);
       } else if (!useRichQuotes && originalQuotes.length) {
         onClearQuotes?.();
@@ -1883,7 +1989,7 @@ export function ChatComposer({
       ...(request.capture.turnId ? { sourceTurnId: request.capture.turnId } : {}),
       ...(request.capture.role ? { sourceRole: request.capture.role } : {}),
     };
-    setDismissedSlash(false);
+    setDismissedSlash(null);
     setHoveredSlash(null);
     if (richInputRef.current) {
       richInputRef.current.insertQuote(item);
@@ -1987,14 +2093,16 @@ export function ChatComposer({
       : !!text.trim() || quotes.length > 0;
     if (blocked || attachmentBlocked || submittingRef.current || (!canSubmitText && !attachments.items.length && !externalCanSend)) return;
     const exact = slashChipCommand ?? (
-      slashState.matched && (!slashState.hasTrailingContent || slashState.matchMode === 'full')
+      slashState.matched &&
+      slashState.matchMode !== 'inline' &&
+      (!slashState.hasTrailingContent || slashState.matchMode === 'full')
         ? slashCommands.find(command => slashMatchesCommand(command, slashQuery, true))
         : undefined
     );
     if (slashOpen || exact) {
       const command = slashOpen ? selected : exact;
       if (command) await runSlash(command);
-      if (command && commandRejectsArgs(command)) setDismissedSlash(false);
+      if (command && commandRejectsArgs(command)) setDismissedSlash(null);
       return;
     }
     submittingRef.current = true;
@@ -2027,6 +2135,8 @@ export function ChatComposer({
       updateText(current => current === submittedText ? "" : current, { persist: false });
     }
     attachments.removeMany(submittedAttachments, { persist: false });
+    syncSlashSelection(null);
+    setDismissedSlash(null);
     let sent = false;
     try {
       sent = await onSend(outboundText, submittedAttachmentIds, submittedMentions, submittedAttachmentRecords, deliveryMode, submittedAt);
@@ -2249,7 +2359,7 @@ export function ChatComposer({
                     }
                   : undefined
               }
-              onChange={(nextSegments, nextSelection) => {
+              onChange={(nextSegments, nextSelection, meta) => {
                 if (slashChipActive && slashChipCommand) {
                   const prefix = '/' + slashChipRawName + ' ';
                   updateSegments([
@@ -2261,23 +2371,30 @@ export function ChatComposer({
                       ? { start: prefix.length + nextSelection.start, end: prefix.length + nextSelection.end }
                       : null,
                   );
-                  setDismissedSlash(false);
+                  setDismissedSlash(null);
                   setSlashIndex(0);
                   setHoveredSlash(null);
                   return;
                 }
+                const hasSlash = composerSegmentsHaveSlash(nextSegments);
+                if (slashComposingRef.current && hasSlash) setSlashComposing(true);
+                const resolvedSelection = hasSlash
+                  ? (nextSelection ?? null)
+                  : null;
                 updateSegments(nextSegments);
-                const firstNextText = nextSegments[0]?.type === 'text' ? nextSegments[0].text : '';
-                syncSlashSelection(hasLeadingSlash(firstNextText) ? (nextSelection ?? null) : null);
-                setDismissedSlash(false);
+                syncSlashSelection(resolvedSelection);
+                reconcileSlashAfterEdit(
+                  nextSegments,
+                  '',
+                  resolvedSelection,
+                  meta?.source === 'paste',
+                );
                 setSlashIndex(0);
                 setHoveredSlash(null);
               }}
               onSelectionChange={(nextSelection) => {
                 if (slashChipActive) return;
-                const firstSeg = segmentsRef.current[0];
-                const firstText = firstSeg?.type === 'text' ? firstSeg.text : '';
-                if (hasLeadingSlash(firstText)) {
+                if (composerSegmentsHaveSlash(segmentsRef.current)) {
                   syncSlashSelection(nextSelection);
                 } else if (slashSelection !== null) {
                   syncSlashSelection(null);
@@ -2308,12 +2425,34 @@ export function ChatComposer({
                 );
               }}
               onPasteFiles={(data) => Boolean(attachmentProjectId && receiveFiles(data))}
-              onCompositionStart={() => keys.current.compositionStart()}
-              onCompositionEnd={() => keys.current.compositionEnd()}
+              onCompositionStart={() => {
+                slashComposingRef.current = true;
+                if (slashState.matched || composerSegmentsHaveSlash(segmentsRef.current)) {
+                  setSlashComposing(true);
+                }
+                keys.current.compositionStart();
+              }}
+              onCompositionEnd={() => {
+                slashComposingRef.current = false;
+                setSlashComposing(false);
+                keys.current.compositionEnd();
+              }}
               onKeyUp={(event) => keys.current.keyUp(event)}
-              onBlur={() => { keys.current.reset(); setDismissedSlash(true); summon.close(); chipSummon.close(); }}
+              onBlur={() => {
+                slashComposingRef.current = false;
+                setSlashComposing(false);
+                keys.current.reset();
+                setDismissedSlash({ kind: 'all' });
+                summon.close();
+                chipSummon.close();
+              }}
               onKeyDown={(event, meta) => {
-                if (summon.handleKeyDown(event) || chipSummon.handleKeyDown(event)) return true;
+                if (summon.handleKeyDown(event) || chipSummon.handleKeyDown(event)) {
+                  if (event.key === 'Escape' && slashState.matched && slashState.triggerStart !== null) {
+                    setDismissedSlash({ kind: 'anchor', start: slashState.triggerStart });
+                  }
+                  return true;
+                }
                 const composing = event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229;
                 if (slashChipActive && !composing && event.key === 'Backspace' && meta.atStart) {
                   event.preventDefault();
@@ -2324,7 +2463,11 @@ export function ChatComposer({
                   if (event.key === 'Escape') {
                     event.preventDefault();
                     event.stopPropagation();
-                    setDismissedSlash(true);
+                    setDismissedSlash(
+                      slashState.triggerStart !== null
+                        ? { kind: 'anchor', start: slashState.triggerStart }
+                        : { kind: 'all' },
+                    );
                     return true;
                   }
                   if (event.key === 'Tab' && selected && !selected.disabled) {
@@ -2413,25 +2556,39 @@ export function ChatComposer({
                   }
                 }
                 const liveSel = typeof start === 'number' && typeof end === 'number' ? { start, end } : null;
+                const inputEvent = event.nativeEvent as InputEvent;
+                const isPaste =
+                  textareaPastedRef.current || inputEvent.inputType === 'insertFromPaste';
+                textareaPastedRef.current = false;
+                if (textareaPasteTimerRef.current !== null) {
+                  window.clearTimeout(textareaPasteTimerRef.current);
+                  textareaPasteTimerRef.current = null;
+                }
                 if (slashChipActive && slashChipCommand) {
                   const prefix = '/' + slashChipRawName + ' ';
                   updateText(prefix + value);
                   syncSlashSelection(
                     liveSel ? { start: prefix.length + liveSel.start, end: prefix.length + liveSel.end } : null,
                   );
+                  setDismissedSlash(null);
                 } else {
+                  const hasSlash = value.includes('/');
+                  if ((slashComposingRef.current || inputEvent.isComposing) && hasSlash) {
+                    setSlashComposing(true);
+                  }
+                  const resolvedSelection = hasSlash ? liveSel : null;
                   updateText(value);
-                  syncSlashSelection(hasLeadingSlash(value) ? liveSel : null);
+                  syncSlashSelection(resolvedSelection);
+                  reconcileSlashAfterEdit([], value, resolvedSelection, isPaste);
                 }
-                setDismissedSlash(false); setSlashIndex(0); setHoveredSlash(null);
-                const inputEvent = event.nativeEvent as InputEvent;
+                setSlashIndex(0); setHoveredSlash(null);
                 if (textareaComposeStartRef.current === null && !inputEvent.isComposing) {
                   textareaSummon?.handleChange(target, slashChipActive ? slashChipArgs : text, inputEvent.data);
                 }
               }}
               onSelect={(event) => {
                 if (slashChipActive) return;
-                if (hasLeadingSlash(event.currentTarget.value)) {
+                if (event.currentTarget.value.includes('/')) {
                   syncSlashSelection({
                     start: event.currentTarget.selectionStart,
                     end: event.currentTarget.selectionEnd,
@@ -2445,22 +2602,62 @@ export function ChatComposer({
                   event.preventDefault();
                   return;
                 }
+                textareaPastedRef.current = true;
+                if (textareaPasteTimerRef.current !== null) {
+                  window.clearTimeout(textareaPasteTimerRef.current);
+                }
+                textareaPasteTimerRef.current = window.setTimeout(() => {
+                  textareaPastedRef.current = false;
+                  textareaPasteTimerRef.current = null;
+                }, 0);
                 scheduleTextareaScrollToCaretEnd(event.currentTarget);
               }}
               onCompositionStart={(event) => {
                 textareaComposeStartRef.current = event.currentTarget.value;
+                slashComposingRef.current = true;
+                if (slashState.matched || event.currentTarget.value.includes('/')) {
+                  setSlashComposing(true);
+                }
                 keys.current.compositionStart();
               }}
               onCompositionEnd={(event) => {
                 keys.current.compositionEnd();
+                slashComposingRef.current = false;
+                setSlashComposing(false);
+                const target = event.currentTarget;
+                if (!slashChipActive) {
+                  syncSlashSelection(
+                    target.value.includes('/')
+                      ? { start: target.selectionStart, end: target.selectionEnd }
+                      : null,
+                  );
+                }
                 const before = textareaComposeStartRef.current;
                 textareaComposeStartRef.current = null;
-                if (before !== null) textareaSummon?.handleChange(event.currentTarget, before, event.data);
+                if (before !== null) textareaSummon?.handleChange(target, before, event.data);
               }}
               onKeyUp={(event) => keys.current.keyUp(event)}
-              onBlur={() => { textareaComposeStartRef.current = null; keys.current.reset(); setDismissedSlash(true); summon.close(); chipSummon.close(); }}
+              onBlur={() => {
+                textareaComposeStartRef.current = null;
+                textareaPastedRef.current = false;
+                slashComposingRef.current = false;
+                setSlashComposing(false);
+                keys.current.reset();
+                setDismissedSlash({ kind: 'all' });
+                summon.close();
+                chipSummon.close();
+              }}
               onKeyDown={(event) => {
-                if (summon.handleKeyDown(event) || chipSummon.handleKeyDown(event)) return;
+                const isPasteShortcut =
+                  ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v') ||
+                  (event.shiftKey && event.key === 'Insert');
+                if (!isPasteShortcut) textareaPastedRef.current = false;
+                if (summon.handleKeyDown(event) || chipSummon.handleKeyDown(event)) {
+                  if (event.key === 'Escape' && slashState.matched && slashState.triggerStart !== null) {
+                    setDismissedSlash({ kind: 'anchor', start: slashState.triggerStart });
+                  }
+                  return;
+                }
                 if (slashChipActive && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
                   const caretAtStart = event.currentTarget.selectionStart === 0 && event.currentTarget.selectionEnd === 0;
                   if (event.key === 'Backspace' && caretAtStart) {
@@ -2478,7 +2675,16 @@ export function ChatComposer({
                   }
                 }
                 if (slashOpen && !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229) {
-                  if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setDismissedSlash(true); return; }
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    setDismissedSlash(
+                      slashState.triggerStart !== null
+                        ? { kind: 'anchor', start: slashState.triggerStart }
+                        : { kind: 'all' },
+                    );
+                    return;
+                  }
                   if (event.key === 'Tab' && selected && !selected.disabled) {
                     event.preventDefault();
                     stageSlashCommand(selected);
