@@ -11,13 +11,13 @@ import {
 } from 'react';
 import { toApiError, type ApiError } from './lib-api.ts';
 import { useReducedMotion } from './lib-hooks.ts';
-import { errorHint, localizeBackendErrorMessage, type Tone } from './lib-labels.ts';
+import { describeErrorNote, type Tone } from './lib-labels.ts';
 import { toast, toasts, useStore } from './lib-store.ts';
 import { Glyph, Icon, type IconName } from './ui-icons.tsx';
 import { Pebble } from './ui-avatar.tsx';
 import type { PresenceState } from './lib-types.ts';
-import { errorPresentation } from './lib-failure-presentation.ts';
 export { Select, type SelectProps } from './ui-select.tsx';
+export { describeErrorNote };
 
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
   variant?: 'primary' | 'danger' | 'quiet' | 'plum';
@@ -161,16 +161,16 @@ export function ErrorNote({
   const [dismissedError, setDismissedError] = useState<ApiError | null>(null);
   if (!error || dismissedError === error) return null;
   const dismiss = onDismiss ?? (dismissible ? () => setDismissedError(error) : undefined);
-  const uncertain = error.uncertain;
-  const failure = errorPresentation(error, { uncertain, rejected: !uncertain });
+  const view = describeErrorNote(error, title);
   return (
     <Notice
-      tone={uncertain ? 'unknown' : 'bad'}
-      title={title ?? failure?.label ?? (uncertain ? t("结果未确认", "Outcome unconfirmed") : t("操作未完成", "Action incomplete"))}
+      tone={view.tone}
+      title={view.title}
       detail={
         <>
-          <span className="mono">{error.code}</span> · {localizeBackendErrorMessage(error.code, error.message)}
-          {uncertain && error.tracked ? t(" · 原请求编号已保留在「未确认的操作」中", " · Original request saved in Unconfirmed operations") : ''}
+          <span className="mono">{error.code}</span>
+          {view.detailMessage ? <> · {view.detailMessage}</> : null}
+          {view.trackedSuffix}
         </>
       }
       action={
@@ -186,9 +186,7 @@ export function ErrorNote({
         ) : undefined
       }
     >
-      {failure ? null : errorHint[error.code] ?? (uncertain
-        ? t("尚未确认本次操作的结果。", "The operation outcome has not been confirmed.")
-        : t("本次操作未完成，具体原因见下方。", "The operation did not complete; see the reason below."))}
+      {view.body}
     </Notice>
   );
 }

@@ -4,26 +4,39 @@ import { useFeature } from './lib-caps.ts';
 import { t, useLocale } from './lib-i18n.ts';
 import {
   MAX_EXTRA_ROOTS,
+  applyCloneStatusUpdate,
   cancelProjectClone,
+  clonePhaseLabel,
   cloneProjectAsNew,
   cloneProjectRoot,
+  createInitialCloneProgress,
   deriveDirectoryNameFromGitUrl,
   folderName,
+  formatCloneBytes,
+  formatCloneCount,
+  formatCloneElapsed,
+  formatCloneRate,
+  getProjectCloneStatus,
   hasInlineUrlCredentials,
+  isWindowsPath,
   joinPreviewPath,
   normalizePathKey,
   readRememberedCloneParentDir,
   registerProject,
+  resolveAddProjectModeSync,
+  startCloneStatusPolling,
   validateDirectoryNameInput,
   validateGitUrlInput,
   writeRememberedCloneParentDir,
+  type CloneProgressState,
+  type CloneStatusPollerHandle,
 } from './lib-project-roots.ts';
 import { toast } from './lib-store.ts';
 import type { Project } from './lib-types.ts';
 import { ContextMenu } from './ui-context-menu.tsx';
 import { Segmented, isAbsolutePath } from './ui-forms.tsx';
 import { Icon } from './ui-icons.tsx';
-import { Button, Dialog, ErrorNote, Field, Notice, useAction } from './ui-kit.tsx';
+import { Button, Dialog, ErrorNote, Field, useAction } from './ui-kit.tsx';
 import './styles-projects.css';
 
 export type AddProjectMode = 'browse' | 'clone';
@@ -147,6 +160,8 @@ function PickerStatusHint({
   return null;
 }
 
+const CLONE_QUIET_THRESHOLD_MS = 15_000;
+
 function useCloneRunner(
   action: ReturnType<typeof useAction>,
   onClose: () => void,
@@ -155,12 +170,25 @@ function useCloneRunner(
   const cancelSentForRef = useRef<string | null>(null);
   const closeAfterCancelRef = useRef(false);
   const mountedRef = useRef(true);
+  const pollerRef = useRef<CloneStatusPollerHandle | null>(null);
+  const preCancelProgressRef = useRef<CloneProgressState | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [progress, setProgress] = useState<CloneProgressState | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [closeConfirm, setCloseConfirm] = useState(false);
+
+  const stopPoller = () => {
+    if (pollerRef.current) {
+      pollerRef.current.stop();
+      pollerRef.current = null;
+    }
+  };
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      stopPoller();
       const pendingId = activeCloneIdRef.current;
       if (pendingId && cancelSentForRef.current !== pendingId) {
         cancelSentForRef.current = pendingId;
@@ -169,17 +197,40 @@ function useCloneRunner(
     };
   }, []);
 
+  const progressActive = progress !== null;
+  useEffect(() => {
+    if (!progressActive) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [progressActive]);
+
   const requestCancel = async (closeAfter: boolean) => {
     const cloneId = activeCloneIdRef.current;
     if (!cloneId) {
       if (closeAfter) onClose();
       return;
     }
+    setCloseConfirm(false);
     if (closeAfter) closeAfterCancelRef.current = true;
     // Synchronous guard prevents duplicate clone_cancel calls on rapid double-click, Esc + X, or unmount races.
     if (cancelSentForRef.current === cloneId) return;
     cancelSentForRef.current = cloneId;
     setCancelling(true);
+    setProgress((prev) => {
+      if (!prev || prev.cloneId !== cloneId) return prev;
+      if (prev.status !== 'cancelling') preCancelProgressRef.current = prev;
+      return {
+        ...prev,
+        status: 'cancelling',
+        phase: 'cancelling',
+        percent: null,
+        indeterminate: true,
+        current: null,
+        total: null,
+        receivedBytes: null,
+        bytesPerSecond: null,
+      };
+    });
     try {
       await cancelProjectClone(cloneId);
     } catch {
@@ -188,9 +239,38 @@ function useCloneRunner(
       }
       if (mountedRef.current) {
         setCancelling(false);
+        const restored = preCancelProgressRef.current;
+        preCancelProgressRef.current = null;
+        setProgress((prev) => {
+          if (!prev || prev.cloneId !== cloneId) return prev;
+          if (restored && restored.cloneId === cloneId) return restored;
+          return {
+            ...prev,
+            status: prev.seq > 0 ? 'running' : 'starting',
+            phase: prev.phase === 'cancelling' ? null : prev.phase,
+          };
+        });
         toast(t('取消请求未能送达，请重试', 'Could not send cancel request; try again'), 'bad');
       }
     }
+  };
+
+  const requestDialogClose = () => {
+    if (activeCloneIdRef.current) {
+      if (cancelling) {
+        closeAfterCancelRef.current = true;
+        return;
+      }
+      setCloseConfirm(true);
+      return;
+    }
+    if (!action.busy) onClose();
+  };
+
+  const keepCloning = () => setCloseConfirm(false);
+
+  const abortAndClose = () => {
+    void requestCancel(true);
   };
 
   const runClone = async <T,>(
@@ -201,10 +281,34 @@ function useCloneRunner(
     // Synchronous guard prevents concurrent clone requests before React commits action.busy.
     if (activeCloneIdRef.current || action.busy) return;
     const cloneId = newId('clone');
+    const startedAt = Date.now();
     activeCloneIdRef.current = cloneId;
     cancelSentForRef.current = null;
     closeAfterCancelRef.current = false;
+    preCancelProgressRef.current = null;
     setCancelling(false);
+    setCloseConfirm(false);
+    setNowMs(startedAt);
+    setProgress(createInitialCloneProgress(cloneId, startedAt));
+    stopPoller();
+    pollerRef.current = startCloneStatusPolling({
+      cloneId,
+      poll: (id, signal) => getProjectCloneStatus(id, signal),
+      intervalMs: 400,
+      initialDelayMs: 200,
+      onSnapshot: (snapshot) => {
+        if (!mountedRef.current || activeCloneIdRef.current !== cloneId) return;
+        const tickNow = Date.now();
+        setNowMs(tickNow);
+        setProgress((prev) => (prev ? applyCloneStatusUpdate(prev, snapshot, tickNow) : prev));
+      },
+      onUnsupported: () => {
+        if (!mountedRef.current || activeCloneIdRef.current !== cloneId) return;
+        setProgress((prev) =>
+          prev && prev.cloneId === cloneId ? { ...prev, pollingUnsupported: true } : prev,
+        );
+      },
+    });
     let cancelled = false;
     let output: T | undefined;
     try {
@@ -222,11 +326,16 @@ function useCloneRunner(
         }
       });
     } finally {
+      stopPoller();
       if (activeCloneIdRef.current === cloneId) {
         activeCloneIdRef.current = null;
         cancelSentForRef.current = null;
       }
-      if (mountedRef.current) setCancelling(false);
+      if (mountedRef.current) {
+        setCancelling(false);
+        setCloseConfirm(false);
+        setProgress(null);
+      }
     }
     if (!mountedRef.current) return;
     if (cancelled) {
@@ -240,7 +349,120 @@ function useCloneRunner(
     }
   };
 
-  return { cancelling, requestCancel, runClone };
+  return {
+    cancelling,
+    progress,
+    nowMs,
+    closeConfirm,
+    requestCancel,
+    requestDialogClose,
+    keepCloning,
+    abortAndClose,
+    runClone,
+  };
+}
+
+function CloneProgressCard({
+  progress,
+  nowMs,
+  closeConfirm,
+  onKeepCloning,
+  onAbortAndClose,
+}: {
+  progress: CloneProgressState;
+  nowMs: number;
+  closeConfirm: boolean;
+  onKeepCloning: () => void;
+  onAbortAndClose: () => void;
+}) {
+  useLocale();
+  const isCancelling = progress.status === 'cancelling';
+  const phaseTitle = clonePhaseLabel(isCancelling ? 'cancelling' : progress.phase);
+  const determinate = !isCancelling && !progress.indeterminate && progress.percent !== null;
+  const percentText = isCancelling
+    ? t('取消中', 'Cancelling')
+    : determinate
+      ? `${progress.percent}%`
+      : t('进行中', 'In progress');
+  const countText = formatCloneCount(progress.current, progress.total);
+  const bytesText = formatCloneBytes(progress.receivedBytes);
+  const rateText = formatCloneRate(progress.bytesPerSecond);
+  const detailParts = [countText, bytesText, rateText].filter((item): item is string => Boolean(item));
+  const elapsedText = formatCloneElapsed(Math.max(0, nowMs - progress.startedAtMs));
+  const quiet = !isCancelling && nowMs - progress.lastProgressAtMs >= CLONE_QUIET_THRESHOLD_MS;
+
+  return (
+    <section
+      className="project-clone-progress"
+      data-status={progress.status}
+      aria-label={t('仓库克隆进度', 'Repository clone progress')}
+      aria-live="polite"
+    >
+      <div className="project-clone-progress-head">
+        <span className="project-clone-progress-title">
+          <Icon name="globe" size={15} className="project-clone-progress-icon" />
+          <strong>{phaseTitle}</strong>
+        </span>
+        <span className="project-clone-progress-pct">{percentText}</span>
+      </div>
+
+      <div
+        className="project-clone-progress-track"
+        role="progressbar"
+        aria-label={phaseTitle}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={determinate ? progress.percent! : undefined}
+        aria-valuetext={determinate ? `${progress.percent}%` : percentText}
+        data-indeterminate={determinate ? undefined : '1'}
+        data-cancelling={isCancelling ? '1' : undefined}
+      >
+        <span
+          className="project-clone-progress-fill"
+          style={determinate ? { width: `${progress.percent}%` } : undefined}
+        />
+      </div>
+
+      <div className="project-clone-progress-meta">
+        <span className="project-clone-progress-detail">
+          {detailParts.length > 0
+            ? detailParts.join(' · ')
+            : isCancelling
+              ? t('正在终止 git 进程…', 'Stopping git process…')
+              : progress.phase === 'publishing'
+                ? t('下载已完成，正在写入目录并注册…', 'Download finished; finalizing project…')
+                : progress.phase === 'preparing'
+                  ? t('正在校验目标路径与磁盘状态…', 'Checking target path and disk…')
+                  : t('等待传输统计…', 'Waiting for transfer stats…')}
+        </span>
+        <span className="project-clone-progress-elapsed">
+          {t('已用时 {0}', 'Elapsed {0}', { 0: elapsedText })}
+        </span>
+      </div>
+
+      {closeConfirm && !isCancelling ? (
+        <div className="project-clone-progress-confirm" role="alert">
+          <span>{t('克隆仍在进行，确认中止并关闭窗口？', 'Clone is still running. Abort and close?')}</span>
+          <div className="project-clone-progress-confirm-actions">
+            <Button small variant="quiet" onClick={onKeepCloning}>
+              {t('继续克隆', 'Keep cloning')}
+            </Button>
+            <Button small variant="danger" onClick={onAbortAndClose}>
+              {t('中止并关闭', 'Abort & close')}
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <p className="project-clone-progress-foot" data-quiet={quiet ? '1' : undefined} role={quiet ? 'status' : undefined}>
+          {isCancelling
+            ? t('正在清理新建的临时目录，请稍候…', 'Cleaning up the temporary folder…')
+            : quiet
+              ? t('仍在等待远程仓库响应…', 'Still waiting for remote repository response…')
+              : t('大型仓库可能需要几分钟，点击「取消」可中止并清理新建目录。', 'Larger repositories may take a few minutes. Click Cancel to abort and clean up.')}
+        </p>
+      )}
+    </section>
+  );
 }
 
 function CloneFields({
@@ -259,7 +481,11 @@ function CloneFields({
   pickerFlag,
   pickerLoading,
   pickerError,
-  cloning,
+  progress,
+  nowMs,
+  closeConfirm,
+  onKeepCloning,
+  onAbortAndClose,
   autoFocusUrl,
 }: {
   url: string;
@@ -277,14 +503,20 @@ function CloneFields({
   pickerFlag: boolean | null;
   pickerLoading: boolean;
   pickerError: unknown;
-  cloning: boolean;
+  progress: CloneProgressState | null;
+  nowMs: number;
+  closeConfirm: boolean;
+  onKeepCloning: () => void;
+  onAbortAndClose: () => void;
   autoFocusUrl?: boolean;
 }) {
   useLocale();
   const parentInputId = useId();
   const urlState = validateGitUrlInput(url);
   const parentAbsolute = isAbsolutePath(parentDir.trim());
-  const dirState = validateDirectoryNameInput(directoryName);
+  const dirState = validateDirectoryNameInput(directoryName, {
+    windows: parentDir.trim() ? isWindowsPath(parentDir) : undefined,
+  });
   const derivedDir = deriveDirectoryNameFromGitUrl(url);
   const effectiveDir = directoryName.trim() || derivedDir;
   const previewPath = parentAbsolute && effectiveDir ? joinPreviewPath(parentDir, effectiveDir) : '';
@@ -363,7 +595,10 @@ function CloneFields({
         label={t('目录名（可选）', 'Directory name (optional)')}
         error={
           dirState === 'invalid'
-            ? t('目录名不能包含路径分隔符，也不能为 . 或 ..', 'Directory name cannot contain path separators or be . or ..')
+            ? t(
+                '目录名不能包含路径分隔符、冒号或控制字符，不能为 . 或 ..，且 Windows 下不能以 . 或空格结尾',
+                'Directory name cannot contain path separators, colons, or control characters, cannot be . or .., and cannot end with a dot or space on Windows',
+              )
             : undefined
         }
       >
@@ -390,17 +625,14 @@ function CloneFields({
         </Field>
       ) : null}
 
-      {cloning ? (
-        <Notice
-          tone="active"
-          icon="globe"
-          title={t('正在从远程仓库克隆…', 'Cloning repository…')}
-        >
-          {t(
-            '大型仓库可能需要几分钟，请耐心等待。点击「取消」可中止克隆并清理新建目录。',
-            'Larger repositories may take a few minutes. Click Cancel to abort and clean up the new folder.',
-          )}
-        </Notice>
+      {progress ? (
+        <CloneProgressCard
+          progress={progress}
+          nowMs={nowMs}
+          closeConfirm={closeConfirm}
+          onKeepCloning={onKeepCloning}
+          onAbortAndClose={onAbortAndClose}
+        />
       ) : null}
     </div>
   );
@@ -422,14 +654,31 @@ export function CloneProjectDialog({
   const [url, setUrl] = useState('');
   const [parentDir, setParentDir] = useState(() => readRememberedCloneParentDir());
   const [directoryName, setDirectoryName] = useState('');
-  const { cancelling, requestCancel, runClone } = useCloneRunner(action, onClose);
+  const {
+    cancelling,
+    progress,
+    nowMs,
+    closeConfirm,
+    requestCancel,
+    requestDialogClose,
+    keepCloning,
+    abortAndClose,
+    runClone,
+  } = useCloneRunner(action, onClose);
+
+  const clearRejectedError = () => {
+    if (action.error && !action.error.uncertain) action.clear();
+  };
 
   const cloning = action.busy === 'clone';
   const busy = !!action.busy;
   const locked = busy || !!action.error?.uncertain;
   const urlOk = validateGitUrlInput(url) === 'ok';
   const parentOk = isAbsolutePath(parentDir.trim());
-  const dirOk = validateDirectoryNameInput(directoryName) !== 'invalid';
+  const dirOk =
+    validateDirectoryNameInput(directoryName, {
+      windows: parentDir.trim() ? isWindowsPath(parentDir) : undefined,
+    }) !== 'invalid';
   const canSubmit = urlOk && parentOk && dirOk;
 
   const submitDisabledReason = !url.trim()
@@ -474,11 +723,7 @@ export function CloneProjectDialog({
   };
 
   const handleClose = () => {
-    if (cloning) {
-      void requestCancel(true);
-      return;
-    }
-    if (!busy) onClose();
+    requestDialogClose();
   };
 
   return (
@@ -519,11 +764,20 @@ export function CloneProjectDialog({
     >
       <CloneFields
         url={url}
-        setUrl={setUrl}
+        setUrl={(value) => {
+          clearRejectedError();
+          setUrl(value);
+        }}
         parentDir={parentDir}
-        setParentDir={setParentDir}
+        setParentDir={(value) => {
+          clearRejectedError();
+          setParentDir(value);
+        }}
         directoryName={directoryName}
-        setDirectoryName={setDirectoryName}
+        setDirectoryName={(value) => {
+          clearRejectedError();
+          setDirectoryName(value);
+        }}
         showProjectName={false}
         disabled={locked}
         browsingParent={action.busy === 'browse-parent'}
@@ -531,7 +785,11 @@ export function CloneProjectDialog({
         pickerFlag={picker.flag}
         pickerLoading={picker.loading}
         pickerError={picker.error}
-        cloning={cloning}
+        progress={progress}
+        nowMs={nowMs}
+        closeConfirm={closeConfirm}
+        onKeepCloning={keepCloning}
+        onAbortAndClose={abortAndClose}
         autoFocusUrl
       />
       <ErrorNote error={action.error} onDismiss={action.clear} />
@@ -568,11 +826,30 @@ export function OpenProjectDialog({
   const [parentDir, setParentDir] = useState(() => readRememberedCloneParentDir());
   const [directoryName, setDirectoryName] = useState('');
   const [cloneProjectName, setCloneProjectName] = useState('');
-  const { cancelling, requestCancel, runClone } = useCloneRunner(action, onClose);
+  const {
+    cancelling,
+    progress,
+    nowMs,
+    closeConfirm,
+    requestCancel,
+    requestDialogClose,
+    keepCloning,
+    abortAndClose,
+    runClone,
+  } = useCloneRunner(action, onClose);
 
+  const prevInitialModeRef = useRef<AddProjectMode>(initialMode);
   useEffect(() => {
-    if (!action.busy) setMode(initialMode);
+    const next = resolveAddProjectModeSync(prevInitialModeRef.current, initialMode, !!action.busy);
+    if (next) {
+      prevInitialModeRef.current = next;
+      setMode(next);
+    }
   }, [initialMode, action.busy]);
+
+  const clearRejectedError = () => {
+    if (action.error && !action.error.uncertain) action.clear();
+  };
 
   const cloning = action.busy === 'clone';
   const busy = !!action.busy;
@@ -645,7 +922,10 @@ export function OpenProjectDialog({
   // Clone validation
   const cloneUrlOk = validateGitUrlInput(cloneUrl) === 'ok';
   const parentOk = isAbsolutePath(parentDir.trim());
-  const dirOk = validateDirectoryNameInput(directoryName) !== 'invalid';
+  const dirOk =
+    validateDirectoryNameInput(directoryName, {
+      windows: parentDir.trim() ? isWindowsPath(parentDir) : undefined,
+    }) !== 'invalid';
   const canSubmitClone = cloneUrlOk && parentOk && dirOk;
 
   const submitBrowse = async () => {
@@ -721,11 +1001,7 @@ export function OpenProjectDialog({
   };
 
   const handleClose = () => {
-    if (cloning) {
-      void requestCancel(true);
-      return;
-    }
-    if (!busy) onClose();
+    requestDialogClose();
   };
 
   const browseSubmitDisabledReason = !trimmedRoot
@@ -995,13 +1271,25 @@ export function OpenProjectDialog({
       ) : (
         <CloneFields
           url={cloneUrl}
-          setUrl={setCloneUrl}
+          setUrl={(value) => {
+            clearRejectedError();
+            setCloneUrl(value);
+          }}
           parentDir={parentDir}
-          setParentDir={setParentDir}
+          setParentDir={(value) => {
+            clearRejectedError();
+            setParentDir(value);
+          }}
           directoryName={directoryName}
-          setDirectoryName={setDirectoryName}
+          setDirectoryName={(value) => {
+            clearRejectedError();
+            setDirectoryName(value);
+          }}
           projectName={cloneProjectName}
-          setProjectName={setCloneProjectName}
+          setProjectName={(value) => {
+            clearRejectedError();
+            setCloneProjectName(value);
+          }}
           showProjectName
           disabled={locked}
           browsingParent={action.busy === 'browse-parent'}
@@ -1009,7 +1297,11 @@ export function OpenProjectDialog({
           pickerFlag={picker.flag}
           pickerLoading={picker.loading}
           pickerError={picker.error}
-          cloning={cloning}
+          progress={progress}
+          nowMs={nowMs}
+          closeConfirm={closeConfirm}
+          onKeepCloning={keepCloning}
+          onAbortAndClose={abortAndClose}
           autoFocusUrl
         />
       )}

@@ -1,4 +1,5 @@
 import { localizeZh, t, liveMessages, subscribeLocale } from './lib-i18n.ts';
+import { errorPresentation } from './lib-failure-presentation.ts';
 import type { PresenceState } from './lib-types.ts';
 
 /**
@@ -241,12 +242,77 @@ export const errorHint: Record<string, string> = liveMessages(() => ({
   LEASE_FENCED: t("工作区写租约已被更新的会话接管，本次写入未生效。", "The workspace write lease was superseded by a newer session; this write did not apply."),
   BOOTSTRAP_FAILED: t("工作树初始化命令执行失败，请检查项目的工作区初始化脚本。", "Worktree bootstrap command failed. Check your project's bootstrap command profile."),
   GIT_NOT_FOUND: t("这台电脑上未找到 git 命令，请先安装 Git 并确保在 PATH 中。", "Git was not found on this computer. Install Git and make sure it is in PATH."),
+  CLONE_PARENT_NOT_FOUND: t("父文件夹不存在或所在磁盘不可用，请先创建该目录或重新选择父文件夹。", "The parent folder does not exist or its drive is unavailable. Create the folder or choose another parent folder."),
+  CLONE_PARENT_NOT_DIRECTORY: t("所选父路径不是文件夹，请选择一个有效的父文件夹。", "The selected parent path is not a folder. Choose a valid parent folder."),
+  CLONE_ACCESS_DENIED: t("没有读写目标目录的权限，请检查文件夹权限或更换克隆位置。", "Permission denied for the target folder. Check folder permissions or choose another location."),
+  CLONE_NO_SPACE: t("目标磁盘空间不足，请清理空间或更换磁盘后重试。", "Not enough free disk space at the destination. Free up space or choose another drive and retry."),
+  CLONE_DESTINATION_BUSY: t("目标文件夹暂时被其他程序占用（如杀毒软件或文件索引），请稍后重试或关闭占用程序。", "The destination folder is temporarily in use by another process (such as antivirus or file indexing). Wait a moment or close the locking app and retry."),
+  CLONE_IO_FAILED: t("克隆过程中发生文件系统读写错误，请检查目标磁盘状态后重试。", "A filesystem I/O error occurred while cloning. Check the destination drive and retry."),
   CLONE_FAILED: t("克隆远程仓库失败，请检查仓库地址、网络连接和访问权限。", "Cloning the remote repository failed. Check the URL, network connection, and access permissions."),
   CLONE_TIMEOUT: t("克隆超时已自动中止，请检查网络或仓库体积后重试。", "Repository clone timed out and was aborted. Check your network or repository size and retry."),
   DIRECTORY_NOT_EMPTY: t("目标文件夹已存在且不为空，请更换父文件夹或自定义一个空的目录名。", "The target directory already exists and is not empty. Choose another parent folder or directory name."),
   CANCELLED: t("操作已取消。", "The operation was cancelled."),
   ABORTED: t("请求已中止。", "Request aborted."),
 }));
+
+export const DEFAULT_INTERNAL_ERROR_MESSAGE =
+  'Operation failed. Inspect the local host state; do not blindly retry mutations.';
+
+export function isDefaultInternalErrorMessage(message: string | null | undefined): boolean {
+  return (message ?? '').trim() === DEFAULT_INTERNAL_ERROR_MESSAGE;
+}
+
+export function internalErrorHint(uncertain: boolean): string {
+  return uncertain
+    ? errorHint.INTERNAL_ERROR
+    : t(
+        "操作未执行，后端遇到未预期错误。可核对输入参数或本机状态后重试。",
+        "The operation did not run due to an unexpected backend error. Check your inputs or local host state and retry.",
+      );
+}
+
+export interface ErrorNoteDescription {
+  tone: Tone;
+  title: string;
+  body: string | null;
+  detailMessage: string | null;
+  trackedSuffix: string;
+}
+
+export function describeErrorNote(
+  error: { code: string; message: string; uncertain: boolean; tracked?: boolean },
+  title?: string,
+): ErrorNoteDescription {
+  const uncertain = error.uncertain;
+  const failure = errorPresentation(error, { uncertain, rejected: !uncertain });
+  const isDefaultInternal =
+    error.code === 'INTERNAL_ERROR' && isDefaultInternalErrorMessage(error.message);
+  const resolvedTitle =
+    title ??
+    failure?.label ??
+    (uncertain ? t("结果未确认", "Outcome unconfirmed") : t("操作未完成", "Action incomplete"));
+  const body = failure
+    ? null
+    : error.code === 'INTERNAL_ERROR'
+      ? internalErrorHint(uncertain)
+      : (errorHint[error.code] ??
+        (uncertain
+          ? t("尚未确认本次操作的结果。", "The operation outcome has not been confirmed.")
+          : t("本次操作未完成，具体原因见下方。", "The operation did not complete; see the reason below.")));
+  const detailMessage = isDefaultInternal
+    ? null
+    : localizeBackendErrorMessage(error.code, error.message);
+  return {
+    tone: uncertain ? 'unknown' : 'bad',
+    title: resolvedTitle,
+    body,
+    detailMessage,
+    trackedSuffix:
+      uncertain && error.tracked
+        ? t(" · 原请求编号已保留在「未确认的操作」中", " · Original request saved in Unconfirmed operations")
+        : '',
+  };
+}
 
 /** Translate common backend Git/worktree English messages for Chinese locale while preserving specifics. */
 export function localizeBackendErrorMessage(code: string, message: string): string {
@@ -318,6 +384,69 @@ export function localizeBackendErrorMessage(code: string, message: string): stri
   }
   if (code === "VERSION_CONFLICT" && /already registered as a project/i.test(message)) {
     return t("这个文件夹已经作为项目打开了。", message);
+  }
+  if (code === "GIT_NOT_FOUND" || /Install Git on this machine/i.test(message)) {
+    return t("未找到可用的 git 命令，请先安装 Git 并确保其位于 PATH 中。", message);
+  }
+  if (code === "CLONE_PARENT_NOT_FOUND") {
+    return t("未找到指定的父文件夹（路径不存在或磁盘未就绪）。", message);
+  }
+  if (code === "CLONE_PARENT_NOT_DIRECTORY") {
+    return t("指定的父路径不是文件夹。", message);
+  }
+  if (code === "CLONE_ACCESS_DENIED") {
+    return t("目标位置拒绝访问，无法创建或写入克隆目录。", message);
+  }
+  if (code === "CLONE_NO_SPACE") {
+    return t("目标磁盘剩余空间不足，无法完成克隆。", message);
+  }
+  if (code === "CLONE_DESTINATION_BUSY") {
+    return t("目标或临时目录正被本机其他进程占用，无法完成目录切换。", message);
+  }
+  if (code === "CLONE_IO_FAILED") {
+    const stageMatch = /(?:stage[:\s]+|during\s+)([a-z0-9_-]+)/i.exec(message);
+    return stageMatch
+      ? t("目标目录文件系统读写失败（阶段：{stage}）。", message, { stage: stageMatch[1] })
+      : t("目标目录文件系统读写失败。", message);
+  }
+  if (code === "CLONE_FAILED") {
+    const exitMatch = /Git clone exited with (\d+)/i.exec(message);
+    if (exitMatch) {
+      return t("git clone 异常退出（退出码 {code}），请检查仓库地址、网络及本机 Git 凭据。", message, { code: exitMatch[1] });
+    }
+    if (/Unable to start Git/i.test(message)) {
+      return t("无法启动 git 进程，请检查本机 Git 安装。", message);
+    }
+  }
+  if (code === "CLONE_TIMEOUT" || /Git clone exceeded/i.test(message)) {
+    return t("克隆超过 30 分钟已超时中止，请检查目标路径和网络后再试。", message);
+  }
+  if (code === "DIRECTORY_NOT_EMPTY" || /Choose a new or empty destination folder/i.test(message)) {
+    return t("目标目录已存在且包含文件，请选择空目录或更换目录名。", message);
+  }
+  if (code === "CANCELLED" && /Git clone was cancelled/i.test(message)) {
+    return t("已取消 Git 克隆。", message);
+  }
+  if (code === "INVALID_ARGUMENT" && /Use an HTTP, HTTPS, SSH or git@host:path repository URL/i.test(message)) {
+    return t("请使用 http://、https://、ssh:// 或 git@host:path 格式的仓库地址。", message);
+  }
+  if (code === "INVALID_ARGUMENT" && /Choose one folder name inside the selected parent directory/i.test(message)) {
+    return t("目录名必须是父文件夹内的单个有效文件夹名。", message);
+  }
+  if (code === "INVALID_ARGUMENT" && /Remove an extra folder before cloning another/i.test(message)) {
+    return t("附加文件夹数量已达上限，请先移除一个再克隆。", message);
+  }
+  if (code === "BUSY" && /This clone is already in progress/i.test(message)) {
+    return t("该克隆任务正在进行中。", message);
+  }
+  if (code === "BUSY" && /Another clone is writing to this folder/i.test(message)) {
+    return t("另一个克隆任务正在写入同一目标文件夹。", message);
+  }
+  if (code === "INVALID_CONFIG" && /Choose a destination separate from the project folders and state/i.test(message)) {
+    return t("目标目录不能与项目现有文件夹或状态目录重叠。", message);
+  }
+  if (code === "INTERNAL_ERROR" && isDefaultInternalErrorMessage(message)) {
+    return t("后端返回未预期内部错误。", message);
   }
   return localizeZh(message);
 }

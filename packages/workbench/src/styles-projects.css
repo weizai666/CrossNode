@@ -219,6 +219,167 @@
   overflow-wrap: anywhere;
 }
 
+/* ---------- clone progress card ---------- */
+.project-clone-progress {
+  display: grid;
+  gap: 8px;
+  padding: 13px 14px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--paper-2);
+  min-width: 0;
+}
+.project-clone-progress[data-status='cancelling'] {
+  border-color: color-mix(in srgb, var(--saffron) 38%, var(--line));
+}
+.project-clone-progress-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+  min-height: 20px;
+}
+.project-clone-progress-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ink);
+}
+.project-clone-progress-title strong {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-clone-progress-icon {
+  flex: none;
+  color: var(--persimmon-ink);
+}
+.project-clone-progress[data-status='cancelling'] .project-clone-progress-icon {
+  color: var(--saffron-ink);
+}
+.project-clone-progress-pct {
+  flex: none;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--persimmon-ink);
+  white-space: nowrap;
+}
+.project-clone-progress[data-status='cancelling'] .project-clone-progress-pct {
+  color: var(--saffron-ink);
+}
+.project-clone-progress-track {
+  position: relative;
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--paper-3);
+  overflow: hidden;
+}
+.project-clone-progress-fill {
+  display: block;
+  height: 100%;
+  width: 0%;
+  border-radius: inherit;
+  background: var(--persimmon);
+  transition: width 220ms var(--ease, ease);
+}
+.project-clone-progress-track[data-indeterminate='1'] .project-clone-progress-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 38%;
+  background: linear-gradient(
+    90deg,
+    transparent,
+    var(--persimmon),
+    color-mix(in srgb, var(--saffron) 55%, var(--persimmon)),
+    transparent
+  );
+  transform: translate3d(-110%, 0, 0);
+  transition: none;
+  animation: project-clone-progress-slide 1.5s ease-in-out infinite;
+}
+.project-clone-progress-track[data-cancelling='1'] .project-clone-progress-fill {
+  background: linear-gradient(90deg, transparent, var(--saffron), transparent);
+}
+@keyframes project-clone-progress-slide {
+  0% {
+    transform: translate3d(-110%, 0, 0);
+  }
+  100% {
+    transform: translate3d(280%, 0, 0);
+  }
+}
+.project-clone-progress-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+}
+.project-clone-progress-detail {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.project-clone-progress-elapsed {
+  flex: none;
+  color: var(--ink-3);
+  white-space: nowrap;
+}
+.project-clone-progress-foot {
+  margin: 0;
+  min-height: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-3);
+}
+.project-clone-progress-foot[data-quiet='1'] {
+  color: var(--saffron-ink);
+}
+.project-clone-progress-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid color-mix(in srgb, var(--saffron) 42%, var(--line));
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--saffron-tint) 45%, var(--paper));
+  font-size: 12px;
+  color: var(--ink);
+}
+.project-clone-progress-confirm-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .project-clone-progress-fill {
+    transition: none;
+  }
+  .project-clone-progress-track[data-indeterminate='1'] .project-clone-progress-fill {
+    animation: none;
+    position: static;
+    width: 100%;
+    transform: none;
+    opacity: 0.45;
+    background: var(--persimmon);
+  }
+  .project-clone-progress-track[data-cancelling='1'] .project-clone-progress-fill {
+    background: var(--saffron);
+  }
+}
+
 /* ---------- repositories & folders dialog ---------- */
 .dlg.project-roots-dialog {
   width: min(740px, calc(100vw - 32px));
