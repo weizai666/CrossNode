@@ -11,13 +11,16 @@ import {
   buildImportedMcpDefinition,
   discoverLocalMcps,
   discoverLocalSkills,
+  discoverSlashSkills,
   normalizeMcpImportTransport,
   parseMcpJsonSnippet,
   readLocalSkillDefinition,
 } from '../../extensions/src/local-import.ts';
 import type {
+  DiscoverSlashSkillsResult,
   DiscoveredLocalMcp,
   DiscoveredLocalSkill,
+  SlashSkillLocalSource,
 } from '../../extensions/src/local-import.ts';
 import type {
   ExtensionProvider,
@@ -450,6 +453,12 @@ export class ManagedExtensions {
       !input.kind || input.kind === 'mcp' ? discoverLocalMcps(opts) : Promise.resolve([]),
     ]);
     return { skills, mcps };
+  }
+  async discoverSlashSkills(
+    input: { project_id?: string; sources?: SlashSkillLocalSource[] },
+    projectRoot?: string,
+  ): Promise<DiscoverSlashSkillsResult> {
+    return discoverSlashSkills({ projectRoot, sources: input.sources });
   }
   async parseMcpJson(raw: string, projectRoot?: string): Promise<{ items: DiscoveredLocalMcp[] }> {
     const { existingIds, archivedIds } = this.existingIdSets();

@@ -394,6 +394,18 @@ export const extensionDiscoverLocalSchema = z
   })
   .strict();
 
+export const slashSkillLocalSourceSchema = z.enum(['agents', 'codex', 'claude', 'dsh', 'gemini']);
+export const extensionSlashSkillsSchema = z
+  .object({
+    project_id: id.optional(),
+    sources: z
+      .array(slashSkillLocalSourceSchema)
+      .max(5)
+      .refine((values) => new Set(values).size === values.length, 'Sources must be unique.')
+      .optional(),
+  })
+  .strict();
+
 const mcpImportTransportSchema = z.discriminatedUnion('type', [
   z
     .object({
@@ -532,6 +544,7 @@ export const extensionProcedures = {
   'extensions.history': historySchema,
   'extensions.preview': extensionResolveSchema,
   'extensions.discover_local': extensionDiscoverLocalSchema,
+  'extensions.slash_skills': extensionSlashSkillsSchema,
   'extensions.import_local': extensionImportLocalSchema,
   'extensions.set_providers': extensionSetProvidersSchema,
   'extensions.probe_draft': extensionProbeDraftSchema,

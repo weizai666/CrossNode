@@ -1,4 +1,5 @@
 import { WordWrapSettings } from './ui-word-wrap.tsx';
+import { SlashSkillScopeSettings } from './ui-slash-skill-scope.tsx';
 import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { mutate, read, type Data } from './lib-api.ts';
 import { reloadCapabilities, useCapabilities } from './lib-caps.ts';
@@ -638,6 +639,8 @@ function Preferences() {
       </div>
 
       <WordWrapSettings />
+
+      <SlashSkillScopeSettings />
 
         <section className="settings-card" aria-labelledby="settings-typography">
         <div className="settings-card-head settings-card-head-border">

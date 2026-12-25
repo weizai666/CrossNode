@@ -470,6 +470,7 @@ type KnownResults = {
   'extensions.probe_all': Awaited<ReturnType<ManagedExtensions['probeAll']>>;
   'extensions.probe_cache': ReturnType<ManagedExtensions['probeCache']>;
   'extensions.discover_local': Awaited<ReturnType<ManagedExtensions['discoverLocal']>>;
+  'extensions.slash_skills': Awaited<ReturnType<ManagedExtensions['discoverSlashSkills']>>;
   'extensions.parse_mcp_json': Awaited<ReturnType<ManagedExtensions['parseMcpJson']>>;
   'extensions.import_local': Awaited<ReturnType<ManagedExtensions['importLocal']>>;
   'extensions.set_providers': ReturnType<ExtensionRegistry['setExtensionProviders']>;
@@ -509,6 +510,7 @@ type KnownResults = {
     memory_enabled: boolean;
     usage_limit_auto_continue: boolean;
     word_wrap?: import('../../coordinator/src/preferences.ts').WordWrapPreferences;
+    slash_skill_sources?: import('../../coordinator/src/preferences.ts').SlashSkillSourcesPreferences;
     last_route: { project_id: string; view: 'sessions' | 'team' | 'squad-run'; item: string | null } | null;
     reply_font_style: 'serif' | 'sans';
     local_font_family: string | null;
@@ -522,6 +524,7 @@ type KnownResults = {
     memory_enabled: boolean;
     usage_limit_auto_continue: boolean;
     word_wrap?: import('../../coordinator/src/preferences.ts').WordWrapPreferences;
+    slash_skill_sources?: import('../../coordinator/src/preferences.ts').SlashSkillSourcesPreferences;
     last_route: { project_id: string; view: 'sessions' | 'team' | 'squad-run'; item: string | null } | null;
     reply_font_style: 'serif' | 'sans';
     local_font_family: string | null;

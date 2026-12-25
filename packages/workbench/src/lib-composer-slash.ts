@@ -776,10 +776,30 @@ export interface ExtensionSkillPreviewLike {
   }> | null;
 }
 
+export interface SlashCommandSourceBadge {
+  id: 'agents' | 'codex' | 'claude' | 'dsh' | 'gemini' | 'imported';
+  label: string;
+}
+
+export interface LocalSlashSkillLike {
+  id: string;
+  name: string;
+  description?: string;
+  version?: string;
+  source: 'agents' | 'codex' | 'claude' | 'dsh' | 'gemini';
+  source_label?: string;
+  sources?: ReadonlyArray<'agents' | 'codex' | 'claude' | 'dsh' | 'gemini'>;
+  source_labels?: ReadonlyArray<string>;
+  source_paths?: ReadonlyArray<string>;
+  project_scoped?: boolean;
+}
+
 export interface ExtensionSkillSlashItem extends SlashCommandDescriptor {
   name: string;
   searchTerms: string[];
   badge: string;
+  sourceBadges?: SlashCommandSourceBadge[];
+  sourceSummary?: string;
   inlineInsert: true;
   description: string;
   argumentHint: string;
@@ -885,6 +905,356 @@ export function buildExtensionSkillSlashCommands(
           ? candidate.id
           : tr('插入 Skill 引用', 'Insert skill reference'),
       disabled: options.blocked,
+      run: () => true,
+    });
+  }
+
+  out.sort((a, b) => a.name.localeCompare(b.name));
+  return out;
+}
+
+const LOCAL_SLASH_SOURCE_ORDER = ['agents', 'codex', 'claude', 'dsh', 'gemini'] as const;
+type LocalSlashSourceId = (typeof LOCAL_SLASH_SOURCE_ORDER)[number];
+const LOCAL_SLASH_SOURCE_SET = new Set<string>(LOCAL_SLASH_SOURCE_ORDER);
+
+const DEFAULT_LOCAL_SOURCE_LABEL: Record<LocalSlashSourceId, string> = {
+  agents: '.agents',
+  codex: '.codex',
+  claude: '.claude',
+  dsh: '.dsh',
+  gemini: '.gemini',
+};
+
+function isLocalSlashSourceId(value: unknown): value is LocalSlashSourceId {
+  return typeof value === 'string' && LOCAL_SLASH_SOURCE_SET.has(value);
+}
+
+function inferLocalSourceFromLabel(label: string): LocalSlashSourceId | null {
+  const normalized = label.trim().toLowerCase();
+  if (normalized === '.agents' || normalized === '.agent') return 'agents';
+  if (normalized === '.codex') return 'codex';
+  if (normalized === '.claude') return 'claude';
+  if (normalized === '.dsh') return 'dsh';
+  if (normalized === '.gemini') return 'gemini';
+  return null;
+}
+
+function extractEnabledLocalBadges(
+  skill: LocalSlashSkillLike,
+  scope: Readonly<Record<LocalSlashSourceId | 'imported', boolean>>,
+): Map<LocalSlashSourceId, string> {
+  const badges = new Map<LocalSlashSourceId, string>();
+  const rawSources =
+    Array.isArray(skill.sources) && skill.sources.length > 0
+      ? skill.sources.filter(isLocalSlashSourceId)
+      : isLocalSlashSourceId(skill.source)
+        ? [skill.source]
+        : [];
+  if (!rawSources.length) return badges;
+
+  const rawLabels = Array.isArray(skill.source_labels)
+    ? skill.source_labels.filter(
+        (item): item is string => typeof item === 'string' && item.trim().length > 0,
+      )
+    : [];
+  const alignedLabels =
+    Array.isArray(skill.sources) &&
+    Array.isArray(skill.source_labels) &&
+    skill.sources.length === skill.source_labels.length;
+
+  const inferredLabels = new Map<LocalSlashSourceId, string>();
+  if (!alignedLabels && rawLabels.length > 0) {
+    for (const rawLabel of rawLabels) {
+      const inferred = inferLocalSourceFromLabel(rawLabel);
+      if (inferred && !inferredLabels.has(inferred)) {
+        inferredLabels.set(inferred, rawLabel.trim());
+      }
+    }
+  }
+
+  for (const src of rawSources) {
+    if (!scope[src] || badges.has(src)) continue;
+    let label = '';
+    if (alignedLabels) {
+      const idx = skill.sources!.indexOf(src);
+      const candidate = idx >= 0 ? skill.source_labels![idx] : undefined;
+      if (typeof candidate === 'string' && candidate.trim()) {
+        label = candidate.trim();
+      }
+    } else if (inferredLabels.has(src)) {
+      label = inferredLabels.get(src)!;
+    }
+    if (
+      !label &&
+      skill.source === src &&
+      typeof skill.source_label === 'string' &&
+      skill.source_label.trim()
+    ) {
+      label = skill.source_label.trim();
+    }
+    badges.set(src, label || DEFAULT_LOCAL_SOURCE_LABEL[src]);
+  }
+  return badges;
+}
+
+function appendUniqueSearchTerm(
+  terms: string[],
+  seen: Set<string>,
+  raw: string | undefined,
+): void {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return;
+  const key = value.toLowerCase();
+  if (seen.has(key)) return;
+  seen.add(key);
+  terms.push(value);
+}
+
+/**
+ * Merges multi-directory local skills and imported Crossnode skill extensions into
+ * deduplicated composer slash items filtered by `scope`, attaching source badges and summaries.
+ */
+export function buildComposerSkillSlashCommands(input: {
+  localSkills?: ReadonlyArray<LocalSlashSkillLike> | null;
+  preview?: ExtensionSkillPreviewLike | null;
+  existingCommands: ReadonlyArray<Pick<SlashCommandDescriptor, 'name' | 'aliases'>>;
+  scope: Readonly<Record<'agents' | 'codex' | 'claude' | 'dsh' | 'gemini' | 'imported', boolean>>;
+  blocked: boolean;
+}): ExtensionSkillSlashItem[] {
+  const { localSkills, preview, existingCommands, scope, blocked } = input;
+
+  const existingNames = new Set<string>();
+  for (const command of existingCommands) {
+    existingNames.add(command.name.toLowerCase());
+    for (const alias of command.aliases ?? []) {
+      existingNames.add(alias.toLowerCase());
+    }
+  }
+
+  type LocalMergedEntry = {
+    name: string;
+    id: string;
+    rawDescription: string;
+    version: string | undefined;
+    badges: Map<LocalSlashSourceId, string>;
+    projectScoped: boolean;
+    alsoImported: boolean;
+    previewArgumentHint: string | null;
+    searchTerms: string[];
+    seenTerms: Set<string>;
+  };
+
+  const localMap = new Map<string, LocalMergedEntry>();
+
+  if (Array.isArray(localSkills)) {
+    for (const skill of localSkills) {
+      if (!skill || typeof skill !== 'object') continue;
+      const enabledBadges = extractEnabledLocalBadges(skill, scope);
+      if (enabledBadges.size === 0) continue;
+
+      const id = typeof skill.id === 'string' ? skill.id.trim() : '';
+      const rawName = typeof skill.name === 'string' ? skill.name.trim() : '';
+      const cleanName = rawName.replace(/^\/+/, '');
+      const resolvedName =
+        cleanName && !/\s/.test(cleanName) ? cleanName : id.replace(/^\/+/, '');
+      if (!resolvedName) continue;
+
+      const resolvedKey = resolvedName.toLowerCase();
+      if (existingNames.has(resolvedKey)) continue;
+
+      const normalizedDesc =
+        typeof skill.description === 'string'
+          ? skill.description.replace(/\s+/g, ' ').trim()
+          : '';
+      const version =
+        typeof skill.version === 'string' && skill.version.trim()
+          ? skill.version.trim()
+          : undefined;
+
+      const existing = localMap.get(resolvedKey);
+      if (existing) {
+        for (const [src, label] of enabledBadges) {
+          if (!existing.badges.has(src)) {
+            existing.badges.set(src, label);
+          }
+        }
+        if (!existing.rawDescription && normalizedDesc) {
+          existing.rawDescription = normalizedDesc;
+        }
+        if (!existing.version && version) {
+          existing.version = version;
+        }
+        if (skill.project_scoped) {
+          existing.projectScoped = true;
+        }
+        appendUniqueSearchTerm(existing.searchTerms, existing.seenTerms, id);
+        appendUniqueSearchTerm(existing.searchTerms, existing.seenTerms, rawName);
+      } else {
+        const searchTerms: string[] = [];
+        const seenTerms = new Set<string>();
+        appendUniqueSearchTerm(searchTerms, seenTerms, id);
+        appendUniqueSearchTerm(searchTerms, seenTerms, rawName);
+        if (!searchTerms.length) {
+          appendUniqueSearchTerm(searchTerms, seenTerms, resolvedName);
+        }
+        localMap.set(resolvedKey, {
+          name: resolvedName,
+          id: id || resolvedName,
+          rawDescription: normalizedDesc,
+          version,
+          badges: enabledBadges,
+          projectScoped: Boolean(skill.project_scoped),
+          alsoImported: false,
+          previewArgumentHint: null,
+          searchTerms,
+          seenTerms,
+        });
+      }
+    }
+  }
+
+  const importedOnlyItems: ExtensionSkillSlashItem[] = [];
+  const importedLabel = tr('已导入', 'Imported');
+
+  if (scope.imported) {
+    const records = Array.isArray(preview?.snapshot?.extensions)
+      ? preview.snapshot.extensions
+      : Array.isArray(preview?.preview_extensions)
+        ? preview.preview_extensions
+        : [];
+
+    type PreviewCandidate = {
+      id: string;
+      metaName: string;
+      preferredName: string;
+      rawDescription: string;
+      version: string | undefined;
+    };
+
+    const candidates: PreviewCandidate[] = [];
+    for (const record of records) {
+      const def = record?.definition;
+      if (!def || def.kind !== 'skill' || def.enabled === false) continue;
+      const id = typeof def.id === 'string' ? def.id.trim() : '';
+      if (!id) continue;
+      const metaName = typeof def.metadata?.name === 'string' ? def.metadata.name.trim() : '';
+      const cleanMetaName = metaName.replace(/^\/+/, '');
+      const preferredName = cleanMetaName && !/\s/.test(cleanMetaName) ? cleanMetaName : id;
+      const rawDescription =
+        typeof def.metadata?.description === 'string'
+          ? def.metadata.description.replace(/\s+/g, ' ').trim()
+          : '';
+      const version =
+        typeof def.metadata?.version === 'string' && def.metadata.version.trim()
+          ? def.metadata.version.trim()
+          : undefined;
+      candidates.push({
+        id,
+        metaName,
+        preferredName,
+        rawDescription,
+        version,
+      });
+    }
+
+    candidates.sort((a, b) => {
+      const aExact = a.id.toLowerCase() === a.preferredName.toLowerCase() ? 0 : 1;
+      const bExact = b.id.toLowerCase() === b.preferredName.toLowerCase() ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      return a.id.localeCompare(b.id);
+    });
+
+    const usedPreviewNames = new Set<string>();
+    for (const candidate of candidates) {
+      const preferredKey = candidate.preferredName.toLowerCase();
+      if (existingNames.has(preferredKey)) continue;
+      let resolvedName = candidate.preferredName;
+      let resolvedKey = preferredKey;
+      if (usedPreviewNames.has(resolvedKey)) {
+        resolvedName = candidate.id;
+        resolvedKey = candidate.id.toLowerCase();
+        if (existingNames.has(resolvedKey) || usedPreviewNames.has(resolvedKey)) continue;
+      }
+      usedPreviewNames.add(resolvedKey);
+
+      const localEntry = localMap.get(resolvedKey);
+      if (localEntry) {
+        localEntry.alsoImported = true;
+        if (!localEntry.rawDescription && candidate.rawDescription) {
+          localEntry.rawDescription = candidate.rawDescription;
+        }
+        if (!localEntry.version && candidate.version) {
+          localEntry.version = candidate.version;
+        }
+        if (candidate.id !== resolvedName && !localEntry.previewArgumentHint) {
+          localEntry.previewArgumentHint = candidate.id;
+        }
+        appendUniqueSearchTerm(localEntry.searchTerms, localEntry.seenTerms, candidate.id);
+        appendUniqueSearchTerm(localEntry.searchTerms, localEntry.seenTerms, candidate.metaName);
+        continue;
+      }
+
+      const searchTerms: string[] = [];
+      const seenTerms = new Set<string>();
+      appendUniqueSearchTerm(searchTerms, seenTerms, candidate.id);
+      appendUniqueSearchTerm(searchTerms, seenTerms, candidate.metaName);
+
+      importedOnlyItems.push({
+        name: resolvedName,
+        searchTerms,
+        badge: importedLabel,
+        sourceBadges: [{ id: 'imported', label: importedLabel }],
+        sourceSummary: tr(
+          '来源：已导入（Crossnode 扩展）',
+          'Source: Imported (Crossnode)',
+        ),
+        inlineInsert: true,
+        description: clipSkillDescription(candidate.rawDescription, candidate.version),
+        argumentHint:
+          candidate.id !== resolvedName
+            ? candidate.id
+            : tr('插入 Skill 引用', 'Insert skill reference'),
+        disabled: blocked,
+        run: () => true,
+      });
+    }
+  }
+
+  const out: ExtensionSkillSlashItem[] = [...importedOnlyItems];
+
+  for (const entry of localMap.values()) {
+    const sourceBadges: SlashCommandSourceBadge[] = [];
+    for (const src of LOCAL_SLASH_SOURCE_ORDER) {
+      const label = entry.badges.get(src);
+      if (label) {
+        sourceBadges.push({ id: src, label });
+      }
+    }
+    const labels = sourceBadges.map((item) => item.label);
+    let sourceSummary = tr('来源：{0}', 'Source: {0}', { 0: labels.join(' · ') });
+    if (entry.projectScoped) {
+      sourceSummary += tr('（含项目目录）', ' (incl. project)');
+    }
+    if (entry.alsoImported) {
+      sourceSummary += ' · ' + importedLabel;
+    }
+
+    const argumentHint =
+      entry.previewArgumentHint ??
+      (entry.id && entry.id !== entry.name
+        ? entry.id
+        : tr('插入 Skill 引用', 'Insert skill reference'));
+
+    out.push({
+      name: entry.name,
+      searchTerms: entry.searchTerms,
+      badge: labels.join(' · '),
+      sourceBadges,
+      sourceSummary,
+      inlineInsert: true,
+      description: clipSkillDescription(entry.rawDescription, entry.version),
+      argumentHint,
+      disabled: blocked,
       run: () => true,
     });
   }

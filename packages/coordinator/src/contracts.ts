@@ -13,6 +13,7 @@ import {
   LOCAL_FONT_FAMILY_MAX_CHARS,
   LOCAL_FONT_FAMILY_UNSAFE_RE,
   isValidLocalFontFamily,
+  slashSkillSourcesSchema,
   workbenchLastRouteSchema,
   wordWrapSchema,
 } from './preferences.ts';
@@ -265,6 +266,7 @@ export const procedures = {
       memory_enabled: z.boolean().optional(),
       usage_limit_auto_continue: z.boolean().optional(),
       word_wrap: wordWrapSchema.optional(),
+      slash_skill_sources: slashSkillSourcesSchema.optional(),
       last_route: workbenchLastRouteSchema.nullable().optional(),
       reply_font_style: z.enum(['serif', 'sans']).optional(),
       local_font_family: optionalFontFamilySchema,
@@ -281,6 +283,7 @@ export const procedures = {
         value.usage_limit_auto_continue !== undefined ||
         value.last_route !== undefined ||
         Object.keys(value.word_wrap ?? {}).length > 0 ||
+        Object.keys(value.slash_skill_sources ?? {}).length > 0 ||
         value.reply_font_style !== undefined ||
         value.local_font_family !== undefined ||
         value.ui_font_family !== undefined ||

@@ -5347,6 +5347,7 @@ export function ConversationDetail({
                   mainSegmentRef={mainSegment}
                   terminalTarget={{ kind: 'conversation', id: c.id }}
                   slashCommands={controls.slashCommands}
+                  slashMenuHeader={controls.slashMenuHeader}
                   topBanner={
                     <>
                       {!project.open && (

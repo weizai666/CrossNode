@@ -44,8 +44,21 @@ export const wordWrapSchema = z.object({
 }).partial().strict();
 export type WordWrapPreferences = z.infer<typeof wordWrapSchema>;
 
+export const SLASH_SKILL_SOURCES = ['agents', 'codex', 'claude', 'dsh', 'gemini', 'imported'] as const;
+export type SlashSkillSource = (typeof SLASH_SKILL_SOURCES)[number];
+export const slashSkillSourcesSchema = z.object({
+  agents: z.boolean(),
+  codex: z.boolean(),
+  claude: z.boolean(),
+  dsh: z.boolean(),
+  gemini: z.boolean(),
+  imported: z.boolean(),
+}).partial().strict();
+export type SlashSkillSourcesPreferences = z.infer<typeof slashSkillSourcesSchema>;
+
 export interface WorkbenchPreferenceValues {
   word_wrap?: WordWrapPreferences;
+  slash_skill_sources?: SlashSkillSourcesPreferences;
   locale: WorkbenchLocale;
   notify_mode: NotificationMode;
   notify_approvals: boolean;
@@ -97,8 +110,14 @@ export class WorkbenchPreferences {
       const saved = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('word_wrap.' + key);
       if (saved?.value === '0' || saved?.value === '1') wordWrap[key] = saved.value === '1';
     }
+    const slashSkillSources: SlashSkillSourcesPreferences = {};
+    for (const key of SLASH_SKILL_SOURCES) {
+      const saved = this.db.prepare('SELECT value FROM workbench_preferences WHERE key=?').get('slash_skill_sources.' + key);
+      if (saved?.value === '0' || saved?.value === '1') slashSkillSources[key] = saved.value === '1';
+    }
     return {
       ...(Object.keys(wordWrap).length ? { word_wrap: wordWrap } : {}),
+      ...(Object.keys(slashSkillSources).length ? { slash_skill_sources: slashSkillSources } : {}),
       locale: row?.value === 'en' ? 'en' : row?.value === 'zh-TW' ? 'zh-TW' : 'zh-CN',
       notify_mode,
       notify_approvals: approvals?.value !== '0',
@@ -125,6 +144,7 @@ export class WorkbenchPreferences {
       mono_font_family?: string | null;
     },
     wordWrap?: WordWrapPreferences,
+    slashSkillSources?: SlashSkillSourcesPreferences,
   ) {
     this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run('locale', locale);
     if (notifyMode !== undefined)
@@ -152,6 +172,12 @@ export class WorkbenchPreferences {
       const save = this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
       for (const key of wordWrapSchema.keyof().options) {
         if (wordWrap[key] !== undefined) save.run('word_wrap.' + key, wordWrap[key] ? '1' : '0');
+      }
+    }
+    if (slashSkillSources) {
+      const save = this.db.prepare('INSERT INTO workbench_preferences(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value');
+      for (const key of SLASH_SKILL_SOURCES) {
+        if (slashSkillSources[key] !== undefined) save.run('slash_skill_sources.' + key, slashSkillSources[key] ? '1' : '0');
       }
     }
     return this.get();

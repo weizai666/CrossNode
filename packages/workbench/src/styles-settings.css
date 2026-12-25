@@ -938,6 +938,69 @@ html[lang='en'] .settings-tabs {
   border-top: 1px solid var(--line);
 }
 
+/* ---------- Slash-Command Skill Scope ---------- */
+.settings-skill-scope-head-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.settings-skill-scope-row {
+  padding-top: 14px;
+  padding-bottom: 14px;
+}
+
+.settings-skill-scope-row[data-enabled='0'] .settings-skill-scope-name,
+.settings-skill-scope-row[data-enabled='0'] .settings-skill-scope-paths {
+  opacity: 0.68;
+}
+
+.settings-skill-scope-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.settings-skill-scope-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.settings-skill-scope-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.settings-skill-scope-name[data-kind='local'] {
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.settings-skill-scope-paths {
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--paper-2);
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.settings-skill-scope-desc {
+  margin: 0;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.settings-skill-scope-control {
+  flex-shrink: 0;
+}
+
 @media (max-width: 960px) {
   .settings-font-inline-row {
     flex-direction: column;

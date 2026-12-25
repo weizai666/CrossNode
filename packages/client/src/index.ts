@@ -201,6 +201,7 @@ const IDEMPOTENT_READ_EXACT = new Set<Procedure>([
   'teams.events',
   'skills.installs',
   'skills.install_status',
+  'extensions.slash_skills',
   'projects.clone_status',
   'character_animations.catalogue',
   'character_media.import_status',

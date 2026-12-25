@@ -397,6 +397,7 @@ export async function dispatchManagementProcedure(
           }
         : undefined,
       p.word_wrap,
+      p.slash_skill_sources,
     );
     if (
       p.usage_limit_auto_continue !== undefined &&
@@ -445,6 +446,14 @@ export async function dispatchManagementProcedure(
       if (cfg.node_id === 'local') projectRoot = cfg.workspace.root;
     }
     return backend.extensions.discoverLocal(p, projectRoot);
+  }
+  if (method === 'extensions.slash_skills') {
+    let projectRoot: string | undefined;
+    if (p.project_id) {
+      const cfg = backend.config(p.project_id);
+      if (cfg.node_id === 'local') projectRoot = cfg.workspace.root;
+    }
+    return backend.extensions.discoverSlashSkills(p, projectRoot);
   }
   if (method === 'extensions.parse_mcp_json') {
     let projectRoot: string | undefined;

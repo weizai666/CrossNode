@@ -2642,6 +2642,7 @@ export class Backend {
         'extension_bindings.update',
         'extension_bindings.archive',
         'extensions.list',
+        'extensions.slash_skills',
         'skills.install_status',
         'skills.installs',
         'skills.install_cancel',

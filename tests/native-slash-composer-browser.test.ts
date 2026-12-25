@@ -1187,3 +1187,525 @@ test('ConversationControls loads enabled extension skills via extensions.preview
   assert.ok(rpcMethods.includes('extensions.preview'));
   assert.deepEqual(errors, []);
 });
+
+test('ConversationControls displays multi-source local + imported skill badges and supports inline & settings scope exclusion (e.g. excluding .codex)', { timeout: 35000 }, async (t) => {
+  const browser = await testBrowser(t);
+  if (!browser) return;
+
+  const source = path.resolve('packages/workbench/src').replaceAll('\\', '/');
+  const built = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      loader: 'tsx',
+      contents: `
+        import ${JSON.stringify(source + '/styles.css')};
+        import ${JSON.stringify(source + '/styles-theme.css')};
+        import ${JSON.stringify(source + '/styles-chat.css')};
+        import ${JSON.stringify(source + '/styles-settings.css')};
+        import React from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { ChatComposer } from ${JSON.stringify(source + '/ui-conversation.tsx')};
+        import { ConversationControls } from ${JSON.stringify(source + '/ui-session-controls.tsx')};
+        import { SlashSkillScopeSettings } from ${JSON.stringify(source + '/ui-slash-skill-scope.tsx')};
+        import { setLocale } from ${JSON.stringify(source + '/lib-i18n.ts')};
+        import ${JSON.stringify(source + '/styles-redesign.css')};
+        window.sent = [];
+        window.setLocale = setLocale;
+        function App() {
+          const chat = {
+            id: 'conv-scope',
+            project_id: 'proj-scope',
+            revision: 1,
+            status: 'idle',
+            agent_profile_id: 'profile-agy',
+            agent_profile: { id: 'profile-agy', name: 'Antigravity', provider: 'antigravity' },
+            runtime_options: {},
+            settings: { work_mode: 'default', disabled_extension_ids: [] },
+          };
+          const nativeCapabilities = {
+            provider: 'antigravity',
+            functions: {
+              goal: { supported: false },
+              plan: { supported: true, implementation: 'native' },
+              compact: { supported: false },
+            },
+            slash_commands: [],
+          };
+          return (
+            <div style={{ width: 680, margin: '280px auto 24px', padding: 12 }}>
+              <ConversationControls
+                key="controls:conv-scope"
+                conversation={chat}
+                nativeCapabilities={nativeCapabilities}
+                active={false}
+                blocked={false}
+                onChanged={() => {}}
+                onAccepted={() => {}}
+                onContext={() => {}}
+                onNewConversation={() => true}
+              >
+                {({ slashCommands, slashMenuHeader }) => (
+                  <ChatComposer
+                    provider="antigravity"
+                    active={false}
+                    onSend={async (text) => { window.sent.push(text); return true; }}
+                    slashCommands={slashCommands}
+                    slashMenuHeader={slashMenuHeader}
+                  />
+                )}
+              </ConversationControls>
+              <div style={{ marginTop: 24 }}>
+                <SlashSkillScopeSettings />
+              </div>
+            </div>
+          );
+        }
+        createRoot(document.getElementById('root')).render(<App />);
+      `,
+    },
+    bundle: true,
+    write: false,
+    outdir: 'memory',
+    format: 'esm',
+    jsx: 'automatic',
+    loader: { '.png': 'dataurl', '.jpg': 'dataurl', '.webp': 'dataurl', '.mp4': 'dataurl', '.woff2': 'dataurl', '.svg': 'dataurl' },
+  });
+  const js = built.outputFiles.find((f) => f.path.endsWith('.js'))!.contents;
+  const css = built.outputFiles.find((f) => f.path.endsWith('.css'))!.contents;
+
+  const allLocalFixtures = [
+    {
+      id: 'agents-helper',
+      name: 'agents-helper',
+      description: 'From agents dir',
+      source: 'agents',
+      source_label: '.agents',
+      sources: ['agents'],
+      source_labels: ['.agents'],
+      source_paths: ['C:\\Users\\demo\\.agents\\skills\\agents-helper'],
+      project_scoped: false,
+    },
+    {
+      id: 'codex-only-skill',
+      name: 'codex-only-skill',
+      description: 'Only in codex',
+      source: 'codex',
+      source_label: '.codex',
+      sources: ['codex'],
+      source_labels: ['.codex'],
+      source_paths: ['C:\\Users\\demo\\.codex\\skills\\codex-only-skill'],
+      project_scoped: false,
+    },
+    {
+      id: 'claude-review',
+      name: 'claude-review',
+      description: 'From claude dir',
+      source: 'claude',
+      source_label: '.claude',
+      sources: ['claude'],
+      source_labels: ['.claude'],
+      source_paths: ['C:\\Users\\demo\\.claude\\skills\\claude-review'],
+      project_scoped: false,
+    },
+    {
+      id: 'dsh-pipeline',
+      name: 'dsh-pipeline',
+      description: 'From project dsh dir',
+      source: 'dsh',
+      source_label: '.dsh',
+      sources: ['dsh'],
+      source_labels: ['.dsh'],
+      source_paths: ['H:\\CrossNode\\.dsh\\skills\\dsh-pipeline'],
+      project_scoped: true,
+    },
+    {
+      id: 'gemini-docs',
+      name: 'gemini-docs',
+      description: 'From gemini plugin dir',
+      source: 'gemini',
+      source_label: '.gemini',
+      sources: ['gemini'],
+      source_labels: ['.gemini'],
+      source_paths: ['C:\\Users\\demo\\.gemini\\config\\plugins\\gemini-api\\skills\\gemini-docs'],
+      project_scoped: false,
+    },
+    {
+      id: 'shared-skill',
+      name: 'shared-skill',
+      description: 'Shared across agents and codex',
+      source: 'agents',
+      source_label: '.agents',
+      sources: ['agents', 'codex'],
+      source_labels: ['.agents', '.codex'],
+      source_paths: [
+        'C:\\Users\\demo\\.agents\\skills\\shared-skill',
+        'C:\\Users\\demo\\.codex\\skills\\shared-skill',
+      ],
+      project_scoped: false,
+    },
+  ];
+
+  const slashSkillRequests: Array<{ project_id?: string; sources?: string[] }> = [];
+  const preferenceSetPayloads: Array<Record<string, unknown>> = [];
+
+  const server = createServer(async (req, res) => {
+    if (req.url === '/app.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(js); return; }
+    if (req.url === '/app.css') { res.setHeader('Content-Type', 'text/css'); res.end(css); return; }
+    if (req.url === '/api/v1/rpc') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const request = JSON.parse(body);
+      if (request.method === 'system.capabilities') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ api_version: '1', request_id: request.request_id, ok: true, data: { features: { conversation_plan_mode: true } } }));
+        return;
+      }
+      if (request.method === 'extensions.slash_skills') {
+        slashSkillRequests.push(request.params);
+        const requested = new Set<string>(request.params.sources ?? ['agents', 'codex', 'claude', 'dsh', 'gemini']);
+        const filtered = allLocalFixtures
+          .map((item) => {
+            const pairs = item.sources
+              .map((src, idx) => ({ src, label: item.source_labels[idx]! }))
+              .filter((p) => requested.has(p.src));
+            if (!pairs.length) return null;
+            return {
+              ...item,
+              source: pairs[0]!.src,
+              source_label: pairs[0]!.label,
+              sources: pairs.map((p) => p.src),
+              source_labels: pairs.map((p) => p.label),
+            };
+          })
+          .filter(Boolean);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          api_version: '1',
+          request_id: request.request_id,
+          ok: true,
+          data: { skills: filtered, scanned_sources: [...requested] },
+        }));
+        return;
+      }
+      if (request.method === 'extensions.preview') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          api_version: '1',
+          request_id: request.request_id,
+          ok: true,
+          data: {
+            snapshot: {
+              extensions: [
+                { definition: { id: 'agents-helper', kind: 'skill', enabled: true, metadata: { name: 'agents-helper', description: 'Imported copy', version: '1.0.0' } } },
+                { definition: { id: 'imported-only-skill', kind: 'skill', enabled: true, metadata: { name: 'imported-only-skill', description: 'Crossnode only skill', version: '1.0.0' } } },
+              ],
+            },
+            preview_extensions: [],
+            blocking_issues: [],
+          },
+        }));
+        return;
+      }
+      if (request.method === 'system.preferences.set') {
+        preferenceSetPayloads.push(request.params);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ api_version: '1', request_id: request.request_id, ok: true, data: { locale: 'zh-CN', ...request.params } }));
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ api_version: '1', request_id: request.request_id, ok: true, data: null }));
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+
+  const page = await browser.newPage({ viewport: { width: 820, height: 760 } });
+  const errors: string[] = [];
+  page.on('pageerror', (e: Error) => errors.push(e.message));
+  await page.goto('http://127.0.0.1:' + (server.address() as { port: number }).port);
+
+  const textarea = page.locator('textarea.chat-input');
+  const menu = page.locator('.chat-slash-menu');
+  await textarea.click();
+  await page.keyboard.type('/');
+  await menu.waitFor({ state: 'visible' });
+  await menu.locator('.chat-slash-name', { hasText: '/codex-only-skill' }).waitFor({ state: 'visible' });
+
+  const initialNames = await menu.locator('.chat-slash-name').allTextContents();
+  assert.ok(initialNames.includes('/agents-helper'));
+  assert.equal(initialNames.filter((n: string) => n === '/agents-helper').length, 1, 'local + imported overlap must deduplicate');
+  assert.ok(initialNames.includes('/codex-only-skill'));
+  assert.ok(initialNames.includes('/claude-review'));
+  assert.ok(initialNames.includes('/dsh-pipeline'));
+  assert.ok(initialNames.includes('/gemini-docs'));
+  assert.ok(initialNames.includes('/shared-skill'));
+  assert.ok(initialNames.includes('/imported-only-skill'));
+
+  // Verify source badges on rows
+  const codexRow = menu.locator('.chat-slash-option', { hasText: '/codex-only-skill' });
+  assert.deepEqual(await codexRow.locator('.chat-slash-source-badge').allTextContents(), ['.codex']);
+
+  const sharedRow = menu.locator('.chat-slash-option', { hasText: '/shared-skill' });
+  assert.deepEqual(await sharedRow.locator('.chat-slash-source-badge').allTextContents(), ['.agents', '.codex']);
+
+  const importedRow = menu.locator('.chat-slash-option', { hasText: '/imported-only-skill' });
+  assert.deepEqual(await importedRow.locator('.chat-slash-source-badge').allTextContents(), ['已导入']);
+
+  // Hovering an overlapping local + imported skill shows source summary in tooltip
+  await menu.locator('.chat-slash-option', { hasText: '/agents-helper' }).hover();
+  const sourceTip = await page.locator('.chat-slash-tooltip-source').textContent();
+  assert.ok(sourceTip?.includes('.agents') && sourceTip?.includes('已导入'), `expected combined source tooltip, got: ${sourceTip}`);
+
+  // Expand inline scope drawer inside slash menu without stealing focus or closing menu
+  await menu.locator('.chat-slash-scope-toggle').click();
+  await menu.locator('.chat-slash-scope-drawer').waitFor({ state: 'visible' });
+  assert.equal(await menu.isVisible(), true);
+  assert.equal(await textarea.evaluate((el: Element) => document.activeElement === el), true, 'composer must stay focused');
+
+  // Exclude .codex -> .codex-only skill disappears immediately, shared-skill drops .codex badge, settings switch syncs
+  await menu.locator('.chat-slash-scope-chip[data-source="codex"]').click();
+  await page.waitForFunction(() => {
+    const names = Array.from(document.querySelectorAll('.chat-slash-menu .chat-slash-name')).map((el) => el.textContent);
+    return !names.includes('/codex-only-skill');
+  });
+  assert.deepEqual(await sharedRow.locator('.chat-slash-source-badge').allTextContents(), ['.agents']);
+  assert.match((await menu.locator('.chat-slash-scope-summary').textContent()) ?? '', /已排除 \.codex/);
+  assert.equal(
+    await page.locator('.settings-skill-scope-row[data-source="codex"] [role="switch"]').getAttribute('aria-checked'),
+    'false',
+  );
+  await page.waitForFunction(() => true);
+  assert.ok(
+    preferenceSetPayloads.some((p) => (p.slash_skill_sources as Record<string, boolean> | undefined)?.codex === false),
+    'excluding .codex must persist via system.preferences.set',
+  );
+  assert.ok(
+    slashSkillRequests.some((r) => Array.isArray(r.sources) && !r.sources.includes('codex')),
+    'extensions.slash_skills must be re-queried without codex',
+  );
+
+  // Exclude imported as well -> imported-only-skill disappears
+  await menu.locator('.chat-slash-scope-chip[data-source="imported"]').click();
+  await page.waitForFunction(() => {
+    const names = Array.from(document.querySelectorAll('.chat-slash-menu .chat-slash-name')).map((el) => el.textContent);
+    return !names.includes('/imported-only-skill');
+  });
+
+  // Reset restores both .codex and imported skills
+  await menu.locator('.chat-slash-scope-reset').click();
+  await menu.locator('.chat-slash-name', { hasText: '/codex-only-skill' }).waitFor({ state: 'visible' });
+  await menu.locator('.chat-slash-name', { hasText: '/imported-only-skill' }).waitFor({ state: 'visible' });
+  assert.deepEqual(await sharedRow.locator('.chat-slash-source-badge').allTextContents(), ['.agents', '.codex']);
+
+  // Toggling .gemini off from the Settings card syncs back to the slash menu
+  await page.locator('.settings-skill-scope-row[data-source="gemini"] [role="switch"]').click();
+  await textarea.fill('');
+  await textarea.click();
+  await page.keyboard.type('/');
+  await menu.waitFor({ state: 'visible' });
+  await page.waitForFunction(() => {
+    const names = Array.from(document.querySelectorAll('.chat-slash-menu .chat-slash-name')).map((el) => el.textContent);
+    return !names.includes('/gemini-docs');
+  });
+  assert.deepEqual(errors, []);
+});
+
+test('long scrollable slash menu keeps ArrowUp selected row below scope header and realigns tooltip when scope drawer expands', { timeout: 35000 }, async (t) => {
+  const browser = await testBrowser(t);
+  if (!browser) return;
+
+  const source = path.resolve('packages/workbench/src').replaceAll('\\', '/');
+  const built = await build({
+    stdin: {
+      resolveDir: process.cwd(),
+      loader: 'tsx',
+      contents: `
+        import ${JSON.stringify(source + '/styles.css')};
+        import ${JSON.stringify(source + '/styles-theme.css')};
+        import ${JSON.stringify(source + '/styles-chat.css')};
+        import React from 'react';
+        import { createRoot } from 'react-dom/client';
+        import { ChatComposer } from ${JSON.stringify(source + '/ui-conversation.tsx')};
+        import { ConversationControls } from ${JSON.stringify(source + '/ui-session-controls.tsx')};
+        import ${JSON.stringify(source + '/styles-redesign.css')};
+        function App() {
+          const chat = {
+            id: 'conv-long',
+            project_id: 'proj-long',
+            revision: 1,
+            status: 'idle',
+            agent_profile_id: 'profile-agy',
+            agent_profile: { id: 'profile-agy', name: 'Antigravity', provider: 'antigravity' },
+            runtime_options: {},
+            settings: { work_mode: 'default', disabled_extension_ids: [] },
+          };
+          const nativeCapabilities = {
+            provider: 'antigravity',
+            functions: {
+              goal: { supported: false },
+              plan: { supported: false },
+              compact: { supported: false },
+            },
+            slash_commands: [],
+          };
+          return (
+            <div style={{ width: 680, margin: '440px auto 24px', padding: 12 }}>
+              <ConversationControls
+                key="controls:conv-long"
+                conversation={chat}
+                nativeCapabilities={nativeCapabilities}
+                active={false}
+                blocked={false}
+                onChanged={() => {}}
+                onAccepted={() => {}}
+                onContext={() => {}}
+              >
+                {({ slashCommands, slashMenuHeader }) => (
+                  <ChatComposer
+                    provider="antigravity"
+                    active={false}
+                    onSend={async () => true}
+                    slashCommands={slashCommands}
+                    slashMenuHeader={slashMenuHeader}
+                  />
+                )}
+              </ConversationControls>
+            </div>
+          );
+        }
+        createRoot(document.getElementById('root')).render(<App />);
+      `,
+    },
+    bundle: true,
+    write: false,
+    outdir: 'memory',
+    format: 'esm',
+    jsx: 'automatic',
+    loader: { '.png': 'dataurl', '.jpg': 'dataurl', '.webp': 'dataurl', '.mp4': 'dataurl', '.woff2': 'dataurl', '.svg': 'dataurl' },
+  });
+  const js = built.outputFiles.find((f) => f.path.endsWith('.js'))!.contents;
+  const css = built.outputFiles.find((f) => f.path.endsWith('.css'))!.contents;
+
+  const manySkills = Array.from({ length: 30 }, (_, i) => {
+    const idx = String(i).padStart(2, '0');
+    return {
+      id: `skill-${idx}`,
+      name: `skill-${idx}`,
+      description: `Long list skill ${idx}`,
+      source: 'agents',
+      source_label: '.agents',
+      sources: ['agents'],
+      source_labels: ['.agents'],
+      source_paths: [`C:\\Users\\demo\\.agents\\skills\\skill-${idx}`],
+      project_scoped: false,
+    };
+  });
+
+  const server = createServer(async (req, res) => {
+    if (req.url === '/app.js') { res.setHeader('Content-Type', 'text/javascript'); res.end(js); return; }
+    if (req.url === '/app.css') { res.setHeader('Content-Type', 'text/css'); res.end(css); return; }
+    if (req.url === '/api/v1/rpc') {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      const request = JSON.parse(body);
+      if (request.method === 'extensions.slash_skills') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          api_version: '1',
+          request_id: request.request_id,
+          ok: true,
+          data: { skills: manySkills, scanned_sources: ['agents', 'codex', 'claude', 'dsh', 'gemini'] },
+        }));
+        return;
+      }
+      if (request.method === 'extensions.preview') {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({
+          api_version: '1',
+          request_id: request.request_id,
+          ok: true,
+          data: { snapshot: { extensions: [] }, preview_extensions: [], blocking_issues: [] },
+        }));
+        return;
+      }
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ api_version: '1', request_id: request.request_id, ok: true, data: null }));
+      return;
+    }
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script type="module" src="/app.js"></script></body></html>');
+  });
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => { server.closeAllConnections(); server.close(() => resolve()); }));
+
+  const page = await browser.newPage({ viewport: { width: 920, height: 760 } });
+  const errors: string[] = [];
+  page.on('pageerror', (e: Error) => errors.push(e.message));
+  await page.goto('http://127.0.0.1:' + (server.address() as { port: number }).port);
+
+  const textarea = page.locator('textarea.chat-input');
+  const menu = page.locator('.chat-slash-menu');
+  const tooltip = page.locator('.chat-slash-tooltip');
+  await textarea.click();
+  await page.keyboard.type('/');
+  await menu.waitFor({ state: 'visible' });
+  await menu.locator('.chat-slash-name', { hasText: '/skill-00' }).waitFor({ state: 'visible' });
+  await tooltip.waitFor({ state: 'visible' });
+
+  // Regression check 1 (Defect 2): Expanding scope drawer while menu is at max-height realigns tooltip to shifted selected row
+  await menu.locator('.chat-slash-scope-toggle').click();
+  await menu.locator('.chat-slash-scope-drawer').waitFor({ state: 'visible' });
+  await page.waitForFunction(() => {
+    const sel = document.querySelector('.chat-slash-option[aria-selected="true"]');
+    const tip = document.querySelector('.chat-slash-tooltip') as HTMLElement | null;
+    if (!sel || !tip || tip.style.visibility !== 'visible') return false;
+    const selRect = sel.getBoundingClientRect();
+    const tipRect = tip.getBoundingClientRect();
+    const selMid = selRect.top + selRect.height / 2;
+    const tipMid = tipRect.top + tipRect.height / 2;
+    return Math.abs(selMid - tipMid) <= 6;
+  });
+
+  // Regression check 2 (Defect 1): ArrowDown past fold then ArrowUp keeps selected row strictly below scope header and tooltip visible
+  for (let i = 0; i < 18; i++) {
+    await page.keyboard.press('ArrowDown');
+  }
+  for (let i = 0; i < 13; i++) {
+    await page.keyboard.press('ArrowUp');
+  }
+  const geometry = await page.evaluate(() => {
+    const scope = document.querySelector('.chat-slash-scope')!;
+    const options = document.querySelector('.chat-slash-options')!;
+    const sel = document.querySelector('.chat-slash-option[aria-selected="true"]')!;
+    const tip = document.querySelector('.chat-slash-tooltip') as HTMLElement | null;
+    const scopeRect = scope.getBoundingClientRect();
+    const optionsRect = options.getBoundingClientRect();
+    const selRect = sel.getBoundingClientRect();
+    const tipRect = tip?.getBoundingClientRect() ?? null;
+    return {
+      selectedText: sel.querySelector('.chat-slash-name')?.textContent,
+      scopeBottom: scopeRect.bottom,
+      optionsTop: optionsRect.top,
+      optionsBottom: optionsRect.bottom,
+      selTop: selRect.top,
+      selBottom: selRect.bottom,
+      tipVisible: tip ? tip.style.visibility === 'visible' : false,
+      tipMidDelta: tipRect ? Math.abs((selRect.top + selRect.height / 2) - (tipRect.top + tipRect.height / 2)) : 999,
+    };
+  });
+  assert.equal(geometry.selectedText, '/skill-05');
+  assert.ok(
+    geometry.selTop >= geometry.scopeBottom - 1 && geometry.selTop >= geometry.optionsTop - 1,
+    `selected row must stay below scope header: ${JSON.stringify(geometry)}`,
+  );
+  assert.ok(
+    geometry.selBottom <= geometry.optionsBottom + 1,
+    `selected row must stay within visible options viewport: ${JSON.stringify(geometry)}`,
+  );
+  assert.equal(geometry.tipVisible, true, `tooltip must stay visible after ArrowUp: ${JSON.stringify(geometry)}`);
+  assert.ok(geometry.tipMidDelta <= 6, `tooltip must stay aligned with selected row: ${JSON.stringify(geometry)}`);
+  assert.deepEqual(errors, []);
+});

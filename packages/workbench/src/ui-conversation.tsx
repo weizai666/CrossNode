@@ -50,6 +50,7 @@ import {
   slashCommandSupportsChip,
   slashMatchesCommand,
   type SentSlashCommandInfo,
+  type SlashCommandSourceBadge,
 } from "./lib-composer-slash.ts";
 import { useCallMention, type CallMainSegmentApi, type CallMentionSource } from './ui-call-mention.tsx';
 import { CallSeatMenu } from './ui-call-seat-menu.tsx';
@@ -989,6 +990,10 @@ export type SlashCommand = {
   searchTerms?: readonly string[];
   /** Optional lightweight badge rendered on the right edge of the popup row (e.g. `'Skill'`). */
   badge?: string;
+  /** Optional structured source badges rendered on the right edge of the popup row (e.g. `.agents`, `.codex`). */
+  sourceBadges?: readonly SlashCommandSourceBadge[];
+  /** Optional source summary rendered in the hover tooltip. */
+  sourceSummary?: string;
   /** When true, selecting the item inserts `/<name> ` inline at the trigger position without promoting to a leading chip or executing an RPC. */
   inlineInsert?: boolean;
   description: string;
@@ -1063,6 +1068,7 @@ export function ChatComposer({
   directoryRefs,
   acknowledgedSubmission,
   slashCommands = [],
+  slashMenuHeader,
   modeIndicator,
   mascot,
   topBanner,
@@ -1128,6 +1134,8 @@ export function ChatComposer({
   directoryRefs?: 'local' | 'remote';
   acknowledgedSubmission?: { id: string; text: string; attachmentIds: string[] } | null;
   slashCommands?: SlashCommand[];
+  /** Optional sticky header rendered at the top of the `/` command popup (e.g. skill source scope filter). */
+  slashMenuHeader?: ReactNode;
   modeIndicator?: ReactNode;
   /** Decoration anchored to the box's top edge, outside its focus and drag behaviour. */
   mascot?: ReactNode;
@@ -1348,6 +1356,7 @@ export function ChatComposer({
   const toolbar = useRef<HTMLDivElement>(null);
   useToolbarFit(toolbar);
   const slashPanel = useRef<HTMLDivElement>(null);
+  const slashOptions = useRef<HTMLDivElement>(null);
   const slashTooltip = useRef<HTMLDivElement>(null);
   const slashItems = useRef(new Map<string, HTMLButtonElement>());
   const submittingRef = useRef(false);
@@ -1623,7 +1632,7 @@ export function ChatComposer({
     !summon.open &&
     !chipSummon.open &&
     !inlineZeroMatch &&
-    menuCandidateCommands.length > 0;
+    (menuCandidateCommands.length > 0 || (Boolean(slashMenuHeader) && activeMenuQuery.length === 0));
   useEffect(() => {
     if (
       dismissedSlash?.kind === 'anchor' &&
@@ -1695,6 +1704,8 @@ export function ChatComposer({
   const tooltipHint = tooltipCommand && (tooltipCommand.argumentHint || tooltipCommand.aliases?.length)
     ? [tooltipCommand.argumentHint, tooltipCommand.aliases?.length ? tooltipCommand.aliases.map(alias => '/' + alias).join(', ') : ''].filter(Boolean).join(' · ')
     : '';
+  const tooltipSourceSummary = !tooltipRejectsArgs ? (tooltipCommand?.sourceSummary ?? '') : '';
+  const slashMenuWider = Boolean(slashMenuHeader) || slashCommands.some(command => Boolean(command.sourceBadges?.length));
   const [slashPosition, setSlashPosition] = useState<{left:number;top:number;width:number} | null>(null);
   const [slashTooltipPosition, setSlashTooltipPosition] = useState<{left:number;top:number} | null>(null);
   useLayoutEffect(() => {
@@ -1702,7 +1713,7 @@ export function ChatComposer({
     const place = () => {
       if (!composer.current || !slashPanel.current) return;
       const box = composer.current.getBoundingClientRect();
-      const width = Math.min(280, box.width, window.innerWidth - 16);
+      const width = Math.min(slashMenuWider ? 340 : 280, box.width, window.innerWidth - 16);
       const height = slashPanel.current.getBoundingClientRect().height;
       let desiredLeft = box.left;
       if ((activeMenuMode === 'inline' || activeMenuMode === 'chip-inline') && useRichQuotes) {
@@ -1734,7 +1745,7 @@ export function ChatComposer({
     window.addEventListener('resize', place);
     document.addEventListener('scroll', place, true);
     return () => { observer.disconnect(); window.removeEventListener('resize', place); document.removeEventListener('scroll', place, true); };
-  }, [slashOpen, slashFiltered.length, activeMenuMode, activeTriggerStart, useRichQuotes]);
+  }, [slashOpen, slashFiltered.length, activeMenuMode, activeTriggerStart, useRichQuotes, slashMenuWider]);
   useLayoutEffect(() => {
     if (!slashOpen || !selectedCommandName || hoveredSlash) return;
     slashItems.current.get(selectedCommandName)?.scrollIntoView({ block: 'nearest' });
@@ -1743,12 +1754,14 @@ export function ChatComposer({
     if (!slashOpen || !tooltipCommandName || !slashPosition) { setSlashTooltipPosition(null); return; }
     const placeTooltip = () => {
       const panel = slashPanel.current;
+      const options = slashOptions.current ?? panel;
       const item = slashItems.current.get(tooltipCommandName);
       const tip = slashTooltip.current;
-      if (!panel || !item || !tip) { setSlashTooltipPosition(null); return; }
+      if (!panel || !options || !item || !tip) { setSlashTooltipPosition(null); return; }
       const menuRect = panel.getBoundingClientRect();
+      const optionsRect = options.getBoundingClientRect();
       const rowRect = item.getBoundingClientRect();
-      if (rowRect.bottom <= menuRect.top || rowRect.top >= menuRect.bottom) {
+      if (rowRect.bottom <= optionsRect.top || rowRect.top >= optionsRect.bottom) {
         setSlashTooltipPosition(null);
         return;
       }
@@ -1764,17 +1777,24 @@ export function ChatComposer({
     };
     placeTooltip();
     const panel = slashPanel.current;
+    const options = slashOptions.current ?? panel;
+    const scopeEl = panel?.querySelector('.chat-slash-scope') ?? null;
     const tip = slashTooltip.current;
     const observer = new ResizeObserver(placeTooltip);
     if (tip) observer.observe(tip);
-    panel?.addEventListener('scroll', placeTooltip, { passive: true });
+    if (panel) observer.observe(panel);
+    if (options && options !== panel) observer.observe(options);
+    if (scopeEl) observer.observe(scopeEl);
+    options?.addEventListener('scroll', placeTooltip, { passive: true });
+    if (panel && panel !== options) panel.addEventListener('scroll', placeTooltip, { passive: true });
     window.addEventListener('resize', placeTooltip);
     return () => {
       observer.disconnect();
-      panel?.removeEventListener('scroll', placeTooltip);
+      options?.removeEventListener('scroll', placeTooltip);
+      if (panel && panel !== options) panel.removeEventListener('scroll', placeTooltip);
       window.removeEventListener('resize', placeTooltip);
     };
-  }, [slashOpen, tooltipCommandName, slashPosition, tooltipRejectsArgs, tooltipHint]);
+  }, [slashOpen, tooltipCommandName, slashPosition, tooltipRejectsArgs, tooltipSourceSummary, tooltipHint]);
   useLayoutEffect(() => {
     const rowEl = inputRowRef.current;
     if (!rowEl) return;
@@ -2332,11 +2352,14 @@ export function ChatComposer({
       {!unfocusedHidden && slashOpen && createPortal(<div className="chat-slash-menu" ref={slashPanel} id={slashId} role="listbox" aria-label={chipInlineActive ? tr("扩展 Skill", "Extension skills") : tr("会话命令", "Conversation commands")}
         onMouseLeave={() => setHoveredSlash(null)}
         style={{left:slashPosition?.left ?? 0,top:slashPosition?.top ?? 0,width:slashPosition?.width ?? 0,visibility:slashPosition ? 'visible' : 'hidden'}}>
+        {slashMenuHeader}
+        <div className="chat-slash-options" ref={slashOptions}>
         {slashFiltered.length ? slashFiltered.map(command => {
           const itemDisabled = commandDisabled(command);
           return <button
             type="button"
             role="option"
+            className="chat-slash-option"
             id={slashId + '-' + command.name}
             key={command.name}
             ref={node => { if (node) slashItems.current.set(command.name, node); else slashItems.current.delete(command.name); }}
@@ -2351,9 +2374,10 @@ export function ChatComposer({
               }
             }}
             onClick={() => void runSlash(command)}
-          ><span className="chat-slash-name">/{command.name}</span>{command.badge ? <span className="chat-slash-badge">{command.badge}</span> : null}</button>;
+          ><span className="chat-slash-name">/{command.name}</span>{command.sourceBadges?.length ? <span className="chat-slash-sources">{command.sourceBadges.slice(0, 2).map(src => <span key={src.id} className="chat-slash-badge chat-slash-source-badge" data-source={src.id}><span className="chat-slash-source-dot" aria-hidden="true" />{src.label}</span>)}{command.sourceBadges.length > 2 ? <span className="chat-slash-badge chat-slash-source-more">+{command.sourceBadges.length - 2}</span> : null}</span> : command.badge ? <span className="chat-slash-badge">{command.badge}</span> : null}</button>;
         })
           : <div className="chat-slash-empty">{tr("没有匹配的命令", "No matching commands")}</div>}
+        </div>
       </div>, document.body)}
       {slashOpen && tooltipCommand && slashPosition && createPortal(<div
         className="chat-slash-tooltip"
@@ -2361,6 +2385,7 @@ export function ChatComposer({
         role="tooltip"
         style={{left:slashTooltipPosition?.left ?? 0,top:slashTooltipPosition?.top ?? 0,visibility:slashTooltipPosition ? 'visible' : 'hidden'}}>
         <span className="chat-slash-tooltip-desc">{tooltipRejectsArgs ? tr("此命令不接受附加内容", "This command takes no arguments") : tooltipCommand.description}</span>
+        {tooltipSourceSummary ? <span className="chat-slash-tooltip-source">{tooltipSourceSummary}</span> : null}
         {tooltipHint ? <span className="chat-slash-tooltip-hint">{tooltipHint}</span> : null}
       </div>, document.body)}
       {mascot}

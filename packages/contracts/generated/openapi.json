@@ -743,6 +743,9 @@
                     "$ref": "#/components/schemas/extensions.discover_local"
                   },
                   {
+                    "$ref": "#/components/schemas/extensions.slash_skills"
+                  },
+                  {
                     "$ref": "#/components/schemas/extensions.import_local"
                   },
                   {
@@ -13756,6 +13759,53 @@
           }
         }
       },
+      "extensions.slash_skills": {
+        "type": "object",
+        "required": [
+          "api_version",
+          "request_id",
+          "method",
+          "params"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "const": "1"
+          },
+          "request_id": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+          },
+          "method": {
+            "const": "extensions.slash_skills"
+          },
+          "params": {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "properties": {
+              "project_id": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9_-]{1,100}$"
+              },
+              "sources": {
+                "maxItems": 5,
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "agents",
+                    "codex",
+                    "claude",
+                    "dsh",
+                    "gemini"
+                  ]
+                }
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
       "extensions.import_local": {
         "type": "object",
         "required": [
@@ -20652,6 +20702,30 @@
                     "type": "boolean"
                   },
                   "file": {
+                    "type": "boolean"
+                  }
+                },
+                "additionalProperties": false
+              },
+              "slash_skill_sources": {
+                "type": "object",
+                "properties": {
+                  "agents": {
+                    "type": "boolean"
+                  },
+                  "codex": {
+                    "type": "boolean"
+                  },
+                  "claude": {
+                    "type": "boolean"
+                  },
+                  "dsh": {
+                    "type": "boolean"
+                  },
+                  "gemini": {
+                    "type": "boolean"
+                  },
+                  "imported": {
                     "type": "boolean"
                   }
                 },
@@ -29798,6 +29872,7 @@
     "extensions.history",
     "extensions.preview",
     "extensions.discover_local",
+    "extensions.slash_skills",
     "extensions.import_local",
     "extensions.set_providers",
     "extensions.probe_draft",

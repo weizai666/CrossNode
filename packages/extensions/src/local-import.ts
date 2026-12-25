@@ -513,6 +513,561 @@ export async function discoverLocalSkills(
 }
 
 // ---------------------------------------------------------------------------
+// Lightweight Multi-Directory Slash Skill Discovery
+// ---------------------------------------------------------------------------
+
+export const SLASH_SKILL_LOCAL_SOURCES = ['agents', 'codex', 'claude', 'dsh', 'gemini'] as const;
+export type SlashSkillLocalSource = (typeof SLASH_SKILL_LOCAL_SOURCES)[number];
+
+export type DiscoveredSlashSkillEntry = {
+  id: string;
+  name: string;
+  description: string;
+  version?: string;
+  source: SlashSkillLocalSource;
+  source_label: string;
+  sources: SlashSkillLocalSource[];
+  source_labels: string[];
+  source_paths: string[];
+  project_scoped: boolean;
+};
+
+export type DiscoverSlashSkillsOptions = {
+  home?: string;
+  env?: NodeJS.ProcessEnv;
+  projectRoot?: string;
+  sources?: readonly SlashSkillLocalSource[];
+};
+
+export type DiscoverSlashSkillsResult = {
+  skills: DiscoveredSlashSkillEntry[];
+  scanned_sources: SlashSkillLocalSource[];
+};
+
+const SLASH_SKILL_SCAN_CONCURRENCY = 24;
+const SLASH_SKILL_IGNORED_DIRS = new Set(['.git', 'node_modules', '.system']);
+
+function pathCompareKey(filePath: string): string {
+  const resolved = path.resolve(filePath);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (true) {
+        const current = nextIndex++;
+        if (current >= items.length) return;
+        results[current] = await worker(items[current]!, current);
+      }
+    }),
+  );
+  return results;
+}
+
+export async function discoverSlashSkills(
+  options: DiscoverSlashSkillsOptions = {},
+): Promise<DiscoverSlashSkillsResult> {
+  const scannedSources: SlashSkillLocalSource[] =
+    options.sources === undefined
+      ? [...SLASH_SKILL_LOCAL_SOURCES]
+      : SLASH_SKILL_LOCAL_SOURCES.filter((source) => options.sources!.includes(source));
+
+  if (scannedSources.length === 0) {
+    return { skills: [], scanned_sources: [] };
+  }
+
+  const home = options.home ?? os.homedir();
+  const env = options.env ?? process.env;
+  const projectRoot = options.projectRoot?.trim() || undefined;
+  const sourceSet = new Set<SlashSkillLocalSource>(scannedSources);
+
+  type SlashSkillRoot = {
+    dir: string;
+    source: SlashSkillLocalSource;
+    label: string;
+    projectScoped: boolean;
+  };
+
+  const roots: SlashSkillRoot[] = [];
+
+  if (sourceSet.has('agents')) {
+    if (projectRoot) {
+      roots.push(
+        {
+          dir: path.join(projectRoot, '.agents', 'skills'),
+          source: 'agents',
+          label: '.agents',
+          projectScoped: true,
+        },
+        {
+          dir: path.join(projectRoot, '.agent', 'skills'),
+          source: 'agents',
+          label: '.agent',
+          projectScoped: true,
+        },
+      );
+    }
+    roots.push(
+      {
+        dir: path.join(home, '.agents', 'skills'),
+        source: 'agents',
+        label: '.agents',
+        projectScoped: false,
+      },
+      {
+        dir: path.join(home, '.agent', 'skills'),
+        source: 'agents',
+        label: '.agent',
+        projectScoped: false,
+      },
+    );
+  }
+
+  if (sourceSet.has('codex')) {
+    const codexDir = env.CODEX_HOME?.trim() || path.join(home, '.codex');
+    if (projectRoot) {
+      roots.push({
+        dir: path.join(projectRoot, '.codex', 'skills'),
+        source: 'codex',
+        label: '.codex',
+        projectScoped: true,
+      });
+    }
+    roots.push({
+      dir: path.join(codexDir, 'skills'),
+      source: 'codex',
+      label: '.codex',
+      projectScoped: false,
+    });
+  }
+
+  if (sourceSet.has('claude')) {
+    const claudeDir = env.CLAUDE_CONFIG_DIR?.trim() || path.join(home, '.claude');
+    if (projectRoot) {
+      roots.push({
+        dir: path.join(projectRoot, '.claude', 'skills'),
+        source: 'claude',
+        label: '.claude',
+        projectScoped: true,
+      });
+    }
+    roots.push({
+      dir: path.join(claudeDir, 'skills'),
+      source: 'claude',
+      label: '.claude',
+      projectScoped: false,
+    });
+  }
+
+  if (sourceSet.has('dsh')) {
+    const dshDir = env.DSH_HOME?.trim() || path.join(home, '.dsh');
+    if (projectRoot) {
+      roots.push({
+        dir: path.join(projectRoot, '.dsh', 'skills'),
+        source: 'dsh',
+        label: '.dsh',
+        projectScoped: true,
+      });
+    }
+    roots.push({
+      dir: path.join(dshDir, 'skills'),
+      source: 'dsh',
+      label: '.dsh',
+      projectScoped: false,
+    });
+  }
+
+  if (sourceSet.has('gemini')) {
+    const geminiDir = env.GEMINI_HOME?.trim() || path.join(home, '.gemini');
+    if (projectRoot) {
+      roots.push({
+        dir: path.join(projectRoot, '.gemini', 'skills'),
+        source: 'gemini',
+        label: '.gemini',
+        projectScoped: true,
+      });
+    }
+    roots.push(
+      {
+        dir: path.join(geminiDir, 'skills'),
+        source: 'gemini',
+        label: '.gemini',
+        projectScoped: false,
+      },
+      {
+        dir: path.join(geminiDir, 'antigravity', 'skills'),
+        source: 'gemini',
+        label: '.gemini',
+        projectScoped: false,
+      },
+      {
+        dir: path.join(geminiDir, 'antigravity', 'global_skills'),
+        source: 'gemini',
+        label: '.gemini',
+        projectScoped: false,
+      },
+      {
+        dir: path.join(geminiDir, 'antigravity-cli', 'skills'),
+        source: 'gemini',
+        label: '.gemini',
+        projectScoped: false,
+      },
+    );
+
+    const pluginsDir = path.join(geminiDir, 'config', 'plugins');
+    const pluginsStat = await statSafe(pluginsDir);
+    if (pluginsStat?.isDirectory()) {
+      let pluginEntries: Array<{ name: string }> = [];
+      try {
+        pluginEntries = await fs.readdir(pluginsDir, { withFileTypes: true });
+      } catch {
+        pluginEntries = [];
+      }
+      pluginEntries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const pluginEntry of pluginEntries) {
+        if (SLASH_SKILL_IGNORED_DIRS.has(pluginEntry.name)) continue;
+        const pluginPath = path.join(pluginsDir, pluginEntry.name);
+        const pluginStat = await statSafe(pluginPath);
+        if (!pluginStat?.isDirectory()) continue;
+        roots.push({
+          dir: path.join(pluginPath, 'skills'),
+          source: 'gemini',
+          label: '.gemini',
+          projectScoped: false,
+        });
+      }
+    }
+
+    roots.push(
+      {
+        dir: path.join(geminiDir, 'antigravity', 'builtin', 'skills'),
+        source: 'gemini',
+        label: '.gemini',
+        projectScoped: false,
+      },
+      {
+        dir: path.join(geminiDir, 'antigravity-cli', 'builtin', 'skills'),
+        source: 'gemini',
+        label: '.gemini',
+        projectScoped: false,
+      },
+      {
+        dir: path.join(geminiDir, 'crossnode', 'builtin', 'skills'),
+        source: 'gemini',
+        label: '.gemini',
+        projectScoped: false,
+      },
+    );
+  }
+
+  type Level1Child = {
+    root: SlashSkillRoot;
+    rootIndex: number;
+    childPath: string;
+  };
+
+  const rootChildLists = await mapWithConcurrency(
+    roots,
+    SLASH_SKILL_SCAN_CONCURRENCY,
+    async (root, rootIndex): Promise<Level1Child[]> => {
+      const rootStat = await statSafe(root.dir);
+      if (!rootStat?.isDirectory()) return [];
+      let children;
+      try {
+        children = await fs.readdir(root.dir, { withFileTypes: true });
+      } catch {
+        return [];
+      }
+      children.sort((a, b) => a.name.localeCompare(b.name));
+      const out: Level1Child[] = [];
+      for (const child of children) {
+        if (SLASH_SKILL_IGNORED_DIRS.has(child.name)) continue;
+        out.push({ root, rootIndex, childPath: path.join(root.dir, child.name) });
+      }
+      return out;
+    },
+  );
+  const level1Children = rootChildLists.flat();
+
+  type CandidateDir = {
+    root: SlashSkillRoot;
+    rootIndex: number;
+    skillDir: string;
+    skillMdPath: string;
+  };
+
+  const candidateGroups = await mapWithConcurrency(
+    level1Children,
+    SLASH_SKILL_SCAN_CONCURRENCY,
+    async (item): Promise<CandidateDir[]> => {
+      const childStat = await statSafe(item.childPath);
+      if (!childStat?.isDirectory()) return [];
+      const directSkillMdPath = path.join(item.childPath, 'SKILL.md');
+      const directSkillMd = await statSafe(directSkillMdPath);
+      if (directSkillMd?.isFile()) {
+        if (directSkillMd.size === 0 || directSkillMd.size > MAX_SKILL_FILE_BYTES) return [];
+        return [
+          {
+            root: item.root,
+            rootIndex: item.rootIndex,
+            skillDir: item.childPath,
+            skillMdPath: directSkillMdPath,
+          },
+        ];
+      }
+      let grandChildren;
+      try {
+        grandChildren = await fs.readdir(item.childPath, { withFileTypes: true });
+      } catch {
+        return [];
+      }
+      grandChildren.sort((a, b) => a.name.localeCompare(b.name));
+      const out: CandidateDir[] = [];
+      for (const grand of grandChildren) {
+        if (SLASH_SKILL_IGNORED_DIRS.has(grand.name)) continue;
+        const grandPath = path.join(item.childPath, grand.name);
+        const grandStat = await statSafe(grandPath);
+        if (!grandStat?.isDirectory()) continue;
+        const grandSkillMdPath = path.join(grandPath, 'SKILL.md');
+        const grandSkillMd = await statSafe(grandSkillMdPath);
+        if (
+          grandSkillMd?.isFile() &&
+          grandSkillMd.size > 0 &&
+          grandSkillMd.size <= MAX_SKILL_FILE_BYTES
+        ) {
+          out.push({
+            root: item.root,
+            rootIndex: item.rootIndex,
+            skillDir: grandPath,
+            skillMdPath: grandSkillMdPath,
+          });
+        }
+      }
+      return out;
+    },
+  );
+  const candidateDirs = candidateGroups.flat();
+
+  type ScannedSlashCandidate = {
+    root: SlashSkillRoot;
+    rootIndex: number;
+    resolvedDir: string;
+    folderName: string;
+    folderId: string;
+    realKey: string;
+    name: string;
+    canonicalKey: string;
+    description: string;
+    hasFrontmatterDescription: boolean;
+    version?: string;
+  };
+
+  const scannedRaw = await mapWithConcurrency(
+    candidateDirs,
+    SLASH_SKILL_SCAN_CONCURRENCY,
+    async (candidate): Promise<ScannedSlashCandidate | null> => {
+      const [real, markdown] = await Promise.all([
+        realpathSafe(candidate.skillDir),
+        fs.readFile(candidate.skillMdPath, 'utf8').catch(() => null),
+      ]);
+      if (markdown === null || !markdown.trim()) return null;
+      if (Buffer.byteLength(markdown, 'utf8') > MAX_SKILL_FILE_BYTES) return null;
+
+      const folderName = path.basename(candidate.skillDir);
+      const folderId = sanitizeExtensionId(folderName);
+      const fm = parseSkillFrontmatter(markdown);
+      const cleanFmName = fm.name ? fm.name.trim().replace(/^\/+/, '') : '';
+      const name = (cleanFmName && !/\s/.test(cleanFmName) ? cleanFmName : folderId).slice(0, 200);
+      const hasFrontmatterDescription = Boolean(fm.description?.trim());
+      const description = (fm.description || fallbackDescriptionFromMarkdown(markdown, name))
+        .trim()
+        .slice(0, 4000);
+      const version = fm.version?.trim() ? fm.version.trim().slice(0, 100) : undefined;
+
+      return {
+        root: candidate.root,
+        rootIndex: candidate.rootIndex,
+        resolvedDir: path.resolve(candidate.skillDir),
+        folderName,
+        folderId,
+        realKey: pathCompareKey(real),
+        name,
+        canonicalKey: name.toLowerCase(),
+        description,
+        hasFrontmatterDescription,
+        ...(version ? { version } : {}),
+      };
+    },
+  );
+
+  const candidates = scannedRaw.filter((item): item is ScannedSlashCandidate => item !== null);
+  candidates.sort((a, b) => {
+    if (a.rootIndex !== b.rootIndex) return a.rootIndex - b.rootIndex;
+    const aExact = a.folderId.toLowerCase() === a.canonicalKey ? 0 : 1;
+    const bExact = b.folderId.toLowerCase() === b.canonicalKey ? 0 : 1;
+    if (aExact !== bExact) return aExact - bExact;
+    const folderCmp = a.folderName.localeCompare(b.folderName);
+    if (folderCmp !== 0) return folderCmp;
+    return a.resolvedDir.localeCompare(b.resolvedDir);
+  });
+
+  type SlashEntryAcc = {
+    id: string;
+    name: string;
+    description: string;
+    hasFrontmatterDescription: boolean;
+    version?: string;
+    sourceLabelsBySource: Map<SlashSkillLocalSource, string>;
+    sourcePaths: string[];
+    sourcePathKeys: Set<string>;
+    projectScoped: boolean;
+    folderNamesByRoot: Map<string, Set<string>>;
+  };
+
+  const entries: SlashEntryAcc[] = [];
+  const byRealPath = new Map<string, SlashEntryAcc>();
+  const byCanonicalKey = new Map<string, SlashEntryAcc>();
+  const usedEntryNames = new Set<string>();
+
+  const recordOrigin = (target: SlashEntryAcc, item: ScannedSlashCandidate) => {
+    byRealPath.set(item.realKey, target);
+    const rootKey = pathCompareKey(item.root.dir);
+    let folders = target.folderNamesByRoot.get(rootKey);
+    if (!folders) {
+      folders = new Set();
+      target.folderNamesByRoot.set(rootKey, folders);
+    }
+    folders.add(item.folderName);
+  };
+
+  const mergeInto = (target: SlashEntryAcc, item: ScannedSlashCandidate) => {
+    const prevLabel = target.sourceLabelsBySource.get(item.root.source);
+    if (!prevLabel) {
+      target.sourceLabelsBySource.set(item.root.source, item.root.label);
+    } else if (
+      item.root.source === 'agents' &&
+      prevLabel === '.agent' &&
+      item.root.label === '.agents'
+    ) {
+      target.sourceLabelsBySource.set(item.root.source, '.agents');
+    }
+    const pathKey = pathCompareKey(item.resolvedDir);
+    if (!target.sourcePathKeys.has(pathKey)) {
+      target.sourcePathKeys.add(pathKey);
+      target.sourcePaths.push(item.resolvedDir);
+    }
+    if (item.root.projectScoped) target.projectScoped = true;
+    if (!target.hasFrontmatterDescription && item.hasFrontmatterDescription && item.description) {
+      target.description = item.description;
+      target.hasFrontmatterDescription = true;
+    } else if (!target.description && item.description) {
+      target.description = item.description;
+    }
+    if (!target.version && item.version) {
+      target.version = item.version;
+    }
+    recordOrigin(target, item);
+  };
+
+  const createEntry = (
+    item: ScannedSlashCandidate,
+    id: string,
+    name: string,
+  ): SlashEntryAcc => {
+    const acc: SlashEntryAcc = {
+      id,
+      name,
+      description: item.description,
+      hasFrontmatterDescription: item.hasFrontmatterDescription,
+      ...(item.version ? { version: item.version } : {}),
+      sourceLabelsBySource: new Map([[item.root.source, item.root.label]]),
+      sourcePaths: [item.resolvedDir],
+      sourcePathKeys: new Set([pathCompareKey(item.resolvedDir)]),
+      projectScoped: item.root.projectScoped,
+      folderNamesByRoot: new Map(),
+    };
+    recordOrigin(acc, item);
+    entries.push(acc);
+    usedEntryNames.add(name.toLowerCase());
+    return acc;
+  };
+
+  for (const item of candidates) {
+    const existingByReal = byRealPath.get(item.realKey);
+    if (existingByReal) {
+      mergeInto(existingByReal, item);
+      continue;
+    }
+
+    const existingByName = byCanonicalKey.get(item.canonicalKey);
+    if (existingByName) {
+      const rootKey = pathCompareKey(item.root.dir);
+      const foldersInSameRoot = existingByName.folderNamesByRoot.get(rootKey);
+      const isSameRootDifferentFolder =
+        existingByName.sourceLabelsBySource.has(item.root.source) &&
+        foldersInSameRoot !== undefined &&
+        !foldersInSameRoot.has(item.folderName);
+
+      if (!isSameRootDifferentFolder) {
+        mergeInto(existingByName, item);
+        continue;
+      }
+
+      let standaloneId = item.folderId;
+      let standaloneKey = standaloneId.toLowerCase();
+      if (usedEntryNames.has(standaloneKey)) {
+        let suffix = 2;
+        while (usedEntryNames.has(`${standaloneKey}-${suffix}`)) suffix++;
+        standaloneId = `${standaloneId}-${suffix}`;
+        standaloneKey = standaloneId.toLowerCase();
+      }
+      const standalone = createEntry(item, standaloneId, standaloneId);
+      if (!byCanonicalKey.has(standaloneKey)) {
+        byCanonicalKey.set(standaloneKey, standalone);
+      }
+      continue;
+    }
+
+    const created = createEntry(item, item.folderId, item.name);
+    byCanonicalKey.set(item.canonicalKey, created);
+  }
+
+  const skills: DiscoveredSlashSkillEntry[] = entries.map((acc) => {
+    const orderedSources = SLASH_SKILL_LOCAL_SOURCES.filter((source) =>
+      acc.sourceLabelsBySource.has(source),
+    );
+    const orderedLabels = orderedSources.map((source) => acc.sourceLabelsBySource.get(source)!);
+    return {
+      id: acc.id,
+      name: acc.name,
+      description: acc.description,
+      ...(acc.version ? { version: acc.version } : {}),
+      source: orderedSources[0]!,
+      source_label: orderedLabels[0]!,
+      sources: orderedSources,
+      source_labels: orderedLabels,
+      source_paths: acc.sourcePaths,
+      project_scoped: acc.projectScoped,
+    };
+  });
+
+  skills.sort((a, b) => a.name.localeCompare(b.name));
+  return {
+    skills,
+    scanned_sources: scannedSources,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Local MCP Discovery, TOML Parser (Codex), JSON Snippet Parser & PATH Resolve
 // ---------------------------------------------------------------------------
 

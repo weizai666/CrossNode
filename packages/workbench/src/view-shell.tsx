@@ -1,4 +1,5 @@
 import { hydrateWordWrap } from './ui-word-wrap.tsx';
+import { hydrateSlashSkillScope } from './lib-slash-skill-scope.ts';
 import { handleAgentUpdateEvent } from './lib-agent-updates.ts';
 import { useAgentProfiles } from './lib-catalog-resources.ts';
 import { useLiveResource } from './lib-live-resource.ts';
@@ -344,6 +345,7 @@ export function App() {
     const data = lastPosition.data;
     if (!data || typeof data !== 'object') return;
     hydrateWordWrap(data.word_wrap);
+    hydrateSlashSkillScope(data.slash_skill_sources);
     if (
       !(
         'reply_font_style' in data ||

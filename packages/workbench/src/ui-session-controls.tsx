@@ -23,9 +23,17 @@ import { modelCatalogLookupProfile } from './lib-model-catalog-profile.ts';
 import { codexFastChoice, selectedCatalogModel } from './lib-model-display.ts';
 import { buildConversationUpdateParams, updateConversationWithRebase } from './sessions/quick-settings.ts';
 import {
-  buildExtensionSkillSlashCommands,
+  buildComposerSkillSlashCommands,
   KNOWN_SLASH_COMMAND_LABELS,
 } from './lib-composer-slash.ts';
+import {
+  enabledLocalSlashSkillSources,
+  resetSlashSkillScope,
+  setSlashSkillSourceEnabled,
+  useSlashSkillScope,
+  type SlashSkillLocalSource,
+} from './lib-slash-skill-scope.ts';
+import { SlashSkillScopeBar } from './ui-slash-skill-scope.tsx';
 
 function nativeSlashLabel(name: string, fallback: string): string {
   const entry = KNOWN_SLASH_COMMAND_LABELS[name.toLowerCase()];
@@ -33,6 +41,7 @@ function nativeSlashLabel(name: string, fallback: string): string {
 }
 
 type ExtensionPreviewData = Data<'extensions.preview'>;
+type SlashSkillsData = Data<'extensions.slash_skills'>;
 type ExtensionProvider = 'claude' | 'codex' | 'dsh' | 'antigravity' | 'minimax' | 'zcode' | 'grok' | 'pi';
 const VALID_EXTENSION_PROVIDERS = new Set<ExtensionProvider>([
   'claude',
@@ -48,6 +57,7 @@ const VALID_EXTENSION_PROVIDERS = new Set<ExtensionProvider>([
 const EXT_SKILL_CACHE_MAX = 64;
 const EXT_SKILL_CACHE_TTL_MS = 30_000;
 const extSkillPreviewCache = new Map<string, { data: ExtensionPreviewData; at: number }>();
+const localSlashSkillsCache = new Map<string, { data: SlashSkillsData; at: number }>();
 
 function peekExtensionPreviewCache(key: string): { data: ExtensionPreviewData; fresh: boolean } | undefined {
   const entry = extSkillPreviewCache.get(key);
@@ -65,6 +75,24 @@ function setExtensionPreviewCache(key: string, data: ExtensionPreviewData): void
     if (oldest !== undefined) extSkillPreviewCache.delete(oldest);
   }
   extSkillPreviewCache.set(key, { data, at: Date.now() });
+}
+
+function peekLocalSlashSkillsCache(key: string): { data: SlashSkillsData; fresh: boolean } | undefined {
+  const entry = localSlashSkillsCache.get(key);
+  if (!entry) return undefined;
+  localSlashSkillsCache.delete(key);
+  localSlashSkillsCache.set(key, entry);
+  return { data: entry.data, fresh: Date.now() - entry.at < EXT_SKILL_CACHE_TTL_MS };
+}
+
+function setLocalSlashSkillsCache(key: string, data: SlashSkillsData): void {
+  if (localSlashSkillsCache.has(key)) {
+    localSlashSkillsCache.delete(key);
+  } else if (localSlashSkillsCache.size >= EXT_SKILL_CACHE_MAX) {
+    const oldest = localSlashSkillsCache.keys().next().value;
+    if (oldest !== undefined) localSlashSkillsCache.delete(oldest);
+  }
+  localSlashSkillsCache.set(key, { data, at: Date.now() });
 }
 
 type Conversation = Data<'conversations.get'>;
@@ -154,7 +182,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     label: string,
     toastMessage: string,
   ) => Promise<boolean>;
-  children: (controls: { modeIndicator: ReactNode; busy: boolean; slashCommands: SlashCommand[] }) => ReactNode;
+  children: (controls: { modeIndicator: ReactNode; busy: boolean; slashCommands: SlashCommand[]; slashMenuHeader: ReactNode }) => ReactNode;
 }) {
   const chatLocale = useChatLocale();
   const capabilities = useCapabilities();
@@ -325,6 +353,80 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     extensionAgentProfileId,
     systemTick,
   ]);
+  const slashSkillScope = useSlashSkillScope();
+  const enabledLocalSourcesKey = enabledLocalSlashSkillSources(slashSkillScope).join(',');
+  const enabledLocalSources = useMemo<SlashSkillLocalSource[]>(
+    () => (enabledLocalSourcesKey ? (enabledLocalSourcesKey.split(',') as SlashSkillLocalSource[]) : []),
+    [enabledLocalSourcesKey],
+  );
+  const localSkillsKey = enabledLocalSourcesKey
+    ? `${c.project_id ?? '__none__'}\0${enabledLocalSourcesKey}`
+    : null;
+  const [localSkillsState, setLocalSkillsState] = useState<{
+    projectId: string | undefined;
+    data: SlashSkillsData | null;
+  }>(() => ({
+    projectId: c.project_id,
+    data: localSkillsKey ? (peekLocalSlashSkillsCache(localSkillsKey)?.data ?? null) : null,
+  }));
+  const [localSkillsLoading, setLocalSkillsLoading] = useState(false);
+  const lastLocalSkillsSignalRef = useRef(systemTick);
+  useEffect(() => {
+    const signalChanged = lastLocalSkillsSignalRef.current !== systemTick;
+    lastLocalSkillsSignalRef.current = systemTick;
+    if (!localSkillsKey || enabledLocalSources.length === 0) {
+      setLocalSkillsState({
+        projectId: c.project_id,
+        data: { skills: [], scanned_sources: [] },
+      });
+      setLocalSkillsLoading(false);
+      return;
+    }
+    const cached = peekLocalSlashSkillsCache(localSkillsKey);
+    if (cached) {
+      setLocalSkillsState({ projectId: c.project_id, data: cached.data });
+      if (!signalChanged && cached.fresh) {
+        setLocalSkillsLoading(false);
+        return;
+      }
+    } else {
+      // Clear stale project skills immediately on project switch; keep current project's list
+      // while toggling sources so narrowing filters applies at 0ms without visual flicker.
+      setLocalSkillsState((prev) =>
+        prev.projectId === c.project_id ? prev : { projectId: c.project_id, data: null },
+      );
+    }
+    const controller = new AbortController();
+    setLocalSkillsLoading(!cached);
+    read(
+      'extensions.slash_skills',
+      {
+        ...(c.project_id ? { project_id: c.project_id } : {}),
+        sources: enabledLocalSources,
+      },
+      controller.signal,
+    )
+      .then((data) => {
+        if (controller.signal.aborted) return;
+        const normalized: SlashSkillsData | null =
+          data && Array.isArray(data.skills) ? data : null;
+        if (normalized) setLocalSlashSkillsCache(localSkillsKey, normalized);
+        setLocalSkillsState({ projectId: c.project_id, data: normalized });
+        setLocalSkillsLoading(false);
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        if (!cached) {
+          setLocalSkillsState((prev) =>
+            prev.projectId === c.project_id ? prev : { projectId: c.project_id, data: null },
+          );
+        }
+        setLocalSkillsLoading(false);
+      });
+    return () => controller.abort();
+  }, [c.project_id, localSkillsKey, enabledLocalSources, systemTick]);
+  const localSlashSkills =
+    localSkillsState.projectId === c.project_id ? localSkillsState.data : null;
   const catalogKey = (isAntigravity || codexFast) && c.agent_profile
     ? modelCatalogKey(modelCatalogLookupProfile(c.agent_profile))
     : null;
@@ -690,12 +792,26 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
   const extensionSkillCommands = useMemo(
     () => {
       void chatLocale;
-      return buildExtensionSkillSlashCommands(extPreview, baseSlashCommands, { blocked });
+      return buildComposerSkillSlashCommands({
+        localSkills: localSlashSkills?.skills,
+        preview: extPreview,
+        existingCommands: baseSlashCommands,
+        scope: slashSkillScope,
+        blocked,
+      });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [extPreview, existingCommandKey, blocked, chatLocale],
+    [localSlashSkills, extPreview, existingCommandKey, slashSkillScope, blocked, chatLocale],
   );
   const slashCommands: SlashCommand[] = [...baseSlashCommands, ...extensionSkillCommands];
+  const slashMenuHeader = (
+    <SlashSkillScopeBar
+      scope={slashSkillScope}
+      loading={localSkillsLoading}
+      onToggle={setSlashSkillSourceEnabled}
+      onReset={resetSlashSkillScope}
+    />
+  );
 
   return <>
     {g ? <div className="session-goal" data-status={g.status}>
@@ -716,7 +832,7 @@ export function ConversationControls({ conversation: c, nativeCapabilities, acti
     {pending.map(intent => <Notice key={intent.requestId} tone="unknown" title={tr("会话操作尚未确认", "Conversation operation unconfirmed")} action={
       <Button small disabled={!!action.busy} onClick={() => void run('reconcile', async () => { await replayIntent(intent); action.clear(); })}>{tr("按原编号核对", "Check original request ID")}</Button>
     } />)}
-    {children({ modeIndicator, busy, slashCommands })}
+    {children({ modeIndicator, busy, slashCommands, slashMenuHeader })}
   </>;
 }
 
