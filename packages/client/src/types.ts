@@ -199,6 +199,11 @@ export type ProjectRoot = {
     repo: string | null;
   } | null;
 };
+export type ProjectSandboxMode =
+  | 'unrestricted'
+  | 'host_contained'
+  | 'workspace_sandbox'
+  | 'strict_offline';
 export type ProjectSummary = {
   id: string;
   name: string;
@@ -209,7 +214,7 @@ export type ProjectSummary = {
   node_id: string;
   open: boolean;
   created_at: string;
-  sandbox_mode?: 'host_contained' | 'workspace_sandbox' | 'strict_offline' | null;
+  sandbox_mode?: ProjectSandboxMode | null;
   allow_project_env_files?: boolean;
   git_summary?: ProjectGitSummary | null;
   active_worktree_count?: number;

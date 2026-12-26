@@ -2,6 +2,7 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { fail, toolSchemas, type CommandProfile } from '../../contracts/src/index.ts';
+import { commandShell } from './command-shell.ts';
 import { inside } from './files.ts';
 
 export type NodeCommandProfile = Omit<CommandProfile, 'timeout_ms'> & { timeout_ms: number | null };
@@ -17,6 +18,7 @@ export interface ResolvedNodeCommand {
   executable: string;
   cwd: string;
   prefixArgs: string[];
+  argsFrozen?: boolean;
   shimName?: string;
 }
 
@@ -224,6 +226,81 @@ export async function resolveNodeCmdShim(
   };
 }
 
+function quoteCmdToken(token: string): string {
+  if (!token) return '""';
+  if (!/[\s"&|<>^()=;,!]/.test(token)) return token;
+  return '"' + token.replaceAll('"', '""') + '"';
+}
+
+function formatCmdBatchCommandLine(scriptPath: string, userArgs: readonly string[]): string {
+  const quotedScript = '"' + scriptPath.replaceAll('"', '""') + '"';
+  if (userArgs.length === 0) return quotedScript;
+  return [quotedScript, ...userArgs.map(quoteCmdToken)].join(' ');
+}
+
+async function resolveWindowsCmdExe(env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  const comspec = environmentValue('COMSPEC', env);
+  const candidates = [
+    ...(comspec && path.win32.isAbsolute(comspec) ? [comspec] : []),
+    path.win32.join(environmentValue('SYSTEMROOT', env) ?? 'C:\\Windows', 'System32', 'cmd.exe'),
+  ];
+  for (const candidate of candidates) {
+    try {
+      if ((await fs.stat(candidate)).isFile()) return await fs.realpath(candidate);
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return candidates[candidates.length - 1];
+}
+
+async function resolveUnrestrictedWindowsScript(
+  resolved: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ executable: string; prefixArgs: string[]; wrapCmdBatch?: string } | null> {
+  const ext = path.extname(resolved).toLowerCase();
+  if (ext === '.cmd' || ext === '.bat') {
+    return {
+      executable: await resolveWindowsCmdExe(env),
+      prefixArgs: ['/d', '/s', '/c'],
+      wrapCmdBatch: resolved,
+    };
+  }
+  if (ext === '.ps1') {
+    const shell = await commandShell({ env });
+    return {
+      executable: await fs.realpath(shell.executable).catch(() => shell.executable),
+      prefixArgs: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', resolved],
+    };
+  }
+  if (ext === '.vbs' || ext === '.vbe' || ext === '.wsf' || ext === '.wsh') {
+    const cscript = path.win32.join(
+      environmentValue('SYSTEMROOT', env) ?? 'C:\\Windows',
+      'System32',
+      'cscript.exe',
+    );
+    try {
+      if ((await fs.stat(cscript)).isFile()) {
+        return {
+          executable: await fs.realpath(cscript),
+          prefixArgs: ['//Nologo', resolved],
+        };
+      }
+    } catch {
+      // Fall through if cscript is absent.
+    }
+  }
+  if (ext === '.js' || ext === '.jse') {
+    try {
+      const resolvedNode = await executablePath('node', env, false, false);
+      return { executable: resolvedNode.executable, prefixArgs: [resolved] };
+    } catch {
+      // Fall through if node is unavailable on PATH.
+    }
+  }
+  return null;
+}
+
 /** Resolve only on the execution Host. Never use a shell, the caller's PATH or
  * implicit current-directory lookup. Return the real absolute target so it can
  * be frozen in the approval envelope before execution. */
@@ -231,7 +308,8 @@ async function executablePath(
   name: string,
   env: NodeJS.ProcessEnv = process.env,
   allowCmdShim = true,
-): Promise<{ executable: string; prefixArgs: string[]; shimName?: string }> {
+  unrestricted = false,
+): Promise<{ executable: string; prefixArgs: string[]; shimName?: string; wrapCmdBatch?: string }> {
   const absolute = path.isAbsolute(name);
   if (!absolute && (!name || /[\\/:]/.test(name)))
     fail('INVALID_REQUEST', 'Use a bare program name from the execution node PATH, or an absolute executable path; relative executable paths are not supported.');
@@ -251,6 +329,10 @@ async function executablePath(
         if (allowCmdShim && /\.cmd$/i.test(resolved)) {
           const shim = await resolveNodeCmdShim(resolved, env);
           if (shim) return shim;
+        }
+        if (unrestricted) {
+          const wrapped = await resolveUnrestrictedWindowsScript(resolved, env);
+          if (wrapped) return wrapped;
         }
         fail(
           'INVALID_REQUEST',
@@ -278,16 +360,19 @@ export async function resolveNodeCommand(
   projectRoot: string,
   workspaceJailed = false,
   files?: import('./files.ts').Files,
+  options?: { unrestricted?: boolean },
 ): Promise<ResolvedNodeCommand> {
   const args = toolSchemas.commands_exec.parse(input);
+  const unrestricted = options?.unrestricted === true;
   let cwd = args.cwd ?? projectRoot;
   if (!path.isAbsolute(cwd)) fail('INVALID_REQUEST','The working directory must be an absolute path on the execution node.');
   if (args.executable.includes('\0') || cwd.includes('\0') || args.args.some(value=>value.includes('\0')))
     fail('INVALID_REQUEST','Executable, directory and arguments cannot contain NUL.');
-  const matchedExtraRoot = files?.extraRoot(cwd);
+  const matchedExtraRoot = unrestricted ? undefined : files?.extraRoot(cwd);
   if (matchedExtraRoot && files) cwd = await files.resolve(cwd, false, true);
   const allowedRoot = matchedExtraRoot ?? projectRoot;
-  const realAllowedRoot = workspaceJailed ? await fs.realpath(allowedRoot) : undefined;
+  const effectiveJailed = workspaceJailed && !unrestricted;
+  const realAllowedRoot = effectiveJailed ? await fs.realpath(allowedRoot) : undefined;
   if (realAllowedRoot && args.cwd !== undefined && !pathInside(allowedRoot, cwd) && !pathInside(realAllowedRoot, cwd)) {
     fail('SCOPE_DENIED', 'Command working directory must stay within the assigned workspace.');
   }
@@ -306,16 +391,20 @@ export async function resolveNodeCommand(
     }
     cwd = realCwd;
   }
-  const resolved = await executablePath(args.executable);
+  const resolved = await executablePath(args.executable, process.env, true, unrestricted);
+  const profileArgs = resolved.wrapCmdBatch
+    ? [...resolved.prefixArgs, formatCmdBatchCommandLine(resolved.wrapCmdBatch, args.args)]
+    : [...resolved.prefixArgs, ...args.args];
   return {
     cwd,
     executable: resolved.executable,
     prefixArgs: resolved.prefixArgs,
+    ...(resolved.wrapCmdBatch ? { argsFrozen: true } : {}),
     ...(resolved.shimName ? { shimName: resolved.shimName } : {}),
     profile: {
       id: 'node-command',
       executable: resolved.executable,
-      args: [...resolved.prefixArgs, ...args.args],
+      args: profileArgs,
       timeout_ms: args.timeout_ms,
       max_output_bytes: args.max_output_bytes,
     },

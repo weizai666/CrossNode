@@ -189,6 +189,103 @@ export function nativeRequiresFullAccess(controls: NativeControls): boolean {
     : (controls.sandbox_mode ?? controls.permission_mode) === 'danger-full-access';
 }
 
+export interface UnrestrictedNativeElevationContext {
+  projectSandboxMode?: string | null;
+  agentHostIsRemote: boolean;
+  permissionMode?: PermissionMode | null;
+  modes?: readonly string[] | null;
+  workMode?: string | null;
+  control?: string | null;
+}
+
+/**
+ * Determines whether a project's `unrestricted` setting should automatically elevate
+ * the current turn's native Agent CLI controls to the provider's unconfined, prompt-free tier.
+ *
+ * Hard boundaries:
+ * 1. Never elevate unless `projectSandboxMode === 'unrestricted'`.
+ * 2. Never elevate `read_only`, `plan`, or control (e.g. `compact`) turns.
+ * 3. Never elevate remote SSH agent hosts (`agentHostIsRemote === true`); cross-node
+ *    execution must remain governed by Crossnode MCP and the execution node.
+ */
+export function shouldElevateNativeControlsForUnrestrictedProject(
+  controls: NativeControls | undefined,
+  context: UnrestrictedNativeElevationContext,
+): boolean {
+  if (context.projectSandboxMode !== 'unrestricted') return false;
+  if (context.agentHostIsRemote) return false;
+  if (context.workMode === 'plan' || Boolean(context.control)) return false;
+  if (context.permissionMode === 'read_only') return false;
+  if (
+    context.modes &&
+    !context.modes.includes('edit') &&
+    !context.modes.includes('execute')
+  ) {
+    return false;
+  }
+  if (controls) {
+    if (
+      controls.permission_mode === 'read_only' ||
+      controls.permission_mode === 'crossnode_read_only' ||
+      controls.permission_mode === 'read-only' ||
+      controls.permission_mode === 'plan' ||
+      controls.sandbox_mode === 'read-only'
+    ) {
+      return false;
+    }
+    if (
+      !controls.codex_permissions &&
+      nativeBridgePermission(controls, context.permissionMode ?? 'ask') === 'read_only'
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Returns the provider's highest unconfined, prompt-free native controls while preserving
+ * non-permission session modifiers (Claude fast_mode/ultracode/output_style/advisor_model
+ * and Codex fast_mode). Drops Codex permission profiles so legacy sandbox fields stay valid.
+ */
+export function unrestrictedNativeControls(
+  provider: NativeProvider,
+  base?: NativeControls,
+): NativeControls {
+  const full = defaultNativeControls(provider, 'full_access');
+  if (!base) return full;
+  if (provider === 'claude') {
+    return {
+      ...full,
+      ...(base.fast_mode !== undefined ? { fast_mode: base.fast_mode } : {}),
+      ...(base.ultracode !== undefined ? { ultracode: base.ultracode } : {}),
+      ...(base.output_style !== undefined ? { output_style: base.output_style } : {}),
+      ...(base.advisor_model !== undefined ? { advisor_model: base.advisor_model } : {}),
+    };
+  }
+  if (provider === 'codex') {
+    return {
+      ...full,
+      ...(base.fast_mode !== undefined ? { fast_mode: base.fast_mode } : {}),
+    };
+  }
+  return full;
+}
+
+/**
+ * Resolves the effective native controls for a turn without mutating persisted settings,
+ * automatically elevating local non-read-only turns when the project is `unrestricted`.
+ */
+export function effectiveNativeControlsForProject(
+  provider: NativeProvider,
+  controls: NativeControls | undefined,
+  context: UnrestrictedNativeElevationContext,
+): NativeControls | undefined {
+  if (!controls) return undefined;
+  if (!shouldElevateNativeControlsForUnrestrictedProject(controls, context)) return controls;
+  return unrestrictedNativeControls(provider, controls);
+}
+
 const CODEX_PROFILE_PERMISSION_ID = /^codex-profile:([^\x00-\x1f\x7f]{1,120})$/;
 
 /** Permission options usable as an Agent profile's new-conversation default. Plan is a work mode, not a base permission. */

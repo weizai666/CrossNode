@@ -1,5 +1,5 @@
 import * as fs from 'node:fs/promises';
-import type { Stats } from 'node:fs';
+import { realpathSync, type Stats } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -108,10 +108,16 @@ export interface RelativePathOptions {
   allowSafeGitMetadata?: boolean;
   /** Permit explicit workspace-relative `.env*` files (per-project opt-in). */
   allowProjectEnvFiles?: boolean;
+  /** Permit all sensitive segments (project-level unrestricted host access). */
+  allowUnrestrictedHostAccess?: boolean;
 }
 export interface FilesOptions {
   /** Per-project opt-in for explicit workspace-relative `.env*` reads/stats/edits. */
   allowProjectEnvFiles?: boolean | (() => boolean);
+  /** Per-project opt-in for unrestricted host file access (still protects state_dir). */
+  allowUnrestrictedHostAccess?: boolean | (() => boolean);
+  /** Directories (such as Crossnode state_dir) that remain protected even in unrestricted mode. */
+  protectedDirs?: readonly string[] | (() => readonly string[]);
 }
 export interface ExternalAccessOptions {
   protectedDirs?: string[];
@@ -184,11 +190,98 @@ async function mapBounded<T, R>(
   await Promise.all(Array.from({ length: count }, () => worker()));
   return results;
 }
+function normalizeExternalFsPath(target: string): string {
+  let normalized = target;
+  if (process.platform === 'win32') {
+    const slashes = target.replaceAll('/', '\\');
+    const uncMatch = /^\\\\[?.]\\UNC\\(.+)$/i.exec(slashes);
+    if (uncMatch) {
+      normalized = '\\\\' + uncMatch[1];
+    } else {
+      const driveMatch = /^\\\\[?.]\\([a-zA-Z]:\\.*)$/.exec(slashes);
+      if (driveMatch) normalized = driveMatch[1];
+    }
+  }
+  return path.resolve(normalized);
+}
+function canonicalFsKey(target: string): string {
+  const resolved = normalizeExternalFsPath(target);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+async function assertExternalMissingNotProtected(
+  input: string,
+  protectedDirs: readonly string[],
+): Promise<void> {
+  if (protectedDirs.length === 0) return;
+  let current = normalizeExternalFsPath(input);
+  for (let depth = 0; depth < 16; depth++) {
+    if (isProtectedDirectoryPath(current, protectedDirs))
+      fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
+    let existing = current;
+    const missingParts: string[] = [];
+    let existingStat: Stats | null = null;
+    while (true) {
+      try {
+        existingStat = await fs.lstat(existing);
+        break;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== 'ENOENT' && code !== 'ENOTDIR') return;
+        const parent = path.dirname(existing);
+        if (parent === existing) return;
+        missingParts.unshift(path.basename(existing));
+        existing = parent;
+      }
+    }
+    let realAncestor: string;
+    try {
+      realAncestor = await fs.realpath(existing);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if ((code === 'ENOENT' || code === 'ENOTDIR') && existingStat?.isSymbolicLink()) {
+        const linkTarget = await fs.readlink(existing).catch(() => null);
+        if (!linkTarget) return;
+        const resolvedTarget = path.resolve(path.dirname(existing), linkTarget);
+        current = normalizeExternalFsPath(
+          missingParts.length ? path.join(resolvedTarget, ...missingParts) : resolvedTarget,
+        );
+        continue;
+      }
+      return;
+    }
+    const candidate = missingParts.length
+      ? path.join(realAncestor, ...missingParts)
+      : realAncestor;
+    if (isProtectedDirectoryPath(candidate, protectedDirs))
+      fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
+    return;
+  }
+}
+export function isProtectedDirectoryPath(
+  targetPath: string,
+  protectedDirs: readonly string[] = [],
+): boolean {
+  const compareTarget = canonicalFsKey(targetPath);
+  for (const dir of protectedDirs) {
+    if (!dir) continue;
+    const compareDir = canonicalFsKey(dir);
+    if (inside(compareDir, compareTarget)) return true;
+    try {
+      const realDir = realpathSync(dir);
+      const compareRealDir = canonicalFsKey(realDir);
+      if (compareRealDir !== compareDir && inside(compareRealDir, compareTarget)) return true;
+    } catch {
+      /* Protected directory may not exist yet; resolved path check above already applies. */
+    }
+  }
+  return false;
+}
 function isSensitiveSegment(
   part: string,
   isLeaf: boolean,
-  options?: { allowProjectEnvFiles?: boolean },
+  options?: { allowProjectEnvFiles?: boolean; allowUnrestrictedHostAccess?: boolean },
 ): boolean {
+  if (options?.allowUnrestrictedHostAccess) return false;
   if (/\.(pem|key|pfx|p12)$/i.test(part)) return true;
   if (!forbidden.test(part)) return false;
   if (isLeaf && (credentialSource.test(part) || safeEnvTemplate.test(part))) return false;
@@ -256,16 +349,14 @@ export function relativePath(
   return parts.join('/');
 }
 
-function isSensitiveExternalPath(realTarget: string, protectedDirs: string[] = []): boolean {
+function isSensitiveExternalPath(
+  realTarget: string,
+  protectedDirs: readonly string[] = [],
+  options?: { allowUnrestrictedHostAccess?: boolean },
+): boolean {
+  if (isProtectedDirectoryPath(realTarget, protectedDirs)) return true;
+  if (options?.allowUnrestrictedHostAccess) return false;
   const normalizedTarget = path.resolve(realTarget);
-  const compareTarget =
-    process.platform === 'win32' ? normalizedTarget.toLowerCase() : normalizedTarget;
-  for (const dir of protectedDirs) {
-    if (!dir) continue;
-    const resolvedDir = path.resolve(dir);
-    const compareDir = process.platform === 'win32' ? resolvedDir.toLowerCase() : resolvedDir;
-    if (inside(compareDir, compareTarget)) return true;
-  }
   const parsed = path.parse(normalizedTarget);
   const rest = normalizedTarget.slice(parsed.root.length).replaceAll('\\', '/');
   const parts = rest.split('/').filter(Boolean);
@@ -278,20 +369,35 @@ function isSensitiveExternalPath(realTarget: string, protectedDirs: string[] = [
   return false;
 }
 
-function validateExternalAbsolutePath(input: string): string {
+export function validateExternalAbsolutePath(
+  input: string,
+  options?: { allowUnrestrictedHostAccess?: boolean },
+): string {
   if (!path.isAbsolute(input))
     fail('INVALID_REQUEST', 'External access requires an absolute path.');
   if (/[\x00-\x1f]/.test(input))
     fail('SCOPE_DENIED', 'Invalid characters in path.');
-  if (process.platform === 'win32' && !/^[a-zA-Z]:[\\/]/.test(input))
+  const unrestricted = options?.allowUnrestrictedHostAccess === true;
+  const isWinUnc =
+    process.platform === 'win32' && /^(?:\\\\|\/\/)[^\\/\s?.][^\\/\s]*[\\/][^\\/\s]+/.test(input);
+  if (process.platform === 'win32' && !/^[a-zA-Z]:[\\/]/.test(input) && !(unrestricted && isWinUnc))
     fail('PATH_UNSUPPORTED', 'Only local drive paths are supported for external file mutations.');
   const resolved = path.resolve(input);
-  if (process.platform === 'win32' && !/^[a-zA-Z]:[\\/]/.test(resolved))
+  const resolvedIsWinUnc =
+    process.platform === 'win32' && /^\\\\[^\\/\s?.][^\\/\s]*\\[^\\/\s]+/.test(resolved);
+  if (
+    process.platform === 'win32' &&
+    !/^[a-zA-Z]:[\\/]/.test(resolved) &&
+    !(unrestricted && resolvedIsWinUnc)
+  )
     fail('PATH_UNSUPPORTED', 'Only local drive paths are supported for external file mutations.');
   const parsed = path.parse(resolved);
   let rest = resolved.slice(parsed.root.length).replaceAll('\\', '/');
   while (rest.length > 0 && rest.endsWith('/')) rest = rest.slice(0, -1);
-  if (!rest) fail('SCOPE_DENIED', 'This path is not permitted.');
+  if (!rest) {
+    if (unrestricted) return resolved;
+    fail('SCOPE_DENIED', 'This path is not permitted.');
+  }
   const parts = rest.split('/');
   if (
     parts.some(
@@ -632,12 +738,16 @@ export class Files {
   root: string;
   rootIdentity: string;
   private allowProjectEnvFilesResolver: () => boolean;
+  private allowUnrestrictedHostAccessResolver: () => boolean;
+  private protectedDirsResolver: () => readonly string[];
   private extraRoots: readonly string[] = [];
   private readonly openedRoots = new Map<string, Promise<Files>>();
   constructor(root: string, rootIdentity: string, options: FilesOptions = {}) {
     this.root = root;
     this.rootIdentity = rootIdentity;
     this.allowProjectEnvFilesResolver = () => false;
+    this.allowUnrestrictedHostAccessResolver = () => false;
+    this.protectedDirsResolver = () => [];
     this.setPolicy(options);
   }
   static async open(root: string, options: FilesOptions = {}) {
@@ -653,6 +763,28 @@ export class Files {
     if (!stat.isDirectory() || stat.isSymbolicLink() || path.relative(resolved, actual) !== '')
       fail('PATH_UNSUPPORTED', 'Workspace root must be a real directory, not a link.');
     return new Files(resolved, identity(stat), options);
+  }
+  /** Open a canonical external directory (including drive roots or UNC shares) for unrestricted tool access. */
+  static async openExternalDirectory(root: string, options: FilesOptions = {}) {
+    const protectedDirs =
+      typeof options.protectedDirs === 'function'
+        ? options.protectedDirs()
+        : (options.protectedDirs ?? []);
+    if (isProtectedDirectoryPath(root, protectedDirs))
+      fail('SCOPE_DENIED', 'Crossnode state directories are excluded.');
+    const resolved = validateExternalAbsolutePath(root, { allowUnrestrictedHostAccess: true });
+    const actual = await fs.realpath(resolved).catch(async (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+        await assertExternalMissingNotProtected(resolved, protectedDirs);
+        fail('NOT_FOUND', 'Requested path does not exist on the execution node: ' + root);
+      }
+      throw error;
+    });
+    if (isProtectedDirectoryPath(actual, protectedDirs))
+      fail('SCOPE_DENIED', 'Crossnode state directories are excluded.');
+    const stat = await fs.stat(actual);
+    if (!stat.isDirectory()) fail('PATH_UNSUPPORTED', 'Target path must be a directory.');
+    return new Files(actual, identity(stat), options);
   }
   /** Per-request view. Never put another grant's roots on a shared checkout. */
   withExtraRoots(roots: readonly string[] = []): Files {
@@ -696,23 +828,50 @@ export class Files {
   setPolicy(options: FilesOptions = {}) {
     const opt = options.allowProjectEnvFiles;
     this.allowProjectEnvFilesResolver = typeof opt === 'function' ? opt : () => Boolean(opt);
+    const unrestricted = options.allowUnrestrictedHostAccess;
+    this.allowUnrestrictedHostAccessResolver =
+      typeof unrestricted === 'function' ? unrestricted : () => Boolean(unrestricted);
+    const protectedOpt = options.protectedDirs;
+    this.protectedDirsResolver =
+      typeof protectedOpt === 'function' ? protectedOpt : () => protectedOpt ?? [];
   }
   inheritedPolicy(): FilesOptions {
-    return { allowProjectEnvFiles: () => this.envFilesAllowed() };
+    return {
+      allowProjectEnvFiles: () => this.envFilesAllowed(),
+      allowUnrestrictedHostAccess: () => this.unrestrictedHostAccessAllowed(),
+      protectedDirs: () => this.protectedDirs(),
+    };
   }
   private envFilesAllowed(): boolean {
     return this.allowProjectEnvFilesResolver();
+  }
+  unrestrictedHostAccessAllowed(): boolean {
+    return this.allowUnrestrictedHostAccessResolver();
+  }
+  protectedDirs(): readonly string[] {
+    return this.protectedDirsResolver();
+  }
+  private mergeProtectedDirs(extra?: readonly string[]): string[] {
+    const own = this.protectedDirs();
+    if (!extra?.length) return [...own];
+    if (!own.length) return [...extra];
+    return [...own, ...extra];
+  }
+  private isProtectedPath(targetPath: string, extra?: readonly string[]): boolean {
+    return isProtectedDirectoryPath(targetPath, this.mergeProtectedDirs(extra));
   }
   private readPathOptions(): RelativePathOptions {
     return {
       allowSafeGitMetadata: true,
       allowProjectEnvFiles: this.envFilesAllowed(),
+      allowUnrestrictedHostAccess: this.unrestrictedHostAccessAllowed(),
     };
   }
   private mutationPathOptions(): RelativePathOptions {
     return {
       allowSafeGitMetadata: false,
       allowProjectEnvFiles: this.envFilesAllowed(),
+      allowUnrestrictedHostAccess: this.unrestrictedHostAccessAllowed(),
     };
   }
   async rootCheck() {
@@ -735,7 +894,11 @@ export class Files {
       const target = await this.route(input);
       return target.files.resolveVerified(target.path, allowMissing, allowRoot, options);
     }
-    const relative = relativePath(input, allowRoot, options.pathOptions);
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const effectivePathOptions: RelativePathOptions | undefined = unrestricted
+      ? { ...options.pathOptions, allowUnrestrictedHostAccess: true }
+      : options.pathOptions;
+    const relative = relativePath(input, allowRoot, effectivePathOptions);
     await this.rootCheck();
     let current = this.root;
     let lastStat: Stats | null = null;
@@ -744,6 +907,8 @@ export class Files {
     for (let index = 0; index < parts.length; index++) {
       const parent = current;
       current = path.join(current, parts[index]);
+      if (unrestricted && this.isProtectedPath(current))
+        fail('SCOPE_DENIED', 'Crossnode state directories are excluded.');
       let stat;
       try {
         stat = await fs.lstat(current);
@@ -752,10 +917,19 @@ export class Files {
         if (allowMissing) {
           if (!verifiedCanonical) {
             const actualParent = await fs.realpath(parent);
-            if (!inside(this.root, actualParent) || path.relative(parent, actualParent) !== '')
+            if (unrestricted) {
+              if (this.isProtectedPath(actualParent))
+                fail('SCOPE_DENIED', 'Crossnode state directories are excluded.');
+            } else if (!inside(this.root, actualParent) || path.relative(parent, actualParent) !== '') {
               fail('SCOPE_DENIED', 'Resolved path left the workspace.');
+            }
           }
-          return { path: path.join(this.root, ...parts), stat: null };
+          const resolvedMissing = unrestricted
+            ? path.join(current, ...parts.slice(index + 1))
+            : path.join(this.root, ...parts);
+          if (unrestricted && this.isProtectedPath(resolvedMissing))
+            fail('SCOPE_DENIED', 'Crossnode state directories are excluded.');
+          return { path: resolvedMissing, stat: null };
         }
         fail(
           'NOT_FOUND',
@@ -765,17 +939,39 @@ export class Files {
         );
       }
       if (stat.isSymbolicLink()) {
-        if (!options.allowInWorkspaceSymlink)
+        if (!options.allowInWorkspaceSymlink && !unrestricted)
           fail('PATH_UNSUPPORTED', 'Linked or special files are not supported.');
-        const actual = await fs.realpath(current).catch((error: NodeJS.ErrnoException) => {
-          if (error.code === 'ENOENT')
+        const actual = await fs.realpath(current).catch(async (error: NodeJS.ErrnoException) => {
+          if (error.code === 'ENOENT') {
+            const linkTarget = await fs.readlink(current).catch(() => null);
+            if (linkTarget) {
+              const resolvedTarget = path.resolve(path.dirname(current), linkTarget);
+              await assertExternalMissingNotProtected(
+                resolvedTarget,
+                this.mergeProtectedDirs(),
+              );
+            }
             fail('NOT_FOUND', 'Symlink target does not exist: ' + relative);
+          }
           throw error;
         });
+        if (unrestricted) {
+          if (this.isProtectedPath(actual))
+            fail('SCOPE_DENIED', 'Crossnode state directories are excluded.');
+          const actualStat = await fs.lstat(actual);
+          if (!actualStat.isDirectory() && !actualStat.isFile())
+            fail('PATH_UNSUPPORTED', 'Linked or special files are not supported.');
+          if (index < parts.length - 1 && !actualStat.isDirectory())
+            fail('PATH_UNSUPPORTED', 'Parent is not a directory.');
+          current = actual;
+          lastStat = actualStat;
+          verifiedCanonical = true;
+          continue;
+        }
         if (!inside(this.root, actual))
           fail('PATH_UNSUPPORTED', 'Linked or special files are not supported.');
         const targetRel = path.relative(this.root, actual);
-        relativePath(targetRel, true, options.pathOptions);
+        relativePath(targetRel, true, effectivePathOptions);
         const actualStat = await fs.lstat(actual);
         if (
           (!actualStat.isDirectory() && !actualStat.isFile()) ||
@@ -789,7 +985,10 @@ export class Files {
         verifiedCanonical = true;
         continue;
       }
-      if ((!stat.isDirectory() && !stat.isFile()) || (stat.isFile() && stat.nlink !== 1))
+      if (
+        (!stat.isDirectory() && !stat.isFile()) ||
+        (!unrestricted && stat.isFile() && stat.nlink !== 1)
+      )
         fail('PATH_UNSUPPORTED', 'Linked or special files are not supported.');
       if (index < parts.length - 1 && !stat.isDirectory())
         fail('PATH_UNSUPPORTED', 'Parent is not a directory.');
@@ -798,8 +997,12 @@ export class Files {
     }
     if (parts.length > 0 && !verifiedCanonical) {
       const actual = await fs.realpath(current);
-      if (!inside(this.root, actual) || path.relative(current, actual) !== '')
+      if (unrestricted) {
+        if (this.isProtectedPath(actual))
+          fail('SCOPE_DENIED', 'Crossnode state directories are excluded.');
+      } else if (!inside(this.root, actual) || path.relative(current, actual) !== '') {
         fail('SCOPE_DENIED', 'Resolved path left the workspace.');
+      }
     }
     return { path: current, stat: lastStat };
   }
@@ -827,7 +1030,10 @@ export class Files {
     const handle = await fs.open(filename, 'r');
     try {
       const opened = await handle.stat();
-      if (identity(opened) !== identity(before) || opened.nlink !== 1)
+      if (
+        identity(opened) !== identity(before) ||
+        (!this.unrestrictedHostAccessAllowed() && opened.nlink !== 1)
+      )
         fail('VERSION_CONFLICT', 'File identity changed while opening.');
       const output = Buffer.alloc(Math.min(before.size + 1, limit + 1));
       let count = 0;
@@ -862,6 +1068,8 @@ export class Files {
     input: string,
     options: MutationAccessOptions = {},
   ): { external: boolean; path: string } {
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const protectedDirs = this.mergeProtectedDirs(options.protectedDirs);
     const pathOptions = this.mutationPathOptions();
     if (!path.isAbsolute(input))
       return { external: false, path: relativePath(input, false, pathOptions) };
@@ -874,14 +1082,20 @@ export class Files {
     }
     if (!options.allowExternal)
       return { external: false, path: relativePath(input, false, pathOptions) };
-    const resolved = validateExternalAbsolutePath(input);
+    const resolved = validateExternalAbsolutePath(input, {
+      allowUnrestrictedHostAccess: unrestricted,
+    });
     const compareRoot = process.platform === 'win32' ? this.root.toLowerCase() : this.root;
     const compareTarget = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
     if (inside(compareRoot, compareTarget)) {
       const rel = path.relative(this.root, resolved).replaceAll('\\', '/');
       return { external: false, path: relativePath(rel, false, pathOptions) };
     }
-    if (isSensitiveExternalPath(resolved, options.protectedDirs))
+    if (
+      isSensitiveExternalPath(resolved, protectedDirs, {
+        allowUnrestrictedHostAccess: unrestricted,
+      })
+    )
       fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
     return { external: true, path: resolved };
   }
@@ -890,8 +1104,16 @@ export class Files {
     allowMissing = false,
     options: ExternalAccessOptions = {},
   ): Promise<string> {
-    const resolved = validateExternalAbsolutePath(input);
-    if (isSensitiveExternalPath(resolved, options.protectedDirs))
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const protectedDirs = this.mergeProtectedDirs(options.protectedDirs);
+    const resolved = validateExternalAbsolutePath(input, {
+      allowUnrestrictedHostAccess: unrestricted,
+    });
+    if (
+      isSensitiveExternalPath(resolved, protectedDirs, {
+        allowUnrestrictedHostAccess: unrestricted,
+      })
+    )
       fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
     let existing = resolved;
     const missingParts: string[] = [];
@@ -910,13 +1132,27 @@ export class Files {
     }
     if (missingParts.length > 0 && !allowMissing)
       fail('NOT_FOUND', 'Requested path does not exist on the execution node: ' + input);
-    const realAncestor = await fs.realpath(existing);
+    const realAncestor = await fs.realpath(existing).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT')
+        fail('NOT_FOUND', 'Requested path does not exist on the execution node: ' + input);
+      throw error;
+    });
     const candidate = missingParts.length
       ? path.join(realAncestor, ...missingParts)
       : realAncestor;
-    if (isSensitiveExternalPath(candidate, options.protectedDirs))
+    if (
+      isSensitiveExternalPath(candidate, protectedDirs, {
+        allowUnrestrictedHostAccess: unrestricted,
+      })
+    )
       fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
     if (missingParts.length === 0) {
+      if (unrestricted) {
+        const stat = await fs.stat(realAncestor);
+        if (!stat.isFile())
+          fail('PATH_UNSUPPORTED', 'Linked or special files are not supported.');
+        return realAncestor;
+      }
       const stat = await fs.lstat(resolved);
       if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1)
         fail('PATH_UNSUPPORTED', 'Linked or special files are not supported.');
@@ -931,19 +1167,20 @@ export class Files {
     options: ExternalAccessOptions = {},
     maxBytes = MAX_FILE,
   ): Promise<Buffer> {
+    const unrestricted = this.unrestrictedHostAccessAllowed();
     const filename = await this.resolveExternalForMutation(input, false, options);
     const before = await fs.lstat(filename);
     const limit = maxBytes;
     const limitLabel =
       limit % (1024 * 1024) === 0 ? `${limit / (1024 * 1024)} MiB` : `${limit} bytes`;
-    if (before.isSymbolicLink() || !before.isFile() || before.nlink !== 1)
+    if ((!unrestricted && (before.isSymbolicLink() || before.nlink !== 1)) || !before.isFile())
       fail('PATH_UNSUPPORTED', 'Linked or special files are not supported.');
     if (before.size > limit)
       fail('OUTPUT_LIMIT', `Read requires a regular file of at most ${limitLabel}.`);
     const handle = await fs.open(filename, 'r');
     try {
       const opened = await handle.stat();
-      if (identity(opened) !== identity(before) || opened.nlink !== 1)
+      if (identity(opened) !== identity(before) || (!unrestricted && opened.nlink !== 1))
         fail('VERSION_CONFLICT', 'File identity changed while opening.');
       const output = Buffer.alloc(Math.min(before.size + 1, limit + 1));
       let count = 0;
@@ -1307,18 +1544,28 @@ export class Files {
     };
   }
 
-  /** Authorized full_access absolute read with mandatory sensitive-path & state_dir shielding. */
-  private async resolveExternal(input: string, options: ExternalAccessOptions = {}) {
+  /** Authorized external absolute read with mandatory state_dir protection (and sensitive-path shielding outside unrestricted mode). */
+  async resolveExternal(input: string, options: ExternalAccessOptions = {}) {
     if (!path.isAbsolute(input))
       fail('INVALID_REQUEST', 'External access requires an absolute path.');
     if (/[\x00-\x1f]/.test(input))
       fail('SCOPE_DENIED', 'Invalid characters in path.');
-    const realTarget = await fs.realpath(input).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT')
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const protectedDirs = this.mergeProtectedDirs(options.protectedDirs);
+    if (isProtectedDirectoryPath(input, protectedDirs))
+      fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
+    const realTarget = await fs.realpath(input).catch(async (error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+        await assertExternalMissingNotProtected(input, protectedDirs);
         fail('NOT_FOUND', 'Requested path does not exist on the execution node: ' + input);
+      }
       throw error;
     });
-    if (isSensitiveExternalPath(realTarget, options.protectedDirs))
+    if (
+      isSensitiveExternalPath(realTarget, protectedDirs, {
+        allowUnrestrictedHostAccess: unrestricted,
+      })
+    )
       fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
     return realTarget;
   }
@@ -1480,7 +1727,10 @@ export class Files {
     const budget = { bytes: 0 };
     const ignores = makeIgnoreMatcher(layers);
     if (includeIgnored) return { layers, ignores, excluded_parent: false, budget };
-    const parts = input ? relativePath(input).split('/') : [];
+    const pathOptions = this.unrestrictedHostAccessAllowed()
+      ? { allowUnrestrictedHostAccess: true }
+      : undefined;
+    const parts = input ? relativePath(input, false, pathOptions).split('/') : [];
     for (let level = 0; level <= parts.length; level++) {
       const prefix = parts.slice(0, level).join('/');
       if (
@@ -1495,8 +1745,13 @@ export class Files {
   }
 
   async list(input: string, offset: number, limit: number, options: ListOptions = {}) {
-    const scope = input ? relativePath(input, true) : '';
-    const directory = await this.resolve(scope, false, true);
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const listPathOptions = unrestricted ? { allowUnrestrictedHostAccess: true } : undefined;
+    const scope = input ? relativePath(input, true, listPathOptions) : '';
+    const directory = await this.resolve(scope, false, true, {
+      allowInWorkspaceSymlink: unrestricted,
+      pathOptions: listPathOptions,
+    });
     if (!(await fs.stat(directory)).isDirectory())
       fail('PATH_UNSUPPORTED', 'Listing requires a directory.');
     const includeIgnored = options.include_ignored === true;
@@ -1508,6 +1763,11 @@ export class Files {
       const found: Array<{ path: string; kind: 'file' | 'directory' }> = [];
       let visited = 0;
       let truncated = false;
+      const visitedDirs = new Set<string>();
+      if (unrestricted) {
+        const rootReal = await fs.realpath(directory).catch(() => directory);
+        visitedDirs.add(canonicalFsKey(rootReal));
+      }
       const walk = async (dirAbs: string, relDir: string, layers: IgnoreLayer[], depth: number) => {
         if (depth > 20 || visited >= MAX_SEARCH_FILES) {
           truncated = true;
@@ -1532,15 +1792,32 @@ export class Files {
             return;
           }
           if (
-            entry.isSymbolicLink() ||
             entry.name.startsWith('.crossnode-write-') ||
             (!includeIgnored && ignored.has(entry.name))
           )
             continue;
-          const isDir = entry.isDirectory();
-          const isFile = entry.isFile();
+          const full = path.join(dirAbs, entry.name);
+          let isDir = false;
+          let isFile = false;
+          let resolvedReal: string | null = null;
+          if (entry.isSymbolicLink()) {
+            if (!unrestricted) continue;
+            resolvedReal = await fs.realpath(full).catch(() => null);
+            if (!resolvedReal || this.isProtectedPath(resolvedReal)) continue;
+            const targetStat = await fs.stat(resolvedReal).catch(() => null);
+            if (!targetStat) continue;
+            isDir = targetStat.isDirectory();
+            isFile = targetStat.isFile();
+          } else {
+            isDir = entry.isDirectory();
+            isFile = entry.isFile();
+          }
           if (!isDir && !isFile) continue;
-          if (isSensitiveSegment(entry.name, !isDir)) continue;
+          if (unrestricted) {
+            if (this.isProtectedPath(resolvedReal ?? full)) continue;
+          } else if (isSensitiveSegment(entry.name, !isDir)) {
+            continue;
+          }
           const rel = relDir ? relDir + '/' + entry.name : entry.name;
           if (!includeIgnored && isIgnored(rel, isDir)) continue;
           visited++;
@@ -1548,7 +1825,16 @@ export class Files {
             found.push({ path: rel, kind: isDir ? 'directory' : 'file' });
           }
           if (isDir) {
-            await walk(path.join(dirAbs, entry.name), rel, localLayers, depth + 1);
+            if (unrestricted) {
+              const realDir = resolvedReal ?? (await fs.realpath(full).catch(() => null));
+              if (!realDir || this.isProtectedPath(realDir)) continue;
+              const dirKey = canonicalFsKey(realDir);
+              if (visitedDirs.has(dirKey)) continue;
+              visitedDirs.add(dirKey);
+              await walk(realDir, rel, localLayers, depth + 1);
+            } else {
+              await walk(full, rel, localLayers, depth + 1);
+            }
           }
         }
       };
@@ -1563,21 +1849,44 @@ export class Files {
 
     const entries = await fs.readdir(directory, { withFileTypes: true });
     entries.sort((a, b) => a.name.localeCompare(b.name));
-    const candidates: Array<{ entry: (typeof entries)[number]; relative: string; isDir: boolean }> = [];
+    const candidates: Array<{
+      entry: (typeof entries)[number];
+      relative: string;
+      isDir: boolean;
+      isSymlink: boolean;
+    }> = [];
     for (const entry of entries) {
       if (
-        entry.isSymbolicLink() ||
         (!includeIgnored && ignored.has(entry.name)) ||
         entry.name.startsWith('.crossnode-write-')
       )
         continue;
+      const full = path.join(directory, entry.name);
+      if (entry.isSymbolicLink()) {
+        if (!unrestricted) continue;
+        const resolvedReal = await fs.realpath(full).catch(() => null);
+        if (!resolvedReal || this.isProtectedPath(resolvedReal)) continue;
+        const targetStat = await fs.stat(resolvedReal).catch(() => null);
+        if (!targetStat) continue;
+        const isDir = targetStat.isDirectory();
+        const isFile = targetStat.isFile();
+        if (!isDir && !isFile) continue;
+        const relative = scope ? scope + '/' + entry.name : entry.name;
+        if (!includeIgnored && rules.ignores(relative, isDir)) continue;
+        candidates.push({ entry, relative, isDir, isSymlink: true });
+        continue;
+      }
       const isDir = entry.isDirectory();
       const isFile = entry.isFile();
       if (!isDir && !isFile) continue;
-      if (isSensitiveSegment(entry.name, !isDir)) continue;
+      if (unrestricted) {
+        if (this.isProtectedPath(full)) continue;
+      } else if (isSensitiveSegment(entry.name, !isDir)) {
+        continue;
+      }
       const relative = scope ? scope + '/' + entry.name : entry.name;
       if (!includeIgnored && rules.ignores(relative, isDir)) continue;
-      candidates.push({ entry, relative, isDir });
+      candidates.push({ entry, relative, isDir, isSymlink: false });
     }
     const accepted: Array<{ path: string; kind: 'file' | 'directory' }> = [];
     const needed = offset + limit + 1;
@@ -1587,6 +1896,7 @@ export class Files {
       const checked = await Promise.all(
         batch.map(async (item) => {
           if (item.isDir) return { path: item.relative, kind: 'directory' as const };
+          if (unrestricted) return { path: item.relative, kind: 'file' as const };
           try {
             const st = await fs.lstat(path.join(directory, item.entry.name));
             if (st.nlink !== 1) return null;
@@ -1615,7 +1925,9 @@ export class Files {
     limit: number,
     options: ListOptions & ExternalAccessOptions = {},
   ) {
-    const dirAbs = await this.resolveExternal(input, options);
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const protectedDirs = this.mergeProtectedDirs(options.protectedDirs);
+    const dirAbs = await this.resolveExternal(input, { protectedDirs });
     if (!(await fs.stat(dirAbs)).isDirectory())
       fail('PATH_UNSUPPORTED', 'Listing requires a directory.');
     const includeIgnored = options.include_ignored === true;
@@ -1623,6 +1935,7 @@ export class Files {
     const entries: Array<{ path: string; kind: 'file' | 'directory' }> = [];
     let visited = 0;
     let truncated = false;
+    const visitedDirs = new Set<string>([canonicalFsKey(dirAbs)]);
     const walk = async (currentAbs: string, relPrefix: string, depth: number) => {
       if (depth > 20 || visited >= MAX_SEARCH_FILES) {
         truncated = true;
@@ -1641,23 +1954,61 @@ export class Files {
           return;
         }
         if (
-          entry.isSymbolicLink() ||
           entry.name.startsWith('.crossnode-write-') ||
           (!includeIgnored && ignored.has(entry.name))
         )
           continue;
-        const isDir = entry.isDirectory();
-        const isFile = entry.isFile();
-        if (!isDir && !isFile) continue;
         const full = path.join(currentAbs, entry.name);
-        if (isSensitiveExternalPath(full, options.protectedDirs)) continue;
+        let isDir = false;
+        let isFile = false;
+        let resolvedReal: string | null = null;
+        if (entry.isSymbolicLink()) {
+          if (!unrestricted) continue;
+          resolvedReal = await fs.realpath(full).catch(() => null);
+          if (
+            !resolvedReal ||
+            isSensitiveExternalPath(resolvedReal, protectedDirs, {
+              allowUnrestrictedHostAccess: true,
+            })
+          )
+            continue;
+          const targetStat = await fs.stat(resolvedReal).catch(() => null);
+          if (!targetStat) continue;
+          isDir = targetStat.isDirectory();
+          isFile = targetStat.isFile();
+        } else {
+          isDir = entry.isDirectory();
+          isFile = entry.isFile();
+          if (
+            isSensitiveExternalPath(full, protectedDirs, {
+              allowUnrestrictedHostAccess: unrestricted,
+            })
+          )
+            continue;
+        }
+        if (!isDir && !isFile) continue;
         const rel = relPrefix ? relPrefix + '/' + entry.name : entry.name;
         visited++;
         if (!matcher || matcher.match(rel)) {
           entries.push({ path: full, kind: isDir ? 'directory' : 'file' });
         }
         if (matcher && isDir) {
-          await walk(full, rel, depth + 1);
+          if (unrestricted) {
+            const realDir = resolvedReal ?? (await fs.realpath(full).catch(() => null));
+            if (
+              !realDir ||
+              isSensitiveExternalPath(realDir, protectedDirs, {
+                allowUnrestrictedHostAccess: true,
+              })
+            )
+              continue;
+            const dirKey = canonicalFsKey(realDir);
+            if (visitedDirs.has(dirKey)) continue;
+            visitedDirs.add(dirKey);
+            await walk(realDir, rel, depth + 1);
+          } else {
+            await walk(full, rel, depth + 1);
+          }
         }
       }
     };
@@ -1697,6 +2048,8 @@ export class Files {
     limit: number,
     options: SearchOptions & ExternalAccessOptions,
   ) {
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const protectedDirs = this.mergeProtectedDirs(options.protectedDirs);
     const caseSensitive = options.case_sensitive !== false;
     const isRegex = options.regex === true;
     const contextLines = Math.max(0, Math.min(5, options.context_lines ?? 0));
@@ -1709,6 +2062,7 @@ export class Files {
         root: this.root,
         single: isSingleFile,
         external: isExternal,
+        unrestricted,
         query,
         caseSensitive,
         isRegex,
@@ -1765,6 +2119,13 @@ export class Files {
     let resumeAt: { rel: string; line: number } | undefined;
 
     const inspect = async (abs: string) => {
+      if (unrestricted) {
+        const real = await fs.realpath(abs).catch(() => undefined);
+        if (!real || isProtectedDirectoryPath(real, protectedDirs)) return;
+        const stat = await fs.stat(real).catch(() => undefined);
+        if (!stat?.isFile() || stat.size > MAX_FILE) return;
+        return stat;
+      }
       const stat = await fs.lstat(abs).catch(() => undefined);
       if (!stat?.isFile() || stat.isSymbolicLink() || stat.size > MAX_FILE) return;
       if (!isExternal && stat.nlink !== 1) return;
@@ -1788,7 +2149,11 @@ export class Files {
         const handle = await fs.open(absPath, 'r');
         try {
           const opened = await handle.stat();
-          if (!opened.isFile() || opened.size > MAX_FILE || (!isExternal && opened.nlink !== 1))
+          if (
+            !opened.isFile() ||
+            opened.size > MAX_FILE ||
+            (!isExternal && !unrestricted && opened.nlink !== 1)
+          )
             return [];
           if (identity(opened) !== identity(stat)) {
             const current = await inspect(absPath);
@@ -1921,6 +2286,11 @@ export class Files {
           entries: scanFileAbs(target.abs, target.display, target.minLine, stat),
         });
       };
+      const visitedDirs = new Set<string>();
+      if (unrestricted) {
+        const rootReal = await fs.realpath(baseAbs).catch(() => baseAbs);
+        visitedDirs.add(canonicalFsKey(rootReal));
+      }
       const walk = async (dirAbs: string, relDir: string, layers: IgnoreLayer[], depth: number) => {
         if (stopped) return;
         if (depth > 20 || enqueued >= MAX_SEARCH_FILES) {
@@ -1950,17 +2320,36 @@ export class Files {
             return;
           }
           if (
-            entry.isSymbolicLink() ||
             entry.name.startsWith('.crossnode-write-') ||
             (!includeIgnored && ignored.has(entry.name))
           )
             continue;
-          const isDir = entry.isDirectory();
-          const isFile = entry.isFile();
-          if (!isDir && !isFile) continue;
           const full = path.join(dirAbs, entry.name);
+          let isDir = false;
+          let isFile = false;
+          let resolvedReal: string | null = null;
+          if (entry.isSymbolicLink()) {
+            if (!unrestricted) continue;
+            resolvedReal = await fs.realpath(full).catch(() => null);
+            if (!resolvedReal || isProtectedDirectoryPath(resolvedReal, protectedDirs)) continue;
+            const targetStat = await fs.stat(resolvedReal).catch(() => null);
+            if (!targetStat) continue;
+            isDir = targetStat.isDirectory();
+            isFile = targetStat.isFile();
+          } else {
+            isDir = entry.isDirectory();
+            isFile = entry.isFile();
+          }
+          if (!isDir && !isFile) continue;
           if (isExternal) {
-            if (isSensitiveExternalPath(full, options.protectedDirs)) continue;
+            if (
+              isSensitiveExternalPath(resolvedReal ?? full, protectedDirs, {
+                allowUnrestrictedHostAccess: unrestricted,
+              })
+            )
+              continue;
+          } else if (unrestricted) {
+            if (isProtectedDirectoryPath(resolvedReal ?? full, protectedDirs)) continue;
           } else {
             if (isSensitiveSegment(entry.name, !isDir)) continue;
           }
@@ -1968,7 +2357,16 @@ export class Files {
           if (!isExternal && !includeIgnored && isIgnored(rel, isDir)) continue;
           if (isDir) {
             if (cursorRel !== null && dirBeforeCursor(rel, cursorParts)) continue;
-            await walk(full, rel, localLayers, depth + 1);
+            if (unrestricted) {
+              const realDir = resolvedReal ?? (await fs.realpath(full).catch(() => null));
+              if (!realDir || isProtectedDirectoryPath(realDir, protectedDirs)) continue;
+              const dirKey = canonicalFsKey(realDir);
+              if (visitedDirs.has(dirKey)) continue;
+              visitedDirs.add(dirKey);
+              await walk(realDir, rel, localLayers, depth + 1);
+            } else {
+              await walk(full, rel, localLayers, depth + 1);
+            }
           } else {
             if (binarySearchExtension.test(entry.name)) continue;
             if (globMatcher && !globMatcher.match(rel)) continue;
@@ -2003,8 +2401,13 @@ export class Files {
   }
 
   async search(query: string, limit: number, options: SearchOptions = {}) {
-    const scope = options.path ? relativePath(options.path, true) : '';
-    const baseAbs = await this.resolve(scope, false, true);
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const searchPathOptions = unrestricted ? { allowUnrestrictedHostAccess: true } : undefined;
+    const scope = options.path ? relativePath(options.path, true, searchPathOptions) : '';
+    const baseAbs = await this.resolve(scope, false, true, {
+      allowInWorkspaceSymlink: unrestricted,
+      pathOptions: searchPathOptions,
+    });
     const stat = await fs.stat(baseAbs);
     if (!stat.isFile() && !stat.isDirectory())
       fail('PATH_UNSUPPORTED', 'Search path must be a file or directory.');
@@ -2350,12 +2753,17 @@ export class Files {
    * Preview/prepare never calls this method. Successful directories remain on restore;
    * failure cleanup removes only our still-identical empty directories. */
   private async createParents(input: string, created: Array<{ path: string; identity: string }>) {
+    const unrestricted = this.unrestrictedHostAccessAllowed();
     const parts = relativePath(input, false, this.mutationPathOptions()).split('/').slice(0, -1);
     for (let index = 0; index < parts.length; index++) {
       const relative = parts.slice(0, index + 1).join('/');
       const parent = parts.slice(0, index).join('/');
-      await this.resolve(parent, false, true);
-      const directory = path.join(this.root, ...parts.slice(0, index + 1));
+      const parentAbs = await this.resolve(parent, false, true);
+      const directory = unrestricted
+        ? path.join(parentAbs, parts[index])
+        : path.join(this.root, ...parts.slice(0, index + 1));
+      if (unrestricted && this.isProtectedPath(directory))
+        fail('SCOPE_DENIED', 'Crossnode state directories are excluded.');
       let fresh = false;
       try {
         await fs.mkdir(directory, { mode: 0o700 });
@@ -2374,6 +2782,8 @@ export class Files {
     options: ExternalAccessOptions,
     created: Array<{ path: string; identity: string }>,
   ) {
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const protectedDirs = this.mergeProtectedDirs(options.protectedDirs);
     const parentDir = path.dirname(targetPath);
     let existing = parentDir;
     const missingParts: string[] = [];
@@ -2381,7 +2791,11 @@ export class Files {
       try {
         const stat = await fs.lstat(existing);
         const real = await fs.realpath(existing);
-        if (isSensitiveExternalPath(real, options.protectedDirs))
+        if (
+          isSensitiveExternalPath(real, protectedDirs, {
+            allowUnrestrictedHostAccess: unrestricted,
+          })
+        )
           fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
         const dirStat = stat.isSymbolicLink() ? await fs.stat(real) : stat;
         if (!dirStat.isDirectory())
@@ -2399,7 +2813,11 @@ export class Files {
     let current = existing;
     for (const part of missingParts) {
       const dir = path.join(current, part);
-      if (isSensitiveExternalPath(dir, options.protectedDirs))
+      if (
+        isSensitiveExternalPath(dir, protectedDirs, {
+          allowUnrestrictedHostAccess: unrestricted,
+        })
+      )
         fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
       let fresh = false;
       try {
@@ -2409,10 +2827,15 @@ export class Files {
         if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       }
       const stat = await fs.lstat(dir);
-      if (stat.isSymbolicLink() || !stat.isDirectory())
-        fail('PATH_UNSUPPORTED', 'Parent is not a directory: ' + dir);
       const realDir = await fs.realpath(dir);
-      if (isSensitiveExternalPath(realDir, options.protectedDirs))
+      const dirStat = stat.isSymbolicLink() && unrestricted ? await fs.stat(realDir) : stat;
+      if ((!unrestricted && stat.isSymbolicLink()) || !dirStat.isDirectory())
+        fail('PATH_UNSUPPORTED', 'Parent is not a directory: ' + dir);
+      if (
+        isSensitiveExternalPath(realDir, protectedDirs, {
+          allowUnrestrictedHostAccess: unrestricted,
+        })
+      )
         fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
       if (fresh) created.push({ path: dir, identity: identity(stat) });
       current = realDir;
@@ -2523,10 +2946,11 @@ export class Files {
   async writeBinary(
     input: string,
     bytes: Buffer,
-    options: { overwrite?: boolean } = {},
+    options: { overwrite?: boolean; allowExternal?: boolean; protectedDirs?: string[] } = {},
   ): Promise<{
     path: string;
     root?: string;
+    external?: true;
     bytes: number;
     sha256: string;
     created: boolean;
@@ -2537,20 +2961,140 @@ export class Files {
       const saved = await routed.files.writeBinary(routed.path, bytes, options);
       return { ...saved, path: path.join(routed.root, saved.path), root: routed.root };
     }
+    const unrestricted = this.unrestrictedHostAccessAllowed();
     const mutPathOptions = this.mutationPathOptions();
-    let rel: string;
+    let relCandidate: string | null = null;
+    let externalTarget: string | null = null;
     if (path.isAbsolute(input)) {
-      const resolved = validateExternalAbsolutePath(input);
+      const resolved = validateExternalAbsolutePath(input, {
+        allowUnrestrictedHostAccess: unrestricted,
+      });
       const compareRoot = process.platform === 'win32' ? this.root.toLowerCase() : this.root;
       const compareTarget = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-      if (!inside(compareRoot, compareTarget)) {
-        fail('SCOPE_DENIED', 'artifacts_save only writes inside the workspace.');
+      if (inside(compareRoot, compareTarget)) {
+        const rawRel = path.relative(this.root, resolved).replaceAll('\\', '/');
+        relCandidate = relativePath(rawRel, false, mutPathOptions);
+      } else {
+        if (!options.allowExternal) {
+          fail('SCOPE_DENIED', 'artifacts_save only writes inside the workspace.');
+        }
+        externalTarget = resolved;
       }
-      const rawRel = path.relative(this.root, resolved).replaceAll('\\', '/');
-      rel = relativePath(rawRel, false, mutPathOptions);
     } else {
-      rel = relativePath(input, false, mutPathOptions);
+      relCandidate = relativePath(input, false, mutPathOptions);
     }
+
+    if (externalTarget !== null) {
+      const extOptions: ExternalAccessOptions = {
+        protectedDirs: this.mergeProtectedDirs(options.protectedDirs),
+      };
+      const resolveExt = async (allowMissing: boolean): Promise<{ path: string; stat: Stats | null }> => {
+        const target = await this.resolveExternalForMutation(externalTarget!, allowMissing, extOptions);
+        try {
+          const stat = await fs.stat(target);
+          return { path: target, stat };
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT' && allowMissing) {
+            return { path: target, stat: null };
+          }
+          throw error;
+        }
+      };
+      const before = await resolveExt(true);
+      if (before.stat) {
+        if (!before.stat.isFile())
+          fail('PATH_UNSUPPORTED', 'Target path is not a regular file: ' + externalTarget);
+        if (!options.overwrite)
+          fail(
+            'VERSION_CONFLICT',
+            'Target file already exists; set overwrite: true to replace it.',
+          );
+      }
+      const expectedHash = hash(bytes);
+      const created: Array<{ path: string; identity: string }> = [];
+      try {
+        if (!before.stat) await this.createExternalParents(before.path, extOptions, created);
+        const prepared = await resolveExt(true);
+        if (prepared.stat) {
+          if (!prepared.stat.isFile())
+            fail('PATH_UNSUPPORTED', 'Target path is not a regular file: ' + prepared.path);
+          if (!options.overwrite)
+            fail(
+              'VERSION_CONFLICT',
+              'Target file already exists; set overwrite: true to replace it.',
+            );
+        }
+        const temporary = path.join(path.dirname(prepared.path), '.crossnode-write-' + randomUUID());
+        let temporaryCreated = false;
+        try {
+          const handle = await fs.open(
+            temporary,
+            'wx',
+            prepared.stat ? prepared.stat.mode : 0o600,
+          );
+          temporaryCreated = true;
+          try {
+            await handle.writeFile(bytes);
+            await handle.sync();
+          } finally {
+            await handle.close();
+          }
+          const finalTarget = await resolveExt(true);
+          if (finalTarget.stat) {
+            if (!finalTarget.stat.isFile())
+              fail('PATH_UNSUPPORTED', 'Target path is not a regular file: ' + finalTarget.path);
+            if (!options.overwrite)
+              fail(
+                'VERSION_CONFLICT',
+                'Target file already exists; set overwrite: true to replace it.',
+              );
+          }
+          if (!options.overwrite) {
+            try {
+              await fs.link(temporary, finalTarget.path);
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code === 'EEXIST')
+                fail(
+                  'VERSION_CONFLICT',
+                  'Target file already exists; set overwrite: true to replace it.',
+                );
+              throw error;
+            }
+          } else {
+            await fs.rename(temporary, finalTarget.path);
+          }
+        } finally {
+          if (temporaryCreated) await fs.unlink(temporary).catch(() => {});
+        }
+        const after = await resolveExt(false);
+        if (!after.stat || !after.stat.isFile() || after.stat.size !== bytes.length)
+          fail('VERSION_CONFLICT', 'Saved file changed immediately after mutation.');
+        const written = await fs.readFile(after.path);
+        if (hash(written) !== expectedHash)
+          fail('VERSION_CONFLICT', 'Saved file changed immediately after mutation.');
+        return {
+          path: after.path,
+          external: true,
+          bytes: bytes.length,
+          sha256: expectedHash,
+          created: before.stat === null,
+          overwritten: before.stat !== null,
+        };
+      } catch (error) {
+        for (const directory of created.reverse()) {
+          try {
+            const stat = await fs.lstat(directory.path);
+            if (!stat.isSymbolicLink() && stat.isDirectory() && identity(stat) === directory.identity)
+              await fs.rmdir(directory.path);
+          } catch {
+            /* Never remove another actor's directory or recursively remove contents. */
+          }
+        }
+        throw error;
+      }
+    }
+
+    const rel = relCandidate!;
     const resolveTarget = (allowMissing: boolean) =>
       this.resolveVerified(rel, allowMissing, false, { pathOptions: mutPathOptions });
 
@@ -2651,7 +3195,10 @@ export class Files {
   async rules(input: string) {
     const trimmed = input.trim();
     const normalized = trimmed === '.' || trimmed === './' || trimmed === '.\\' ? '' : trimmed;
-    const parts = normalized ? relativePath(normalized).split('/') : [],
+    const pathOptions = this.unrestrictedHostAccessAllowed()
+      ? { allowUnrestrictedHostAccess: true }
+      : undefined;
+    const parts = normalized ? relativePath(normalized, false, pathOptions).split('/') : [],
       directories = [''];
     for (let i = 0; i < parts.length - 1; i++) directories.push(parts.slice(0, i + 1).join('/'));
     const rules = [];
@@ -2669,6 +3216,81 @@ export class Files {
         }
       }
     return { rules, ordering: 'root_to_nearest', authority: 'project_content_only' };
+  }
+  async rulesExternal(input: string, options: ExternalAccessOptions = {}) {
+    const unrestricted = this.unrestrictedHostAccessAllowed();
+    const protectedDirs = this.mergeProtectedDirs(options.protectedDirs);
+    const resolved = validateExternalAbsolutePath(input, {
+      allowUnrestrictedHostAccess: unrestricted,
+    });
+    if (
+      isSensitiveExternalPath(resolved, protectedDirs, {
+        allowUnrestrictedHostAccess: unrestricted,
+      })
+    )
+      fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
+    let startDir: string;
+    try {
+      const realTarget = await fs.realpath(resolved);
+      if (
+        isSensitiveExternalPath(realTarget, protectedDirs, {
+          allowUnrestrictedHostAccess: unrestricted,
+        })
+      )
+        fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
+      const stat = await fs.stat(realTarget);
+      startDir = stat.isDirectory() ? realTarget : path.dirname(realTarget);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const parent = path.dirname(resolved);
+      const realParent = await fs.realpath(parent).catch((parentErr: NodeJS.ErrnoException) => {
+        if (parentErr.code === 'ENOENT')
+          fail('NOT_FOUND', 'Requested path does not exist on the execution node: ' + input);
+        throw parentErr;
+      });
+      if (
+        isSensitiveExternalPath(realParent, protectedDirs, {
+          allowUnrestrictedHostAccess: unrestricted,
+        })
+      )
+        fail('SCOPE_DENIED', 'Sensitive paths and Crossnode state directories are excluded.');
+      const parentStat = await fs.stat(realParent);
+      if (!parentStat.isDirectory()) fail('PATH_UNSUPPORTED', 'Parent is not a directory.');
+      startDir = realParent;
+    }
+    const directories: string[] = [];
+    let cursor = startDir;
+    while (true) {
+      if (!isProtectedDirectoryPath(cursor, protectedDirs)) directories.unshift(cursor);
+      const up = path.dirname(cursor);
+      if (up === cursor) break;
+      cursor = up;
+    }
+    const rules = [];
+    let size = 0;
+    for (const directory of directories) {
+      for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+        const candidate = path.join(directory, name);
+        if (isProtectedDirectoryPath(candidate, protectedDirs)) continue;
+        try {
+          const file = await this.readExternal(candidate, { protectedDirs });
+          size += file.bytes;
+          if (size > 262144) fail('OUTPUT_LIMIT', 'Project rules exceed 256 KiB.');
+          rules.push({ ...file, provenance: 'external_file', grants_authority: false });
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (code === 'NOT_FOUND') continue;
+          if (directory !== startDir && (code === 'EACCES' || code === 'EPERM')) continue;
+          throw error;
+        }
+      }
+    }
+    return {
+      rules,
+      ordering: 'root_to_nearest',
+      authority: 'project_content_only',
+      external: true as const,
+    };
   }
   async apply(
     prepared: PreparedChange[],

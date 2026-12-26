@@ -772,7 +772,7 @@ export const hostConfigSchema = z
     command_profiles: z.array(commandProfileSchema).default([]),
     /** Host-local concurrent command capacity; defaults to the legacy two slots. */
     command_slots: z.number().int().min(1).max(64).default(2),
-    sandbox_mode: z.enum(['host_contained', 'workspace_sandbox', 'strict_offline']).optional(),
+    sandbox_mode: z.enum(['unrestricted', 'host_contained', 'workspace_sandbox', 'strict_offline']).optional(),
     sandbox_writable_paths: z.array(z.string().min(1).max(4096)).max(16).optional(),
     allow_project_env_files: z.boolean().optional(),
     frontend_preview: z

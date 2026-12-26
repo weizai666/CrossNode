@@ -23,7 +23,7 @@ import type { RegisterElicitationCompletion } from '../../contracts/src/elicitat
 import { validateElicitationAnswer } from './elicitation-validation.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
-import { Files, decodeTextBytes, type MutationAccessOptions } from './files.ts';
+import { Files, decodeTextBytes, inside, type MutationAccessOptions } from './files.ts';
 import {
   HostCheckouts,
   PRIMARY_CHECKOUT_ID,
@@ -75,18 +75,27 @@ const UNATTENDED_SWARM_APPROVAL_DENIED =
 function isUnattendedSwarmWorker(grant: Grant): boolean {
   return grant.swarm?.unattended === true && grant.id !== 'local-owner';
 }
-function canReadExternal(grant: Grant): boolean {
+function isReadOnlyGrant(grant: Grant): boolean {
+  return grant.permission_mode === 'read_only';
+}
+function canReadExternal(grant: Grant, unrestricted = false): boolean {
+  if (unrestricted) return true;
   if (isWorkspaceJailed(grant)) return false;
   return (
     grant.id === 'local-owner' ||
     ['ask', 'auto', 'full_access'].includes(grant.permission_mode ?? '')
   );
 }
-function canWriteExternalDirectly(grant: Grant): boolean {
+function canWriteExternalDirectly(grant: Grant, unrestricted = false): boolean {
+  if (unrestricted) {
+    if (isReadOnlyGrant(grant) || !grant.modes.includes('edit')) return false;
+    return true;
+  }
   if (isWorkspaceJailed(grant)) return false;
   return grant.id === 'local-owner' || grant.permission_mode === 'full_access';
 }
-function canRequestExternalWriteApproval(grant: Grant): boolean {
+function canRequestExternalWriteApproval(grant: Grant, unrestricted = false): boolean {
+  if (unrestricted) return false;
   if (isWorkspaceJailed(grant)) return false;
   return grant.permission_mode === 'ask' || grant.permission_mode === 'auto';
 }
@@ -199,6 +208,9 @@ export class Host {
     if (provided) return provided;
     return path.basename(this.config.workspace.root) || this.config.workspace.id;
   }
+  isUnrestrictedHostAccess(): boolean {
+    return this.config.sandbox_mode === 'unrestricted';
+  }
   private constructor(
     config: HostConfig,
     files: Files,
@@ -208,7 +220,11 @@ export class Host {
   ) {
     this.config = config;
     this.files = files;
-    this.files.setPolicy({ allowProjectEnvFiles: () => Boolean(this.config.allow_project_env_files) });
+    this.files.setPolicy({
+      allowProjectEnvFiles: () => Boolean(this.config.allow_project_env_files),
+      allowUnrestrictedHostAccess: () => this.config.sandbox_mode === 'unrestricted',
+      protectedDirs: () => [this.config.state_dir],
+    });
     this.checkouts = checkouts;
     this.store = store;
     this.toolTransportReceipts = new DurableToolReceipts(store.db);
@@ -224,6 +240,8 @@ export class Host {
       fail('INVALID_CONFIG', 'State directory must be absolute.');
     const files = await Files.open(config.workspace.root, {
       allowProjectEnvFiles: () => Boolean(config.allow_project_env_files),
+      allowUnrestrictedHostAccess: () => config.sandbox_mode === 'unrestricted',
+      protectedDirs: () => [config.state_dir],
     });
     const extras = await validateWorkspaceRoots(files.root, path.resolve(config.state_dir), [], config.workspace.extra_roots);
     if (config.workspace.extra_roots) config.workspace.extra_roots = extras;
@@ -701,7 +719,11 @@ export class Host {
         continue;
       }
       const decision = controlledWrite
-        ? commandWriteConflict(effect, files, grant.permission_mode === 'full_access')
+        ? commandWriteConflict(
+            effect,
+            files,
+            grant.permission_mode === 'full_access' || this.isUnrestrictedHostAccess(),
+          )
         : {
             blocked: true,
             optimistic: false,
@@ -732,7 +754,7 @@ export class Host {
           ? this.sandboxCapabilities.strict_offline_available
           : false;
     const extraEnv =
-      sandboxMode !== 'host_contained' && ctx.kind !== 'primary'
+      sandboxMode !== 'host_contained' && sandboxMode !== 'unrestricted' && ctx.kind !== 'primary'
         ? { GIT_OPTIONAL_LOCKS: '0' }
         : undefined;
     this.commands.start(
@@ -1009,11 +1031,10 @@ export class Host {
       | Pick<ApprovalEnvelope, 'approval_reason' | 'external_paths' | 'preview_files'>
       | undefined;
     if (op.tool === 'changes_apply') {
+      const unrestricted = this.isUnrestrictedHostAccess();
       const allowExternal =
-        !isWorkspaceJailed(grant) &&
-        (grant.id === 'local-owner' ||
-          grant.permission_mode === 'full_access' ||
-          existingEnvelope?.approval_reason === 'external_write');
+        canWriteExternalDirectly(grant, unrestricted) ||
+        (!isWorkspaceJailed(grant) && existingEnvelope?.approval_reason === 'external_write');
       const prepared = await ctx.files.prepareReplacements(
         args.files as Parameters<Files['prepareReplacements']>[0],
         { allowExternal, protectedDirs: [this.config.state_dir] },
@@ -1043,11 +1064,17 @@ export class Host {
     }
     let resolvedCommand = existingEnvelope?.resolved_command;
     if (op.tool === 'commands_exec' && !resolvedCommand) {
-      const resolved = await resolveNodeCommand(args, ctx.root, isWorkspaceJailed(grant), ctx.files);
+      const resolved = await resolveNodeCommand(args, ctx.root, isWorkspaceJailed(grant), ctx.files, {
+        unrestricted: this.isUnrestrictedHostAccess(),
+      });
       resolvedCommand = {
         executable: resolved.profile.executable,
         cwd: resolved.cwd,
-        ...(resolved.prefixArgs.length > 0 ? { prefix_args: resolved.prefixArgs } : {}),
+        ...(resolved.argsFrozen
+          ? { resolved_args: resolved.profile.args }
+          : resolved.prefixArgs.length > 0
+            ? { prefix_args: resolved.prefixArgs }
+            : {}),
       };
     }
     const envelope = this.approvalEnvelope(
@@ -1579,20 +1606,25 @@ export class Host {
           result = await this.scopedResourceTool(grant, request.tool, args, checkDocumentGrant);
         } else {
           const input = String(args.path);
+          const unrestricted = this.isUnrestrictedHostAccess();
           const root = ctx.files.extraRoot(input);
-          const nodeAccess = !root && canReadExternal(grant);
+          const nodeAccess = !root && canReadExternal(grant, unrestricted);
           const projectPath = root ? input : path.isAbsolute(input) && nodeAccess ? undefined
             : path.isAbsolute(input) ? path.relative(ctx.root, input) : input;
           const filename = path.isAbsolute(input) && nodeAccess
-            ? await fs.realpath(input).catch((error: NodeJS.ErrnoException) => {
-              if (error.code === 'ENOENT') fail('NOT_FOUND', 'Document does not exist on the execution node: ' + input);
-              throw error;
-            })
+            ? await ctx.files.resolveExternal(input, { protectedDirs: [this.config.state_dir] })
             : await ctx.files.resolve(projectPath!);
           result = await this.documents.read({ filename, name: path.basename(filename) }, args, checkDocumentGrant);
           if (root) result = { ...result, root, external: false };
-          if (projectPath !== undefined && await ctx.files.resolve(projectPath) !== filename)
+          if (projectPath !== undefined) {
+            if ((await ctx.files.resolve(projectPath)) !== filename)
+              fail('VERSION_CONFLICT', 'The document path changed during reading.');
+          } else if (
+            (await ctx.files.resolveExternal(input, { protectedDirs: [this.config.state_dir] })) !==
+            filename
+          ) {
             fail('VERSION_CONFLICT', 'The document path changed during reading.');
+          }
         }
         checkDocumentGrant();
         const { frames: _frames, content: _content, ...metadata } = result as Record<string, unknown>;
@@ -1607,9 +1639,12 @@ export class Host {
           this.checkGrantLifetime(grant);
           this.checkMode(grant, 'read');
         };
+        const mediaOptions = this.isUnrestrictedHostAccess()
+          ? { allowExternal: true, protectedDirs: [this.config.state_dir] }
+          : undefined;
         const result = request.tool === 'images_read'
-          ? await this.media.images(args, checkMediaGrant, ctx.files)
-          : await this.media.video(args, checkMediaGrant, ctx.files);
+          ? await this.media.images(args, checkMediaGrant, ctx.files, mediaOptions)
+          : await this.media.video(args, checkMediaGrant, ctx.files, mediaOptions);
         if (this.closed) fail('CANCELLED', 'Host closed before media could be returned.');
         if (this.store.revoked(grant.id)) fail('GRANT_REVOKED', 'Session capability was revoked during media reading.');
         this.checkGrantLifetime(grant);
@@ -1688,8 +1723,11 @@ export class Host {
               bytes: Buffer;
             };
             this.assertArtifactAccess(grant, artifactId);
+            const unrestricted = this.isUnrestrictedHostAccess();
             const saved = await ctx.files.writeBinary(String(args.path), loaded.bytes, {
               overwrite: args.overwrite === true,
+              allowExternal: unrestricted && canWriteExternalDirectly(grant, true),
+              protectedDirs: [this.config.state_dir],
             });
             return {
               checkout_id: ctx.checkout_id,
@@ -1698,7 +1736,11 @@ export class Host {
               mime_type: loaded.info.mime_type ?? 'application/octet-stream',
               kind: loaded.info.kind ?? 'file',
               path: saved.path,
-              ...(saved.root ? { root: saved.root, external: false } : {}),
+              ...(saved.root
+                ? { root: saved.root, external: false }
+                : saved.external
+                  ? { external: true }
+                  : {}),
               bytes: saved.bytes,
               sha256: loaded.info.hash,
               created: saved.created,
@@ -1712,7 +1754,45 @@ export class Host {
       }
       case 'git_status':
       case 'git_diff': {
-        const target = await ctx.files.route(String(args.path ?? ''));
+        const rawPath = String(args.path ?? '');
+        const target = await ctx.files.route(rawPath);
+        if (!target.root && this.isUnrestrictedHostAccess() && rawPath && path.isAbsolute(rawPath)) {
+          const realTarget = await ctx.files.resolveExternal(rawPath, {
+            protectedDirs: [this.config.state_dir],
+          });
+          const compareRoot = process.platform === 'win32' ? ctx.files.root.toLowerCase() : ctx.files.root;
+          const compareTarget = process.platform === 'win32' ? realTarget.toLowerCase() : realTarget;
+          if (inside(compareRoot, compareTarget)) {
+            const rel = path.relative(ctx.files.root, realTarget).replaceAll('\\', '/');
+            if (request.tool === 'git_status' && rel) await ctx.files.resolve(rel, false, true);
+            const result =
+              request.tool === 'git_status'
+                ? await gitStatus(ctx.files)
+                : await gitDiff(ctx.files, rel || undefined, Boolean(args.staged));
+            return this.evidence({
+              ...result,
+              checkout_id: ctx.checkout_id,
+              execution_node: this.config.node_id,
+            });
+          }
+          const stat = await fs.stat(realTarget);
+          if (!stat.isDirectory() && !stat.isFile())
+            fail('PATH_UNSUPPORTED', 'Git target must be a file or directory.');
+          const extDir = stat.isDirectory() ? realTarget : path.dirname(realTarget);
+          const extName = stat.isFile() ? path.basename(realTarget) : undefined;
+          const extFiles = await Files.openExternalDirectory(extDir, ctx.files.inheritedPolicy());
+          const result =
+            request.tool === 'git_status'
+              ? await gitStatus(extFiles)
+              : await gitDiff(extFiles, extName, Boolean(args.staged));
+          return this.evidence({
+            ...result,
+            root: extDir,
+            external: true,
+            checkout_id: ctx.checkout_id,
+            execution_node: this.config.node_id,
+          });
+        }
         if (request.tool === 'git_status' && target.path)
           await target.files.resolve(target.path, false, true);
         const result = request.tool === 'git_status'
@@ -1726,7 +1806,20 @@ export class Host {
         });
       }
       case 'rules_read': {
-        const target = await ctx.files.route(String(args.path));
+        const rawPath = String(args.path);
+        const target = await ctx.files.route(rawPath);
+        if (!target.root && this.isUnrestrictedHostAccess() && path.isAbsolute(rawPath)) {
+          const resolved = path.resolve(rawPath);
+          const compareRoot = process.platform === 'win32' ? ctx.files.root.toLowerCase() : ctx.files.root;
+          const compareTarget = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+          if (inside(compareRoot, compareTarget)) {
+            const rel = path.relative(ctx.files.root, resolved).replaceAll('\\', '/');
+            return this.evidence(await ctx.files.rules(rel));
+          }
+          return this.evidence(
+            await ctx.files.rulesExternal(rawPath, { protectedDirs: [this.config.state_dir] }),
+          );
+        }
         const result = await target.files.rules(target.path);
         const root = target.root;
         return this.evidence(root ? {
@@ -1795,9 +1888,13 @@ export class Host {
           permission_mode: grant.permission_mode ?? null,
           native_permissions: grant.native_permissions ?? null,
           execution_scope:
-            grant.permission_mode === 'full_access' && !isWorkspaceJailed(grant)
+            (grant.permission_mode === 'full_access' && !isWorkspaceJailed(grant)) ||
+            (this.isUnrestrictedHostAccess() &&
+              !isReadOnlyGrant(grant) &&
+              grant.modes.some((m) => m === 'edit' || m === 'execute'))
               ? 'execution_node'
               : 'project',
+          unrestricted_host_access: this.isUnrestrictedHostAccess(),
           node_command: await (async () => {
             const effectiveMode = sandboxModeForGrant(
               grant.permission_mode,
@@ -1849,7 +1946,7 @@ export class Host {
                   ? this.sandboxCapabilities.strict_offline_available
                   : false;
             const backend =
-              mode === 'host_contained'
+              mode === 'host_contained' || mode === 'unrestricted'
                 ? process.platform === 'win32'
                   ? 'windows-job-object'
                   : 'posix-process-group'
@@ -1879,11 +1976,12 @@ export class Host {
           pattern: args.pattern !== undefined ? String(args.pattern) : undefined,
           include_ignored: args.include_ignored === true,
         };
-        const result = canReadExternal(grant) && path.isAbsolute(target.path)
-          ? await target.files.listExternal(target.path, Number(args.offset), Number(args.limit), {
-              ...listOptions, protectedDirs: [this.config.state_dir],
-            })
-          : await target.files.list(target.path, Number(args.offset), Number(args.limit), listOptions);
+        const result =
+          canReadExternal(grant, this.isUnrestrictedHostAccess()) && path.isAbsolute(target.path)
+            ? await target.files.listExternal(target.path, Number(args.offset), Number(args.limit), {
+                ...listOptions, protectedDirs: [this.config.state_dir],
+              })
+            : await target.files.list(target.path, Number(args.offset), Number(args.limit), listOptions);
         const root = target.root;
         return this.evidence(root ? {
           ...result, root, external: false,
@@ -1902,11 +2000,12 @@ export class Host {
           include_ignored: args.include_ignored === true,
           cursor: typeof args.cursor === 'string' ? args.cursor : undefined,
         };
-        const result = canReadExternal(grant) && path.isAbsolute(target.path)
-          ? await target.files.searchExternal(target.path, String(args.query), Number(args.limit), {
-              ...searchOptions, protectedDirs: [this.config.state_dir],
-            })
-          : await target.files.search(String(args.query), Number(args.limit), searchOptions);
+        const result =
+          canReadExternal(grant, this.isUnrestrictedHostAccess()) && path.isAbsolute(target.path)
+            ? await target.files.searchExternal(target.path, String(args.query), Number(args.limit), {
+                ...searchOptions, protectedDirs: [this.config.state_dir],
+              })
+            : await target.files.search(String(args.query), Number(args.limit), searchOptions);
         const root = target.root;
         return this.evidence(root ? {
           ...result, root, external: false,
@@ -1914,7 +2013,7 @@ export class Host {
         } : result);
       }
       case 'files_stat': {
-        const nodeAccess = canReadExternal(grant);
+        const nodeAccess = canReadExternal(grant, this.isUnrestrictedHostAccess());
         const externalOptions = { protectedDirs: [this.config.state_dir] };
         const includeHash = args.include_hash !== false;
         const rawPaths = args.paths as string[];
@@ -1973,7 +2072,7 @@ export class Host {
               if_none_match?: string;
             }>)
           : (args.paths as string[]).map((name) => ({ path: name, range: sharedRange }));
-        const nodeAccess = canReadExternal(grant);
+        const nodeAccess = canReadExternal(grant, this.isUnrestrictedHostAccess());
         const externalOptions = { protectedDirs: [this.config.state_dir] };
         type ReadOutcome =
           | { ok: true; file: Record<string, unknown>; transferredBytes: number }
@@ -2072,7 +2171,10 @@ export class Host {
       case 'changes_preview': {
         const prepared = await ctx.files.prepareReplacements(
           args.files as Parameters<Files['prepareReplacements']>[0],
-          { allowExternal: canReadExternal(grant), protectedDirs: [this.config.state_dir] },
+          {
+            allowExternal: canReadExternal(grant, this.isUnrestrictedHostAccess()),
+            protectedDirs: [this.config.state_dir],
+          },
         );
         return this.evidence({
           checkout_id: ctx.checkout_id,
@@ -2088,9 +2190,10 @@ export class Host {
         });
       }
       case 'changes_apply': {
+        const unrestricted = this.isUnrestrictedHostAccess();
         const fileArgs = args.files as Parameters<Files['prepareReplacements']>[0];
         let mutationOptions: MutationAccessOptions = {
-          allowExternal: canWriteExternalDirectly(grant) || Boolean(approvedOperation),
+          allowExternal: canWriteExternalDirectly(grant, unrestricted) || Boolean(approvedOperation),
           protectedDirs: [this.config.state_dir],
           allowOverwrite: true,
         };
@@ -2105,8 +2208,8 @@ export class Host {
         if (
           !existingOp &&
           !approvedOperation &&
-          !canWriteExternalDirectly(grant) &&
-          canRequestExternalWriteApproval(grant) &&
+          !canWriteExternalDirectly(grant, unrestricted) &&
+          canRequestExternalWriteApproval(grant, unrestricted) &&
           fileArgs.some((item) => path.isAbsolute(item.path) && !ctx.files.extraRoot(item.path))
         ) {
           const prepared = await ctx.files.prepareReplacements(fileArgs, {
@@ -2190,8 +2293,9 @@ export class Host {
           .map((c) => String(c.path))
           .filter((p) => path.isAbsolute(p) && !restoreCtx.files.extraRoot(p));
         const hasExternal = externalRestorePaths.length > 0;
+        const unrestricted = this.isUnrestrictedHostAccess();
         const restoreMutationOptions: MutationAccessOptions = {
-          allowExternal: canWriteExternalDirectly(grant) || Boolean(approvedOperation),
+          allowExternal: canWriteExternalDirectly(grant, unrestricted) || Boolean(approvedOperation),
           protectedDirs: [this.config.state_dir],
         };
         let requireApproval = false;
@@ -2213,8 +2317,13 @@ export class Host {
             await restoreCtx.files.verifyExtraRoot(file);
           }
         }
-        if (hasExternal && !existingOp && !approvedOperation && !canWriteExternalDirectly(grant)) {
-          if (!canRequestExternalWriteApproval(grant))
+        if (
+          hasExternal &&
+          !existingOp &&
+          !approvedOperation &&
+          !canWriteExternalDirectly(grant, unrestricted)
+        ) {
+          if (!canRequestExternalWriteApproval(grant, unrestricted))
             fail('SCOPE_DENIED', 'Use an ordinary project-relative path.');
           if (originalOp.tool !== 'changes_apply' || originalOp.status !== 'succeeded')
             fail(
@@ -2395,19 +2504,22 @@ export class Host {
                 ...args,
                 executable: frozen.executable,
                 cwd: frozen.cwd,
-                ...(frozen.prefix_args?.length
-                  ? {
-                      args: [
-                        ...frozen.prefix_args,
-                        ...(Array.isArray(args.args) ? args.args : []),
-                      ],
-                    }
-                  : {}),
+                ...(frozen.resolved_args
+                  ? { args: frozen.resolved_args }
+                  : frozen.prefix_args?.length
+                    ? {
+                        args: [
+                          ...frozen.prefix_args,
+                          ...(Array.isArray(args.args) ? args.args : []),
+                        ],
+                      }
+                    : {}),
               }
             : args,
           ctx.root,
           isWorkspaceJailed(grant),
           ctx.files,
+          { unrestricted: this.isUnrestrictedHostAccess() },
         );
         this.assertMutationAuthority(grant, approvedOperation);
         const record = this.store.create(

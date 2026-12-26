@@ -24,6 +24,8 @@ import {
   resolveNativeControls,
   nativeBridgePermission,
   defaultNativeControls,
+  shouldElevateNativeControlsForUnrestrictedProject,
+  effectiveNativeControlsForProject,
   type NativeProvider,
 } from '../../agent-host/src/native-controls.ts';
 import { ConversationTimings } from './conversation-timing.ts';
@@ -206,6 +208,7 @@ export interface ConversationTurn {
 export interface ConversationPorts {
   assertProject: (id: string) => void;
   host: (id: string) => Host;
+  projectSandboxMode?: (projectId: string) => string | null | undefined;
   validate: (profile: AgentProfileRecord) => Promise<void>;
   /** Throws when the turn's extensions cannot run at all; skipped, not-ready ones do not. */
   checkExtensions?: (input: {
@@ -982,8 +985,19 @@ export class Conversations {
       const nativePending = nativeState ? this.nativeControlPending(row, path, nativeState, settings) : undefined;
       const codexPermissions =
         profile?.provider === 'codex'
-          ? codexPermissionState(this.db, path, settings, profile, (revision) =>
-              this.profiles.matchesExecutionRevision(profile!, revision),
+          ? codexPermissionState(
+              this.db,
+              path,
+              settings,
+              profile,
+              (revision) => this.profiles.matchesExecutionRevision(profile!, revision),
+              effectiveNativeControlsForProject('codex', settings.native_controls, {
+                projectSandboxMode: this.ports.projectSandboxMode?.(String(row.project_id)),
+                agentHostIsRemote: profile.node_id !== 'local',
+                permissionMode: settings.authorization.permission_mode,
+                modes: settings.authorization.modes,
+                workMode: settings.work_mode,
+              }),
             )
           : undefined;
       return {
@@ -1331,7 +1345,14 @@ export class Conversations {
     const nativeState = profile?.provider === 'dsh' ? this.nativeControlState(path) : undefined;
     const nativePending = nativeState ? this.nativeControlPending(row,path,nativeState,settings) : undefined;
     const codexPermissions = profile?.provider==='codex' ? codexPermissionState(this.db,path,settings,profile,
-      revision=>this.profiles.matchesExecutionRevision(profile,revision)) : undefined;
+      revision=>this.profiles.matchesExecutionRevision(profile,revision),
+      effectiveNativeControlsForProject('codex', settings.native_controls, {
+        projectSandboxMode: this.ports.projectSandboxMode?.(String(row.project_id)),
+        agentHostIsRemote: profile.node_id !== 'local',
+        permissionMode: settings.authorization.permission_mode,
+        modes: settings.authorization.modes,
+        workMode: settings.work_mode,
+      })) : undefined;
     return {
       id,
       project_id: String(row.project_id),
@@ -4234,10 +4255,32 @@ export class Conversations {
     // Admit the actual persisted native permission, not a stale UI baseline.
     // Keep requested intent separate so unchanged settings do not reset SDK state.
     const leavingLegacyPlan = controlState?.legacy_plan_permissions === true && settings.work_mode !== 'plan';
-    const effectiveControls = controlState && !leavingLegacyPlan && canonical(settings.native_controls) === canonical(controlIntent?.native_controls)
+    const baseEffectiveControls = controlState && !leavingLegacyPlan && canonical(settings.native_controls) === canonical(controlIntent?.native_controls)
       ? controlState.native_controls ?? settings.native_controls : settings.native_controls;
+    const unrestrictedElevationContext = {
+      projectSandboxMode: host.config.sandbox_mode,
+      agentHostIsRemote: profile.node_id !== 'local',
+      permissionMode: settings.authorization.permission_mode,
+      modes: settings.authorization.modes,
+      workMode: settings.work_mode,
+      control,
+    };
+    const elevateNativeForUnrestricted = shouldElevateNativeControlsForUnrestrictedProject(
+      baseEffectiveControls,
+      unrestrictedElevationContext,
+    );
+    const effectiveControls = elevateNativeForUnrestricted
+      ? effectiveNativeControlsForProject(
+          profile.provider,
+          baseEffectiveControls,
+          unrestrictedElevationContext,
+        )
+      : baseEffectiveControls;
+    const requestedControls = elevateNativeForUnrestricted
+      ? effectiveControls
+      : settings.native_controls;
     const controlRequested = controlIntent ? {mode:settings.work_mode ?? 'default',
-      ...(settings.native_controls ? {native_controls:settings.native_controls} : {})} : undefined;
+      ...(requestedControls ? {native_controls:requestedControls} : {})} : undefined;
     const allowed = plan ? new Set(plan.prefix) : null;
     const contextArtifactIds = this.contextArtifactIds(
       allowed ? sendPath.filter(row => allowed.has(String(row.id))) : sendPath,
@@ -4362,17 +4405,24 @@ export class Conversations {
       ) {
         fail('CANCELLED', 'The message was cancelled before execution.');
       }
+      const turnGrantControls = effectiveControls ?? settings.native_controls;
       const scope = {
         ...settings.authorization,
+        ...(elevateNativeForUnrestricted
+          ? {
+              permission_mode: 'full_access' as const,
+              full_access_confirmed: true,
+            }
+          : {}),
         ...(profile.provider === 'claude' &&
-        settings.native_controls &&
-        settings.native_controls.permission_mode !== 'crossnode_read_only' &&
+        turnGrantControls &&
+        turnGrantControls.permission_mode !== 'crossnode_read_only' &&
         settings.work_mode !== 'plan' &&
         !control
           ? {
               native_permissions: {
                 provider: 'claude',
-                mode: settings.native_controls.permission_mode,
+                mode: turnGrantControls.permission_mode,
               },
             }
           : {}),

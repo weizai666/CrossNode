@@ -52,6 +52,7 @@ export interface TurnWorkspaceContext {
   agent_host_is_remote: boolean;
   agent_cwd_is_workspace: boolean;
   checkout_id?: string;
+  project_sandbox_mode?: 'unrestricted' | 'host_contained' | 'workspace_sandbox' | 'strict_offline' | null;
 }
 
 /** Fresh per-turn policy: no static native process can retain an obsolete grant mode. */
@@ -61,6 +62,7 @@ export function turnPermissionContext(
 ): string {
   if (!grant.permission_mode) return ''; // Legacy grants discover their exact capabilities via workspace_info.
   const canExecute = permissionCanUseNodeCommand(grant);
+  const unrestricted = workspace?.project_sandbox_mode === 'unrestricted';
   const workspaceGuidance = workspace
     ? workspace.agent_cwd_is_workspace
       ? '\nVerify actual workspace contents with files_list or files_search rather than inferring from screenshots.'
@@ -83,6 +85,12 @@ export function turnPermissionContext(
             ...(workspace.checkout_id && workspace.checkout_id !== 'primary'
               ? { checkout_id: workspace.checkout_id }
               : {}),
+            ...(unrestricted
+              ? {
+                  project_sandbox_mode: 'unrestricted',
+                  unrestricted_host_access: true,
+                }
+              : {}),
           }
         : {}),
     }) +
@@ -93,8 +101,13 @@ export function turnPermissionContext(
       : '') +
     '\nFor background commands, poll commands_status(wait_ms:30000) and read commands_output from saved cursors when results are needed. Reuse the original operation_id to read prior command output on this branch.' +
     (canExecute
-      ? '\nExecute task commands directly via commands_exec without asking for chat approval; missing command profiles do not restrict commands_exec.'
-      : '\nRead-only turn; call workspace_info for current capabilities.') +
+      ? (unrestricted
+          ? '\nProject unrestricted host access (unrestricted) is enabled: Crossnode tools may read, write, and execute files anywhere on the execution host (including sensitive paths and outside workspace_root) without external-write approval; only Crossnode state_dir remains protected.'
+          : '') +
+        '\nExecute task commands directly via commands_exec without asking for chat approval; missing command profiles do not restrict commands_exec.'
+      : unrestricted
+        ? '\nRead-only turn (file edits and command execution are disabled); project unrestricted host access allows reading files anywhere on the execution host outside Crossnode state_dir. Call workspace_info for current capabilities.'
+        : '\nRead-only turn; call workspace_info for current capabilities.') +
     '\n'
   );
 }

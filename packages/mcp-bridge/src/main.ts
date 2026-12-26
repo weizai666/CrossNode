@@ -125,41 +125,41 @@ const descriptions: Record<string, string> = {
   artifacts_read:
     'Read a granted immutable artifact in bounded base64 byte slices.',
   artifacts_save:
-    'Copy a granted attachment artifact (image, video, document, or binary file) directly into a workspace file on the execution node without transferring base64 through model context. Creates parent directories automatically; fails if target exists unless overwrite:true. Preserve idempotency_key.',
+    'Copy a granted attachment artifact (image, video, document, or binary file) directly into a workspace file (or any non-state_dir host path in unrestricted mode) on the execution node without transferring base64 through model context. Creates parent directories automatically; fails if target exists unless overwrite:true. Preserve idempotency_key.',
   host_conversation_read:
     'Read turns from the parent conversation (for on-demand collaborator calls). Paginate with limit/before_turn_id, look up turn_id, or filter with query.',
   call_result_read:
     'Read the full output and changed-file summary of a completed collaborator Call run in this conversation when its inline summary was truncated.',
   documents_read:
-    'Read PDF or DOCX files on the execution node via path (workspace-relative or local absolute) or attached artifact_id. mode:info returns metadata; mode:text returns text/tables with optional pages or query (paginate via next_offset + expected_hash); mode:pages returns up to 3 PDF page images (e.g. pages "1-3" or "5,8").',
+    'Read PDF or DOCX files on the execution node via path (workspace-relative or local absolute, excluding state_dir) or attached artifact_id. mode:info returns metadata; mode:text returns text/tables with optional pages or query (paginate via next_offset + expected_hash); mode:pages returns up to 3 PDF page images (e.g. pages "1-3" or "5,8").',
   git_status:
-    'Read project-scoped Git status, including uncommitted changes. Set path to a registered extra root to select its repository. No hooks or fsmonitor commands are run.',
+    'Read Git status, including uncommitted changes. Set path to a registered extra root (or an external repository path in unrestricted mode) to select its repository. No hooks or fsmonitor commands are run.',
   git_diff:
-    'Read project-scoped Git diff. An absolute path in an extra root selects its repository. External diff and textconv are disabled. Staged and unstaged are queried separately.',
+    'Read Git diff. An absolute path in an extra root (or an external repository/file path in unrestricted mode) selects its repository. External diff and textconv are disabled. Staged and unstaged are queried separately.',
   rules_read:
-    'Read AGENTS.md and CLAUDE.md from project root to the selected file parent.',
+    'Read AGENTS.md and CLAUDE.md from project root (or ancestor directories of an external path in unrestricted mode) to the selected file parent.',
   changes_get: 'Read a file-change operation owned by this session.',
   commands_status:
     'Read command status, exit_code, and available output end offsets using the op_... operation_id returned by commands_exec/commands_start (never pass idempotency_key; pass wait_ms to long-poll). Use commands_output with saved offsets to read output; response_detail:full returns full details.',
   commands_output:
     'Read bounded command output with UTF-16 character cursors; supports live output snapshots and truncation.',
   workspace_info:
-    'Inspect the execution workspace and node (project_name, workspace_root, extra_roots, checkout, permission_mode, and node_command). Relative paths use workspace_root. Use absolute paths in registered extra_roots with file tools. Tools act on that node, which may differ from the agent runtime. native_permissions only describes Claude delegation (null does not mean Codex/DSH native tools are disabled).',
+    'Inspect the execution workspace and node (project_name, workspace_root, extra_roots, checkout, permission_mode, unrestricted_host_access, sandbox, and node_command). Relative paths use workspace_root. Use absolute paths in registered extra_roots with file tools. Tools act on that node, which may differ from the agent runtime. native_permissions only describes Claude delegation (null does not mean Codex/DSH native tools are disabled).',
   files_list:
-    'List files in the workspace, including absolute paths in extra_roots (or other non-sensitive absolute paths under ask/auto/full_access). Supports recursive glob pattern (e.g. "**/*.tsx") and include_ignored:true.',
+    'List files in the workspace, including absolute paths in extra_roots (or non-sensitive absolute paths under ask/auto/full_access; any non-state_dir host path including sensitive files and symlinks in unrestricted mode). Supports recursive glob pattern (e.g. "**/*.tsx") and include_ignored:true.',
   files_read:
-    'Read text files (UTF-8/UTF-16/GB18030) and whole-file hashes concurrently. Pass paths[] (optional shared range) or items:[{path,range?,if_none_match?}] with optional continue_on_error:true. Streams line ranges for files >2 MiB and supports external paths under ask/auto/full_access. Keep whole-file hash for edits.',
+    'Read text files (UTF-8/UTF-16/GB18030) and whole-file hashes concurrently. Pass paths[] (optional shared range) or items:[{path,range?,if_none_match?}] with optional continue_on_error:true. Streams line ranges for files >2 MiB and supports external paths under ask/auto/full_access (or any non-state_dir host path including sensitive files in unrestricted mode). Keep whole-file hash for edits.',
   files_stat: sharedToolDescriptions.files_stat,
   files_search:
-    'Concurrent text/regex search in workspace (or external paths under ask/auto/full_access). Supports regex:true, glob (e.g. "*.ts"), context_lines (0-5), case_sensitive:false, include_ignored:true, and next_cursor pagination (reuse identical options). Prefer over rg/grep/Select-String.',
+    'Concurrent text/regex search in workspace (or external paths under ask/auto/full_access; includes sensitive files and symlinks except state_dir in unrestricted mode). Supports regex:true, glob (e.g. "*.ts"), context_lines (0-5), case_sensitive:false, include_ignored:true, and next_cursor pagination (reuse identical options). Prefer over rg/grep/Select-String.',
   changes_preview: sharedToolDescriptions.changes_preview,
   changes_apply: sharedToolDescriptions.changes_apply,
   changes_restore:
-    'Restore a completed changes_apply operation if current file hashes still match. External absolute path writes outside the workspace pause for one-time owner approval under ask/auto (direct under full_access).',
+    'Restore a completed changes_apply operation if current file hashes still match. External absolute path writes outside the workspace pause for one-time owner approval under ask/auto (direct under full_access or project unrestricted mode).',
   commands_start:
     'Run an authorized command profile on the execution node. Pass wait_ms (e.g. 5000-30000) for short commands, or wait_ms:0 for background processes then poll commands_status(wait_ms:30000) with returned op_... data.id; read output via commands_output.',
   commands_exec:
-    'Run an executable and args on the execution node (absolute path or bare PATH/PATHEXT name; scripts require node_command.default_shell; supports cwd; refused in read_only). Pass wait_ms (e.g. 5000-30000) for short commands, or wait_ms:0 for background processes then poll commands_status with returned op_... data.id. Preserve idempotency_key.',
+    'Run an executable and args on the execution node (absolute path or bare PATH/PATHEXT name; scripts require node_command.default_shell unless project unrestricted mode is active; supports cwd; refused in read_only). Pass wait_ms (e.g. 5000-30000) for short commands, or wait_ms:0 for background processes then poll commands_status with returned op_... data.id. Preserve idempotency_key.',
   commands_cancel: 'Cancel an owned live command operation.',
   operations_get:
     'Read a compact operation receipt for this session or authorized branch history (response_detail:full for full result; changes_get for diffs; commands_output for logs).',

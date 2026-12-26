@@ -1,8 +1,9 @@
 // One invocation owns one unnamed, non-inheritable Windows Job Object.
 // Command mode uses a binary framed control stream; --stdio-agent transparently
 // forwards native Agent pipes while retaining the same owned process tree.
-// Supports three OS isolation levels in command mode:
-//   - host_contained (default): Job Object + UI restrictions + DISABLE_MAX_PRIVILEGE
+// Supports four OS isolation levels in command mode:
+//   - unrestricted: full host token + minimal Job Object (KILL_ON_JOB_CLOSE only, no limits/UI restrictions)
+//   - host_contained (default): Job Object + ActiveProcessLimit + DISABLE_MAX_PRIVILEGE
 //   - workspace_sandbox: WRITE_RESTRICTED token + deterministic per-workspace Capability SID
 //   - strict_offline: Windows AppContainer (LowBox) with zero network capabilities
 use std::{
@@ -56,11 +57,22 @@ impl Drop for AllocatedSid {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SandboxMode {
+    Unrestricted,
     HostContained,
     WorkspaceSandbox,
     StrictOffline,
+}
+
+fn parse_sandbox_mode(value: &str) -> io::Result<SandboxMode> {
+    match value {
+        "unrestricted" => Ok(SandboxMode::Unrestricted),
+        "host_contained" => Ok(SandboxMode::HostContained),
+        "workspace_sandbox" => Ok(SandboxMode::WorkspaceSandbox),
+        "strict_offline" => Ok(SandboxMode::StrictOffline),
+        _ => Err(io::Error::from_raw_os_error(87)),
+    }
 }
 
 struct CommandInvocation {
@@ -211,6 +223,18 @@ mod cmdline_tests {
         let rendered = to_string_from_wide(&build_command_line(&args));
         assert_eq!(rendered, "\"powershell.exe\" \"-NoProfile\" \"echo \\\"hi\\\"\"");
     }
+
+    #[test]
+    fn sandbox_mode_parser_supports_unrestricted_and_rejects_unknown() {
+        assert_eq!(parse_sandbox_mode("unrestricted").unwrap(), SandboxMode::Unrestricted);
+        assert_eq!(parse_sandbox_mode("host_contained").unwrap(), SandboxMode::HostContained);
+        assert_eq!(
+            parse_sandbox_mode("workspace_sandbox").unwrap(),
+            SandboxMode::WorkspaceSandbox
+        );
+        assert_eq!(parse_sandbox_mode("strict_offline").unwrap(), SandboxMode::StrictOffline);
+        assert!(parse_sandbox_mode("bogus").is_err());
+    }
 }
 
 unsafe fn pipe(sa: &SECURITY_ATTRIBUTES, child_reads: bool) -> io::Result<(Handle, Handle)> {
@@ -295,12 +319,7 @@ fn parse_invocation(stdio_agent: bool) -> io::Result<CommandInvocation> {
                 .get(index + 1)
                 .ok_or_else(|| io::Error::from_raw_os_error(87))?
                 .to_string_lossy();
-            sandbox_mode = match value.as_ref() {
-                "host_contained" => SandboxMode::HostContained,
-                "workspace_sandbox" => SandboxMode::WorkspaceSandbox,
-                "strict_offline" => SandboxMode::StrictOffline,
-                _ => return Err(io::Error::from_raw_os_error(87)),
-            };
+            sandbox_mode = parse_sandbox_mode(value.as_ref())?;
             index += 2;
         } else if token == "--sandbox-id" {
             let value = raw
@@ -736,7 +755,7 @@ unsafe fn run(out: &Output, stdio_agent: bool) -> io::Result<u32> {
     }
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
     let mut limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    if !stdio_agent {
+    if !stdio_agent && invocation.sandbox_mode != SandboxMode::Unrestricted {
         limit_flags |= JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
         limits.BasicLimitInformation.ActiveProcessLimit = std::env::var("CROSSNODE_JOB_MAX_PROCESSES")
             .ok()
@@ -938,12 +957,24 @@ unsafe fn run(out: &Output, stdio_agent: bool) -> io::Result<u32> {
                 &mut pi,
             )
         }
+    } else if invocation.sandbox_mode == SandboxMode::Unrestricted || stdio_agent {
+        // Unrestricted mode launches directly with the current host token without privilege stripping.
+        unsafe {
+            CreateProcessW(
+                exe.as_ptr(),
+                command.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                creation_flags,
+                null(),
+                null(),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        }
     } else {
-        let host_token = if !stdio_agent {
-            unsafe { create_host_restricted_token() }
-        } else {
-            None
-        };
+        let host_token = unsafe { create_host_restricted_token() };
         let mut ok = 0;
         if let Some(ref token) = host_token {
             ok = unsafe {
@@ -994,7 +1025,12 @@ unsafe fn run(out: &Output, stdio_agent: bool) -> io::Result<u32> {
     // clipboard and GUI interactions (e.g. Tkinter/PyQt/Playwright/clip) matching a local shell.
     // On Windows, nested jobs inherit UI restrictions from their parent job and
     // return ERROR_NOT_SUPPORTED (50) if set again on the child job.
-    if !stdio_agent && invocation.sandbox_mode != SandboxMode::HostContained {
+    if !stdio_agent
+        && !matches!(
+            invocation.sandbox_mode,
+            SandboxMode::HostContained | SandboxMode::Unrestricted
+        )
+    {
         let ui = JOBOBJECT_BASIC_UI_RESTRICTIONS {
             UIRestrictionsClass: JOB_OBJECT_UILIMIT_READCLIPBOARD
                 | JOB_OBJECT_UILIMIT_WRITECLIPBOARD

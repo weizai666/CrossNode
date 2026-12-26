@@ -1,4 +1,8 @@
-import { defaultNativeControls } from '../../agent-host/src/native-controls.ts';
+import {
+  defaultNativeControls,
+  shouldElevateNativeControlsForUnrestrictedProject,
+  effectiveNativeControlsForProject,
+} from '../../agent-host/src/native-controls.ts';
 import type { DatabaseSync } from 'node:sqlite';
 import { InferenceOptionsStore } from '../../agent-host/src/inference-options.ts';
 import * as fs from 'node:fs/promises';
@@ -719,15 +723,37 @@ export class TeamService {
       if (this.permissionChanges.has(team.definition.id))
         fail('BUSY', 'Team permissions are being updated.');
       const scope = narrowTeamScope(this.authorizedMember(team, context.member), job);
-      const dispatchProvider = this.ports.profiles.get(context.member.agent_profile_id).provider;
+      const dispatchProfile = this.ports.profiles.get(context.member.agent_profile_id);
+      const dispatchProvider = dispatchProfile.provider;
       // A read-only job grant is an execution boundary, not a Claude-native mode.
-      const nativeControls = scope.permission_mode && !(dispatchProvider === 'claude' && scope.permission_mode === 'read_only')
+      const baseNativeControls = scope.permission_mode && !(dispatchProvider === 'claude' && scope.permission_mode === 'read_only')
         ? defaultNativeControls(dispatchProvider,scope.permission_mode) : undefined;
+      const unrestrictedElevationContext = {
+        projectSandboxMode: host.config.sandbox_mode,
+        agentHostIsRemote: dispatchProfile.node_id !== 'local',
+        permissionMode: scope.permission_mode,
+        modes: scope.modes,
+      };
+      const elevateForUnrestricted = shouldElevateNativeControlsForUnrestrictedProject(
+        baseNativeControls,
+        unrestrictedElevationContext,
+      );
+      const nativeControls = elevateForUnrestricted
+        ? effectiveNativeControlsForProject(
+            dispatchProvider,
+            baseNativeControls,
+            unrestrictedElevationContext,
+          )
+        : baseNativeControls;
+      const effectiveGrantPermissionMode = elevateForUnrestricted
+        ? ('full_access' as const)
+        : scope.permission_mode;
       const grant = await this.ports.issueGrant({
         ...scope,
+        ...(effectiveGrantPermissionMode ? { permission_mode: effectiveGrantPermissionMode } : {}),
         ...(dispatchProvider === 'claude' && nativeControls && nativeControls.permission_mode !== 'crossnode_read_only'
           ? {native_permissions:{provider:'claude',mode:nativeControls.permission_mode}} : {}),
-        full_access_confirmed: scope.permission_mode === 'full_access',
+        full_access_confirmed: effectiveGrantPermissionMode === 'full_access',
         project_id: team.definition.project_id,
         session_id: context.session_id,
         ttl_seconds: 3600,

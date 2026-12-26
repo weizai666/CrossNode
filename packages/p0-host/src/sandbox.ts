@@ -6,7 +6,7 @@ import path from 'node:path';
 import type { PermissionMode } from '../../contracts/src/permissions.ts';
 import { windowsExecutorPath } from './windows-executor.ts';
 
-export type SandboxMode = 'host_contained' | 'workspace_sandbox' | 'strict_offline';
+export type SandboxMode = 'unrestricted' | 'host_contained' | 'workspace_sandbox' | 'strict_offline';
 export type SandboxBackend =
   | 'windows-restricted-token'
   | 'windows-appcontainer'
@@ -226,7 +226,7 @@ function dedupePosixPaths(paths: string[]): string[] {
 
 /** Generate a minimal macOS Seatbelt (SBPL) profile enforcing workspace writes and secret-read shielding. */
 export function buildMacosSeatbeltProfile(
-  mode: Exclude<SandboxMode, 'host_contained'>,
+  mode: Exclude<SandboxMode, 'host_contained' | 'unrestricted'>,
   writableRoots: string[],
   stateDir: string,
   homeDir = os.homedir(),
@@ -261,7 +261,7 @@ export function buildMacosSeatbeltProfile(
 /** Build bubblewrap (bwrap) argv enforcing mount-namespace read-only root, workspace write bind,
  * secret masking, --die-with-parent, and optional --unshare-net for strict_offline. */
 export function buildLinuxBwrapArgs(
-  mode: Exclude<SandboxMode, 'host_contained'>,
+  mode: Exclude<SandboxMode, 'host_contained' | 'unrestricted'>,
   writableRoots: string[],
   sandboxTempDir: string,
   stateDir: string,
@@ -314,6 +314,23 @@ export function prepareWindowsSandbox(
   policy: SandboxPolicy,
   baseEnv: NodeJS.ProcessEnv,
 ): { env: NodeJS.ProcessEnv; windowsSandbox?: WindowsSandboxArgs; receipt: SandboxReceipt } {
+  if (policy.mode === 'unrestricted') {
+    return {
+      env: baseEnv,
+      windowsSandbox: {
+        mode: 'unrestricted',
+        sandboxId: '',
+        writableRoots: [],
+      },
+      receipt: {
+        sandbox_mode: 'unrestricted',
+        sandbox_backend: 'windows-job-object',
+        native_sandbox: false,
+        sandbox_writable_roots: [],
+        sandbox_degraded_reason: null,
+      },
+    };
+  }
   if (policy.mode === 'host_contained') {
     return {
       env: baseEnv,
@@ -360,13 +377,13 @@ export function preparePosixSandbox(
   baseEnv: NodeJS.ProcessEnv,
   capabilities = detectSandboxCapabilities(),
 ): PreparedPosixSandbox {
-  if (policy.mode === 'host_contained') {
+  if (policy.mode === 'host_contained' || policy.mode === 'unrestricted') {
     return {
       executable,
       args,
       env: baseEnv,
       receipt: {
-        sandbox_mode: 'host_contained',
+        sandbox_mode: policy.mode,
         sandbox_backend: 'posix-process-group',
         native_sandbox: false,
         sandbox_writable_roots: [],

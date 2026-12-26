@@ -1,4 +1,7 @@
-import { agentControlCapabilities } from '../../agent-host/src/native-controls.ts';
+import {
+  agentControlCapabilities,
+  effectiveNativeControlsForProject,
+} from '../../agent-host/src/native-controls.ts';
 import { NO_FOLDER_PROJECT_ID, defaultNoFolderRoot } from './no-folder-project.ts';
 import {
   antigravityAdvertisedCommandSchema,
@@ -893,9 +896,22 @@ export class Backend {
       }
       const runtimeOptions = canonical(conversation.runtime_options);
       const nativeControls = canonical(conversation.settings.native_controls ?? null);
+      const sandboxMode = host.config.sandbox_mode ?? null;
+      const prewarmNativeControls = effectiveNativeControlsForProject(
+        profile.provider,
+        conversation.settings.native_controls,
+        {
+          projectSandboxMode: host.config.sandbox_mode,
+          agentHostIsRemote: profile.node_id !== 'local',
+          permissionMode: conversation.settings.authorization.permission_mode,
+          modes: conversation.settings.authorization.modes,
+          workMode: conversation.settings.work_mode,
+        },
+      );
       const valid = () => {
         if (host.closed || (profile.node_id !== 'local' && !this.nodes.live.has(profile.node_id))) return false;
         if (mode === 'resume' && this.sessions.conversationRuntimes.hasAliveResident?.(conversation.id)) return false;
+        if ((host.config.sandbox_mode ?? null) !== sandboxMode) return false;
         const current = this.conversations.get(conversation.id);
         return eligible(current) && current.last_session_id === conversation.last_session_id && (current.checkout_id ?? PRIMARY_CHECKOUT_ID) === checkoutId &&
           (!checkout || host.checkouts.getOptional(checkoutId)?.generation === checkout.generation) &&
@@ -911,7 +927,7 @@ export class Backend {
         host,
         profile: snapshot,
         history, codexThread,
-        ...(conversation.settings.native_controls ? { nativeControls: conversation.settings.native_controls } : {}),
+        ...(prewarmNativeControls ? { nativeControls: prewarmNativeControls } : {}),
         mode,
         ...(checkout ? { checkout: { id: checkoutId, generation: checkout.generation,
           code_root: checkout.code_root, root_fs_id: checkout.root_fs_id } } : {}),
@@ -1660,6 +1676,7 @@ export class Backend {
         this.project(id);
       },
       host: (id) => this.requireOpen(id),
+      projectSandboxMode: (id) => this.config(id).sandbox_mode,
       nativeMetadata:(conversationId,sessionId)=>this.conversationMetadata(conversationId,true,sessionId),
       nativePlanSupported: async profile => (await this.readDshCommandSupport(profile)).plan,
       prepareTurnPrompt: (context) =>

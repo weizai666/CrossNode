@@ -1,6 +1,6 @@
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { z } from 'zod';
-import { nativeControlsSchema } from '../../agent-host/src/native-controls.ts';
+import { nativeControlsSchema, type NativeControls } from '../../agent-host/src/native-controls.ts';
 import type { CodexPermissionState } from '../../contracts/src/codex-permission-state.ts';
 import type { ConversationSettings } from './conversation-contracts.ts';
 import { canonical } from '../../p0-host/src/hash.ts';
@@ -48,7 +48,8 @@ function latestReceipt(db:DatabaseSync,id:string) {
 /** Read the newest confirmed selection in this branch. No native process,
  * settings change, grant, or persistent migration is needed for presentation. */
 export function codexPermissionState(db: DatabaseSync, rows: Array<Record<string, SQLOutputValue>>,
-  settings: ConversationSettings, profile: {id:string; revision:number}, matchesRevision:(revision:number)=>boolean): CodexPermissionState {
+  settings: ConversationSettings, profile: {id:string; revision:number}, matchesRevision:(revision:number)=>boolean,
+  expectedNativeControls: NativeControls | undefined = settings.native_controls): CodexPermissionState {
   const row=rows.findLast(value=>value.session_id!==null);
   if(!row)return {status:'pending'};
   const session=db.prepare('SELECT provider,native_session_id,agent_profile_json FROM agent_sessions WHERE id=?').get(String(row.id));
@@ -64,6 +65,6 @@ export function codexPermissionState(db: DatabaseSync, rows: Array<Record<string
   const {provider:_provider,...receipt}=parsed.data;
   const selection=receipt.selection.codex_permissions;
   const nativeConfirmed=selection?.mode!=='profile'||receipt.active_permission_profile?.id===selection.id;
-  const matching=nativeConfirmed&&canonical(receipt.selection)===canonical(settings.native_controls)&&receipt.mode===settings.work_mode;
+  const matching=nativeConfirmed&&canonical(receipt.selection)===canonical(expectedNativeControls)&&receipt.mode===settings.work_mode;
   return {status:matching?'confirmed':'pending',receipt:{...receipt,observed_at:String(saved.created_at)}};
 }

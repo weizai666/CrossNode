@@ -324,6 +324,7 @@
     "sandbox_mode": {
       "type": "string",
       "enum": [
+        "unrestricted",
         "host_contained",
         "workspace_sandbox",
         "strict_offline"

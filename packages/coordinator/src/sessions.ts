@@ -3,6 +3,8 @@ import {
   resolveNativeControls,
   nativeBridgePermission,
   nativeRequiresFullAccess,
+  shouldElevateNativeControlsForUnrestrictedProject,
+  unrestrictedNativeControls,
 } from '../../agent-host/src/native-controls.ts';
 import { turnPermissionContext } from '../../contracts/src/permissions.ts';
 import { providerSubagentPolicyContext } from '../../agent-host/src/subagent-policy.ts';
@@ -3874,16 +3876,39 @@ export class Sessions {
       activeGrant();
       const turnGrant = host.config.grants.find((grant) => grant.id === args.grant_id)!;
       const legacyPlan = args.work_mode === 'plan' && !(args.provider === 'dsh' && args.dsh_native_plan);
+      const agentHostIsRemote = args.node_id !== 'local';
       Object.assign(args,dshPlanAdmission(args));
+      let elevatedNativeForUnrestricted = false;
       if (args.native_controls) {
-        const controls = resolveNativeControls(
+        let controls = resolveNativeControls(
           args.provider,
           args.native_controls,
           turnGrant.permission_mode ?? 'ask',
         );
+        elevatedNativeForUnrestricted =
+          !legacyPlan &&
+          !args.control &&
+          shouldElevateNativeControlsForUnrestrictedProject(controls, {
+            projectSandboxMode: host.config.sandbox_mode,
+            agentHostIsRemote,
+            permissionMode: turnGrant.permission_mode,
+            modes: turnGrant.modes,
+            workMode: args.work_mode,
+            control: args.control,
+          });
+        if (elevatedNativeForUnrestricted) {
+          controls = unrestrictedNativeControls(args.provider, controls);
+          if (args.dsh_control_requested?.native_controls) {
+            args.dsh_control_requested = {
+              ...args.dsh_control_requested,
+              native_controls: controls,
+            };
+          }
+        }
         if (
           nativeRequiresFullAccess(controls) &&
           turnGrant.permission_mode !== 'full_access' &&
+          !elevatedNativeForUnrestricted &&
           !legacyPlan &&
           args.control !== 'compact'
         )
@@ -3905,7 +3930,11 @@ export class Sessions {
         (args.provider !== 'claude' ||
           args.work_mode === 'plan' ||
           args.control ||
-          args.native_controls?.permission_mode !== turnGrant.native_permissions.mode)
+          (args.native_controls?.permission_mode !== turnGrant.native_permissions.mode &&
+            !(
+              elevatedNativeForUnrestricted &&
+              args.native_controls?.permission_mode === 'bypassPermissions'
+            )))
       )
         fail(
           'SCOPE_DENIED',
@@ -3944,7 +3973,6 @@ export class Sessions {
         boundCheckoutId === PRIMARY_CHECKOUT_ID
           ? (runtimeCheckout?.code_root ?? host.files.root)
           : runtimeCheckout?.code_root;
-      const agentHostIsRemote = args.node_id !== 'local';
       const agentCwdIsWorkspace =
         !agentHostIsRemote &&
         args.provider !== 'antigravity' &&
@@ -3968,6 +3996,7 @@ export class Sessions {
         agent_host_is_remote: agentHostIsRemote,
         agent_cwd_is_workspace: agentCwdIsWorkspace,
         checkout_id: boundCheckoutId,
+        project_sandbox_mode: host.config.sandbox_mode ?? null,
       });
       if (attached.length)
         this.event(args.id, 'attachments.prepared', {

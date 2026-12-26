@@ -1598,6 +1598,9 @@ export async function gitStatus(
     ],
     safeConfig,
   );
+  const pathOptions = files.unrestrictedHostAccessAllowed()
+    ? { allowUnrestrictedHostAccess: true }
+    : undefined;
   const chunks = result.text.split('\0');
   const candidates: Array<{ status: string; name: string; original: string | null }> = [];
   let omitted = 0;
@@ -1615,8 +1618,8 @@ export async function gitStatus(
     try {
       const name = scoped(repoName),
         original = repoOriginal ? scoped(repoOriginal) : undefined;
-      const normalized = relativePath(name);
-      const normalizedOriginal = original ? relativePath(original) : null;
+      const normalized = relativePath(name, false, pathOptions);
+      const normalizedOriginal = original ? relativePath(original, false, pathOptions) : null;
       candidates.push({ status, name: normalized, original: normalizedOriginal });
     } catch {
       omitted++;
@@ -1785,7 +1788,11 @@ export async function gitStatus(
 }
 
 export async function gitDiff(files: Files, name: string | undefined, staged: boolean) {
-  if (name) await files.resolve(relativePath(name), true);
+  const pathOptions = files.unrestrictedHostAccessAllowed()
+    ? { allowUnrestrictedHostAccess: true }
+    : undefined;
+  const normalizedName = name ? relativePath(name, false, pathOptions) : undefined;
+  if (normalizedName) await files.resolve(normalizedName, true);
   const safeConfig = await safeGitConfigArgs(files.root, files.rootIdentity);
   const base = [
     'diff',
@@ -1798,7 +1805,7 @@ export async function gitDiff(files: Files, name: string | undefined, staged: bo
   ];
   const names = await run(
     files,
-    [...base, '--name-only', '-z', '--', name ? relativePath(name) : '.'],
+    [...base, '--name-only', '-z', '--', normalizedName ?? '.'],
     safeConfig,
   );
   const permitted: string[] = [];
@@ -1806,7 +1813,7 @@ export async function gitDiff(files: Files, name: string | undefined, staged: bo
     characters = 0;
   for (const filename of names.text.split('\0').filter(Boolean)) {
     try {
-      relativePath(filename);
+      relativePath(filename, false, pathOptions);
       await files.resolve(filename, true);
       if (permitted.length >= 64 || characters + filename.length > 16000) {
         omitted++;

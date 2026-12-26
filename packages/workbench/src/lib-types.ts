@@ -1,8 +1,8 @@
 import type { Data } from './lib-api.ts';
+import type { ProjectSandboxMode } from '../../client/src/types.ts';
 import type { PresenceState } from '../../teams/src/presence.ts';
 
-export type { PresenceState };
-export type ProjectSandboxMode = 'host_contained' | 'workspace_sandbox' | 'strict_offline';
+export type { PresenceState, ProjectSandboxMode };
 export type ProjectGitProvider = 'github' | 'gitlab' | 'gitee' | 'bitbucket' | 'other';
 export interface ProjectRootGit {
   remote_url: string | null;

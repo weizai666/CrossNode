@@ -138,6 +138,30 @@ test('P2-2 & P2-3 & P3: 2 MiB batch read, safe .git metadata read, live project 
   assert.equal(sandboxModeForGrant('full_access', 'host_contained', true), 'host_contained');
   assert.equal(sandboxModeForGrant('full_access', 'workspace_sandbox', false), 'workspace_sandbox');
 
+  // Setting sandbox_mode to 'unrestricted' persists across projects.get / projects.list without clobbering allow_project_env_files
+  const unrestrictedProject = await rpc('projects.update_settings', {
+    project_id: fixture.config.workspace.id,
+    sandbox_mode: 'unrestricted',
+  });
+  assert.equal(unrestrictedProject.sandbox_mode, 'unrestricted');
+  assert.equal(unrestrictedProject.allow_project_env_files, true);
+  assert.equal(host.config.sandbox_mode, 'unrestricted');
+  const listedWithUnrestricted = await rpc('projects.list', {});
+  const listedEntry = (Array.isArray(listedWithUnrestricted) ? listedWithUnrestricted : listedWithUnrestricted.projects).find(
+    (item: any) => item.id === fixture.config.workspace.id,
+  );
+  assert.equal(listedEntry?.sandbox_mode, 'unrestricted');
+  assert.equal(listedEntry?.allow_project_env_files, true);
+
+  // Clearing sandbox_mode back to null restores Auto while retaining stored allow_project_env_files unless explicitly changed
+  const clearedToAuto = await rpc('projects.update_settings', {
+    project_id: fixture.config.workspace.id,
+    sandbox_mode: null,
+  });
+  assert.equal(clearedToAuto.sandbox_mode, null);
+  assert.equal(clearedToAuto.allow_project_env_files, true);
+  assert.equal(host.config.sandbox_mode, undefined);
+
   // Resetting sandbox_mode to null restores Auto behavior
   const resetProject = await rpc('projects.update_settings', {
     project_id: fixture.config.workspace.id,

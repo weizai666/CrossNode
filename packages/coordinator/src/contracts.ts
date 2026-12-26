@@ -591,7 +591,7 @@ export const procedures = {
   'projects.update_settings': z
     .object({
       project_id: id,
-      sandbox_mode: z.enum(['host_contained', 'workspace_sandbox', 'strict_offline']).nullable().optional(),
+      sandbox_mode: z.enum(['unrestricted', 'host_contained', 'workspace_sandbox', 'strict_offline']).nullable().optional(),
       allow_project_env_files: z.boolean().optional(),
     })
     .strict(),

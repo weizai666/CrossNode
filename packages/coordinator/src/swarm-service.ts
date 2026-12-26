@@ -11,7 +11,10 @@ import {
 import { nativePermissionAuthoritySchema } from '../../contracts/src/permissions.ts';
 import type { AssistantOutput } from '../../contracts/src/assistant-output.ts';
 import { markRequestRejected } from '../../contracts/src/request-outcome.ts';
-import { defaultNativeControls } from '../../agent-host/src/native-controls.ts';
+import {
+  defaultNativeControls,
+  type NativeControls,
+} from '../../agent-host/src/native-controls.ts';
 import type { InferenceOptions } from '../../agent-host/src/inference-options.ts';
 import type {
   NativeInterjectionCapability,
@@ -115,6 +118,7 @@ export interface SwarmTurnDispatchContext {
   prompt: string;
   attachments?: Array<{ artifact_id: string }>;
   swarm_controls: SwarmRuntimeControls;
+  native_controls?: NativeControls;
   scheduling_priority?: ExecutionPriority;
   wake_origin_member: string | null;
   resume_from?: string;
@@ -369,8 +373,17 @@ function normalizeProvider(provider: string): SwarmProvider {
   fail('UNSUPPORTED', `Provider "${provider}" is not supported in Swarm mode.`);
 }
 
-function buildSwarmRuntimeControls(member: SwarmMemberRecord, mode: 'hands_on' | 'dispatch_only' = 'hands_on'): SwarmRuntimeControls {
+function buildSwarmRuntimeControls(
+  member: SwarmMemberRecord,
+  mode: 'hands_on' | 'dispatch_only' = 'hands_on',
+  options?: { projectUnrestricted?: boolean; turnPermission?: 'read_only' | 'workspace_full' },
+): SwarmRuntimeControls {
   const unattended = member.role === 'worker';
+  const effectivePermission = options?.turnPermission ?? member.permission;
+  const localUnrestrictedWorker =
+    Boolean(options?.projectUnrestricted) &&
+    member.node_id === 'local' &&
+    effectivePermission === 'workspace_full';
   return {
     role: member.role,
     depth: member.depth,
@@ -378,8 +391,9 @@ function buildSwarmRuntimeControls(member: SwarmMemberRecord, mode: 'hands_on' |
     ...(!unattended && mode === 'dispatch_only' ? { coordinator_mode: mode } : {}),
     worktree_jailed_writes:
       unattended &&
-      member.permission === 'workspace_full' &&
-      member.workspace_mode === 'worktree',
+      effectivePermission === 'workspace_full' &&
+      member.workspace_mode === 'worktree' &&
+      !localUnrestrictedWorker,
     ...(member.ephemeral_dsh_home ? { ephemeral_dsh_home: member.ephemeral_dsh_home } : {}),
   };
 }
@@ -4818,27 +4832,6 @@ export class SwarmService {
     const modes: Array<'read' | 'edit' | 'execute'> =
       turnPermission === 'workspace_full' ? ['read', 'edit', 'execute'] : ['read'];
     const grantMeta = buildGrantMetadata(member);
-    const swarmControls = buildSwarmRuntimeControls(member, swarm.coordinator_mode);
-    // A read-only Swarm member grant is a Crossnode execution boundary, not a Claude-native
-    // interactive plan mode (which triggers ExitPlanMode and blocks swarm_post). Match team-service.ts.
-    const nativeControls =
-      member.provider === 'claude' && permissionMode === 'read_only'
-        ? undefined
-        : clampSwarmNativeControls(
-            member.provider,
-            defaultNativeControls(member.provider, permissionMode),
-            swarmControls,
-            turnPermission,
-          );
-    const claudeNativePerm: Grant['native_permissions'] =
-      member.provider === 'claude' &&
-      permissionMode === 'full_access' &&
-      nativeControls?.permission_mode
-        ? nativePermissionAuthoritySchema.parse({
-            provider: 'claude',
-            mode: nativeControls.permission_mode,
-          })
-        : undefined;
 
     const transfer = this.pendingTransfer.get(key);
     const lastSettled = this.getLastSettledMemberSession(swarmId, memberName);
@@ -4869,6 +4862,31 @@ export class SwarmService {
     let attachedSwarmMeta: ConversationTurnSwarmMeta | null = null;
     try {
       const host = this.ports.host(swarm.project_id);
+      const projectUnrestricted = host.config.sandbox_mode === 'unrestricted';
+      const swarmControls = buildSwarmRuntimeControls(member, swarm.coordinator_mode, {
+        projectUnrestricted,
+        turnPermission,
+      });
+      // A read-only Swarm member grant is a Crossnode execution boundary, not a Claude-native
+      // interactive plan mode (which triggers ExitPlanMode and blocks swarm_post). Match team-service.ts.
+      const nativeControls =
+        member.provider === 'claude' && permissionMode === 'read_only'
+          ? undefined
+          : clampSwarmNativeControls(
+              member.provider,
+              defaultNativeControls(member.provider, permissionMode),
+              swarmControls,
+              turnPermission,
+            );
+      const claudeNativePerm: Grant['native_permissions'] =
+        member.provider === 'claude' &&
+        permissionMode === 'full_access' &&
+        nativeControls?.permission_mode
+          ? nativePermissionAuthoritySchema.parse({
+              provider: 'claude',
+              mode: nativeControls.permission_mode,
+            })
+          : undefined;
       const workspaceControl =
         member.depth === 0
           ? await this.getWorkspaceControlInfo(swarm.project_id, member.checkout_id)
@@ -5008,7 +5026,9 @@ export class SwarmService {
               'Dual-channel communication:',
               '- Direct assistant reply (User channel): Displayed directly to the user in the main conversation. On launch, concisely summarize your plan (what you handle directly and any team/tasks you dispatched); on completion, present the final deliverables, verified file paths/evidence, and acceptance results directly to the user.',
               '- Swarm Board (`swarm_post` / `swarm_spawn`, Team channel): Strictly for agent-to-agent coordination (task briefs, review feedback, blockers, and `[done]` team closure). Do not duplicate long user summaries onto the Board.',
-              '- Board posts and attachments are visible to the whole Swarm. For worker requests about external sources, verify within your existing authorization and relay only the necessary shareable excerpt, not credentials or private files.',
+              projectUnrestricted
+                ? '- Project unrestricted host access (unrestricted) is enabled on the execution host (outside Crossnode state_dir). Board posts and attachments are visible to the whole Swarm.'
+                : '- Board posts and attachments are visible to the whole Swarm. For worker requests about external sources, verify within your existing authorization and relay only the necessary shareable excerpt, not credentials or private files.',
               'When delegating to a user-authorized cross-vendor agent listed in <swarm_authorized_slots>, prefer reusing an existing matching worker via `swarm_post` if role, permission, model/effort, and checkout baseline match; otherwise call `swarm_spawn` with its exact `authorized_slot_id` (and a clear `brief` + unique `idempotency_key`; do not override locked model/reasoning_effort).',
               'Multi-round worker hygiene (only when planning a NEW formal Swarm round — NOT for lightweight follow-up Q&A, interjections, or budget refills): review existing idle / `<standby_workers>` members first. Reuse a worker via directed `swarm_post(kind="directive"|"review_request", mentions=[name])` (stating the new scope and superseding prior work) when domain/role (or persistent reviewer), permission, model/effort, and checkout match; otherwise batch-retire obsolete workers via `swarm_kill(target_names=[...], reason="retired")` and spawn fresh workers for unrelated modules, blind reviews, lower-privilege read-only checks, stale worktrees, or heavy context. Never block independent new tasks if an old worker is skipped during retirement.',
               'When user messages include attachments (artifact_ids on board posts), you can materialize them into the workspace with `artifacts_save` or inspect bytes via `artifacts_read`, and forward relevant artifact_ids to workers via swarm_spawn(artifact_ids=[...]) or swarm_post(artifact_ids=[...]) so they can also inspect or save the images or files.',
@@ -5018,10 +5038,16 @@ export class SwarmService {
             ].join('\n')
           : (() => {
               const spawner = member.spawned_by ?? SWARM_COORDINATOR_NAME;
+              const scopeLabel = member.workspace_mode === 'worktree' ? 'worktree' : 'workspace';
+              const boundaryLine = projectUnrestricted
+                ? turnPermission === 'workspace_full'
+                  ? `Project unrestricted host access (unrestricted) is enabled: Crossnode MCP tools may read, write, and execute files anywhere on the execution host (outside Crossnode state_dir) without external-write approval, while keeping ${scopeLabel} changes scoped to your assigned task. The task browser remains unavailable to workers; board posts and attachments are visible to all members.`
+                  : 'Project unrestricted host access (unrestricted) is enabled, but this worker turn is read-only: you may read files anywhere on the execution host outside Crossnode state_dir, while file edits, command execution, and the task browser remain disabled. Board posts and attachments are visible to all members.'
+                : 'Workers are project-jailed (assigned workspace and registered project extra_roots only). External directories and the task browser are unavailable. For external information use swarm_post(kind="question", mentions=["coordinator"]) to request a verified, shareable excerpt. Identify the source and fields needed without disclosing secrets: board posts and attachments are visible to all members.';
               return [
                 `<swarm_protocol role="worker" name="${member.name}" depth="${member.depth}" spawned_by="${spawner}" workspace="${member.workspace_mode}" swarm_id="${swarm.id}">`,
                 `You are @${member.name} in this Crossnode Swarm. Use Crossnode MCP tools for project work; do NOT invoke native subagent/workflow/swarm tools.`,
-                'Workers are project-jailed (assigned workspace and registered project extra_roots only). External directories and the task browser are unavailable. For external information use swarm_post(kind="question", mentions=["coordinator"]) to request a verified, shareable excerpt. Identify the source and fields needed without disclosing secrets: board posts and attachments are visible to all members.',
+                boundaryLine,
                 `When you complete your task or hit a blocker, call \`swarm_post\` (kind="result" or "blocker", mentions=["${spawner}"]) with concise evidence so @${spawner} is woken to inspect and accept your work.`,
                 '</swarm_protocol>',
               ].join('\n');
@@ -5177,6 +5203,7 @@ export class SwarmService {
           prompt: fullPrompt,
           ...(turnAttachments.length > 0 ? { attachments: turnAttachments } : {}),
           swarm_controls: swarmControls,
+          ...(nativeControls ? { native_controls: nativeControls } : {}),
           scheduling_priority: schedulingPriority,
           wake_origin_member: wakeOrigin,
           ...(resumeFrom ? { resume_from: resumeFrom } : {}),

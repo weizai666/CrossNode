@@ -23,7 +23,10 @@ export function windowsExecution(
     );
   const supervisorArgs: string[] = [];
   if (sandbox && sandbox.mode !== 'host_contained') {
-    supervisorArgs.push('--sandbox-mode', sandbox.mode, '--sandbox-id', sandbox.sandboxId);
+    supervisorArgs.push('--sandbox-mode', sandbox.mode);
+    if (sandbox.sandboxId) {
+      supervisorArgs.push('--sandbox-id', sandbox.sandboxId);
+    }
     for (const root of sandbox.writableRoots) {
       supervisorArgs.push('--writable-root', root);
     }

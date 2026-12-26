@@ -49,7 +49,7 @@ export interface ApprovalEnvelope {
   };
   grant: Record<string, unknown>;
   policy: { command_profile_hash: string | null; resource_policy_hash: string | null };
-  resolved_command?: { executable: string; cwd: string; prefix_args?: string[] };
+  resolved_command?: { executable: string; cwd: string; prefix_args?: string[]; resolved_args?: string[] };
   approval_reason?: 'external_write';
   external_paths?: string[];
   preview_files?: ExternalWritePreviewFile[];
@@ -657,6 +657,9 @@ export class Store {
               resolved_cwd: envelope.resolved_command.cwd,
               ...(envelope.resolved_command.prefix_args?.length
                 ? { resolved_prefix_args: envelope.resolved_command.prefix_args }
+                : {}),
+              ...(envelope.resolved_command.resolved_args?.length
+                ? { resolved_args: envelope.resolved_command.resolved_args }
                 : {}) } : {}),
           }),
           request_hash: String(r.request_hash),

@@ -44,8 +44,16 @@ const SAFE_COMMAND_ENV_KEYS = new Set([
   'number_of_processors',
 ]);
 
-export function commandEnvironment() {
+export function commandEnvironment(unrestricted = false) {
   const result: NodeJS.ProcessEnv = {};
+  if (unrestricted) {
+    for (const [key, value] of Object.entries(process.env)) {
+      if (value !== undefined) {
+        result[key] = value;
+      }
+    }
+    return result;
+  }
   for (const [key, value] of Object.entries(process.env)) {
     if (value && SAFE_COMMAND_ENV_KEYS.has(key.toLowerCase())) {
       result[key] = value;
@@ -144,7 +152,10 @@ export class Commands {
       workspaceRoot: cwd,
       stateDir: '',
     };
-    const baseEnv = { ...commandEnvironment(), ...(extraEnv ?? {}) };
+    const baseEnv = {
+      ...commandEnvironment(effectivePolicy.mode === 'unrestricted'),
+      ...(extraEnv ?? {}),
+    };
     const stdoutChunks: Buffer[] = [],
       stderrChunks: Buffer[] = [];
     let stdoutBytes = 0,

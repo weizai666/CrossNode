@@ -12,9 +12,22 @@ import { hash } from './hash.ts';
 type Crop = { x: number; y: number; width: number; height: number };
 type Transform = { max_width?: number; max_height?: number; crop?: Crop; detail?: 'auto' | 'original' };
 type Format = 'png_pipe' | 'jpeg_pipe' | 'webp_pipe' | 'mov' | 'matroska';
-type Source = { path: string; filename: string; handle: fs.FileHandle; stat: Stats; format: Format; files: Files };
+type Source = {
+  path: string;
+  filename: string;
+  handle: fs.FileHandle;
+  stat: Stats;
+  format: Format;
+  files: Files;
+  external?: boolean;
+  protectedDirs?: string[];
+};
+export interface MediaAccessOptions {
+  allowExternal?: boolean;
+  protectedDirs?: string[];
+}
 export interface MediaFrame {
-  root?: string; external?: false;
+  root?: string; external?: boolean;
   source_path: string; source_width: number; source_height: number;
   mime_type: 'image/png' | 'image/jpeg'; image_base64: string; bytes: number; sha256: string; width: number; height: number;
   crop?: Crop; resized: boolean; max_width?: number;
@@ -23,8 +36,14 @@ export interface MediaFrame {
   original_preserved?: true; source_bytes?: number; scale_x?: number; scale_y?: number; guidance?: string;
 }
 const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
-const same = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
-  a.mtimeMs === b.mtimeMs && b.nlink === 1 && b.isFile() && !b.isSymbolicLink();
+const same = (a: Stats, b: Stats, allowHardlinks = false) =>
+  a.dev === b.dev &&
+  a.ino === b.ino &&
+  a.size === b.size &&
+  a.mtimeMs === b.mtimeMs &&
+  (allowHardlinks ? b.nlink >= 1 : b.nlink === 1) &&
+  b.isFile() &&
+  !b.isSymbolicLink();
 // A bounded 64-Mpixel source can need up to 256 MiB for one RGBA plane.
 const base = ['-hide_banner', '-nostdin', '-threads', '1', '-max_alloc', '268435456'];
 const tooLarge = () => fail('OUTPUT_LIMIT', 'Requested image dimensions exceed 8192 pixels per side or 32 megapixels. Use detail:"auto" or a smaller crop in original source coordinates.');
@@ -77,14 +96,25 @@ export class Media {
       else this.busy = false;
     }
   }
-  private async source(input: string, video: boolean, files: Files = this.files): Promise<Source> {
+  private async source(
+    input: string,
+    video: boolean,
+    files: Files = this.files,
+    options?: MediaAccessOptions,
+  ): Promise<Source> {
     this.check();
-    const filename = await files.resolve(input), stat = await fs.lstat(filename);
+    const extraRoot = files.extraRoot(input);
+    const isExternal = !extraRoot && Boolean(options?.allowExternal) && path.isAbsolute(input);
+    const allowHardlinks = files.unrestrictedHostAccessAllowed();
+    const filename = isExternal
+      ? await files.resolveExternal(input, { protectedDirs: options?.protectedDirs })
+      : await files.resolve(input);
+    const stat = await fs.lstat(filename);
     if (!stat.isFile() || !stat.size) fail('UNSUPPORTED_MEDIA_TYPE', 'Media must be a nonempty regular file.');
     if (!video && stat.size > 128 * 1024 * 1024) fail('OUTPUT_LIMIT', `Image ${input} exceeds the 128 MiB source-file limit. Export a smaller source or use a cropped source.`);
     const handle = await fs.open(filename, 'r');
     try {
-      if (!same(stat, await handle.stat())) fail('VERSION_CONFLICT', 'Media identity changed while opening.');
+      if (!same(stat, await handle.stat(), allowHardlinks)) fail('VERSION_CONFLICT', 'Media identity changed while opening.');
       const head = Buffer.alloc(32), { bytesRead } = await handle.read(head, 0, head.length, 0);
       const bytes = head.subarray(0, bytesRead);
       let format: Format | undefined;
@@ -97,13 +127,38 @@ export class Media {
         else if (bytes.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]))) format = 'matroska';
       }
       if (!format) fail('UNSUPPORTED_MEDIA_TYPE', video ? 'Use an MP4/MOV or WebM/Matroska video container; playlists are unsupported.' : 'Use a PNG, JPEG or WebP image.');
-      return { path: files.extraRoot(input) ? input : relativePath(input), filename, handle, stat, format, files };
+      const displayPath = extraRoot
+        ? input
+        : isExternal
+          ? filename
+          : relativePath(
+              input,
+              false,
+              files.unrestrictedHostAccessAllowed() ? { allowUnrestrictedHostAccess: true } : undefined,
+            );
+      return {
+        path: displayPath,
+        filename,
+        handle,
+        stat,
+        format,
+        files,
+        ...(isExternal ? { external: true, protectedDirs: options?.protectedDirs } : {}),
+      };
     } catch (error) { await handle.close(); throw error; }
   }
   private async verify(source: Source) {
     this.check();
-    if (await source.files.resolve(source.path) !== source.filename || !same(source.stat, await source.handle.stat()) ||
-        !same(source.stat, await fs.lstat(source.filename))) fail('VERSION_CONFLICT', 'Media changed during decoding; read the current file again.');
+    const allowHardlinks = source.files.unrestrictedHostAccessAllowed();
+    const resolved = source.external
+      ? await source.files.resolveExternal(source.path, { protectedDirs: source.protectedDirs })
+      : await source.files.resolve(source.path);
+    if (
+      resolved !== source.filename ||
+      !same(source.stat, await source.handle.stat(), allowHardlinks) ||
+      !same(source.stat, await fs.lstat(source.filename), allowHardlinks)
+    )
+      fail('VERSION_CONFLICT', 'Media changed during decoding; read the current file again.');
   }
   private async originalBytes(source: Source) {
     const bytes = Buffer.alloc(source.stat.size);
@@ -224,8 +279,8 @@ export class Media {
     frame: ReturnType<Media['frame']>, encoding: 'original' | 'lossless' | 'jpeg', timestamp?: number, pts?: number, quality?: number): MediaFrame {
     const width = options.crop?.width ?? dimensions.width, height = options.crop?.height ?? dimensions.height;
     const detail = options.detail ?? (options.crop ? 'original' : 'auto');
-    const root = source.files.extraRoot(source.path);
-    return { ...frame, ...(root ? { root, external: false as const } : {}), source_path: source.path, source_width: dimensions.width, source_height: dimensions.height,
+    const root = source.external ? undefined : source.files.extraRoot(source.path);
+    return { ...frame, ...(source.external ? { external: true as const } : root ? { root, external: false as const } : {}), source_path: source.path, source_width: dimensions.width, source_height: dimensions.height,
       source_bytes: source.stat.size, original_preserved: true, detail, encoding,
       resized: frame.width !== width || frame.height !== height, scale_x: frame.width / width, scale_y: frame.height / height,
       ...(quality === undefined ? {} : { jpeg_qscale: quality }),
@@ -298,13 +353,18 @@ export class Media {
     }
     return this.outputLimit(source, budget);
   }
-  images(input: unknown, beforeStart?: () => void, filesOverride?: Files) {
+  images(
+    input: unknown,
+    beforeStart?: () => void,
+    filesOverride?: Files,
+    options?: MediaAccessOptions,
+  ) {
     const args = toolSchemas.images_read.parse(input);
     return this.guarded(async () => {
       beforeStart?.();
       const frames: MediaFrame[] = [];
       for (const path of args.paths) {
-        const source = await this.source(path, false, filesOverride);
+        const source = await this.source(path, false, filesOverride, options);
         try {
           const budget = this.imageBudget(frames, args.paths.length, args);
           let dimensions: Awaited<ReturnType<Media['dimensions']>> | undefined;
@@ -391,11 +451,16 @@ export class Media {
       } finally { await source.handle.close(); }
     });
   }
-  video(input: unknown, beforeStart?: () => void, filesOverride?: Files) {
+  video(
+    input: unknown,
+    beforeStart?: () => void,
+    filesOverride?: Files,
+    options?: MediaAccessOptions,
+  ) {
     const args = toolSchemas.video_frames.parse(input);
     return this.guarded(async () => {
       beforeStart?.();
-      const source = await this.source(args.path, true, filesOverride);
+      const source = await this.source(args.path, true, filesOverride, options);
       try {
         const dimensions = await this.dimensions(source), frames: MediaFrame[] = [];
         for (const timestamp of args.timestamps_ms) {

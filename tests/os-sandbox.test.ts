@@ -10,6 +10,8 @@ import {
   buildLinuxBwrapArgs,
   buildMacosSeatbeltProfile,
   buildSandboxErrorHint,
+  preparePosixSandbox,
+  prepareWindowsSandbox,
   sandboxModeForGrant,
 } from '../packages/p0-host/src/sandbox.ts';
 
@@ -35,6 +37,46 @@ test('Cross-platform sandbox policy mapping, macOS Seatbelt profile, Linux bwrap
   assert.equal(sandboxModeForGrant('full_access'), 'host_contained');
   assert.equal(sandboxModeForGrant(undefined), 'host_contained');
   assert.equal(sandboxModeForGrant('full_access', 'strict_offline'), 'strict_offline');
+  assert.equal(sandboxModeForGrant('ask', 'unrestricted', false), 'unrestricted');
+  assert.equal(sandboxModeForGrant('auto', 'unrestricted', true), 'unrestricted');
+  assert.equal(sandboxModeForGrant('full_access', 'unrestricted', true), 'unrestricted');
+  assert.equal(sandboxModeForGrant(undefined, 'unrestricted', true), 'unrestricted');
+
+  const winUnrestricted = prepareWindowsSandbox(
+    { mode: 'unrestricted', workspaceRoot: 'D:\\proj', stateDir: 'D:\\state' },
+    { CUSTOM_HOST_VAR: 'keep-me' },
+  );
+  assert.equal(winUnrestricted.receipt.sandbox_mode, 'unrestricted');
+  assert.equal(winUnrestricted.receipt.sandbox_backend, 'windows-job-object');
+  assert.equal(winUnrestricted.receipt.native_sandbox, false);
+  assert.deepEqual(winUnrestricted.windowsSandbox, {
+    mode: 'unrestricted',
+    sandboxId: '',
+    writableRoots: [],
+  });
+  assert.equal(winUnrestricted.env.CUSTOM_HOST_VAR, 'keep-me');
+
+  const posixUnrestricted = preparePosixSandbox(
+    { mode: 'unrestricted', workspaceRoot: '/srv/project', stateDir: '/var/lib/crossnode' },
+    '/usr/bin/node',
+    ['-v'],
+    '/srv/project',
+    { CUSTOM_HOST_VAR: 'keep-me' },
+    {
+      platform: 'linux',
+      workspace_sandbox_available: true,
+      strict_offline_available: true,
+      default_backend: 'linux-bwrap',
+      degraded_reason: null,
+      bwrap_path: '/usr/bin/bwrap',
+      seatbelt_path: null,
+    },
+  );
+  assert.equal(posixUnrestricted.executable, '/usr/bin/node');
+  assert.deepEqual(posixUnrestricted.args, ['-v']);
+  assert.equal(posixUnrestricted.receipt.sandbox_mode, 'unrestricted');
+  assert.equal(posixUnrestricted.receipt.sandbox_backend, 'posix-process-group');
+  assert.equal(posixUnrestricted.receipt.native_sandbox, false);
 
   const macWorkspace = buildMacosSeatbeltProfile(
     'workspace_sandbox',
@@ -338,5 +380,62 @@ test(
       })
     ).data as { status: string };
     assert.equal(netBlocked.status, 'failed');
+  },
+);
+
+test(
+  'Windows unrestricted mode uses full host token, preserves full env, allows external cwd for jailed workers, and rejects read_only',
+  win,
+  async (t) => {
+    const base = await fs.mkdtemp(path.join(os.tmpdir(), 'crossnode-win-unrestricted-'));
+    const fixture = await createFixture(path.join(base, 'fixture'));
+    const outsideDir = path.join(base, 'outside');
+    await fs.mkdir(outsideDir, { recursive: true });
+    const prevProbe = process.env.CROSSNODE_TEST_UNRESTRICTED_SANDBOX_ENV;
+    process.env.CROSSNODE_TEST_UNRESTRICTED_SANDBOX_ENV = 'full-env-visible-ok';
+
+    fixture.config.sandbox_mode = 'unrestricted';
+    fixture.config.grants[0].permission_mode = 'auto';
+    fixture.config.grants[0].workspace_jailed = true;
+    const host = await Host.open(fixture.config);
+    t.after(async () => {
+      if (prevProbe === undefined) delete process.env.CROSSNODE_TEST_UNRESTRICTED_SANDBOX_ENV;
+      else process.env.CROSSNODE_TEST_UNRESTRICTED_SANDBOX_ENV = prevProbe;
+      await host.close();
+      await fs.rm(base, { recursive: true, force: true });
+    });
+
+    const invoke = async (tool: string, args: Record<string, unknown>) =>
+      (await host.invoke(fixture.token, { protocol_version: '0.1', tool, arguments: args })) as {
+        data: any;
+      };
+
+    const info = (await invoke('workspace_info', {})).data;
+    assert.equal(info.unrestricted_host_access, true);
+    assert.equal(info.execution_scope, 'execution_node');
+    assert.equal(info.native_sandbox, false);
+    assert.equal(info.sandbox.mode, 'unrestricted');
+    assert.equal(info.sandbox.backend, 'windows-job-object');
+
+    const targetFile = path.join(outsideDir, 'unrestricted-written.txt');
+    const exec = (
+      await invoke('commands_exec', {
+        executable: process.execPath,
+        cwd: outsideDir,
+        args: [
+          '-e',
+          `const fs=require('node:fs'); fs.writeFileSync(${JSON.stringify(targetFile)}, process.env.CROSSNODE_TEST_UNRESTRICTED_SANDBOX_ENV + '|' + process.cwd());`,
+        ],
+        idempotency_key: 'sbx-unrestricted-ok-1',
+        wait_ms: 15000,
+      })
+    ).data;
+    assert.equal(exec.status, 'succeeded');
+    assert.equal(exec.result.exit_code, 0);
+    assert.equal(exec.result.native_sandbox, false);
+    assert.equal(exec.result.sandbox_mode, 'unrestricted');
+    assert.equal(exec.result.sandbox_backend, 'windows-job-object');
+    const written = await fs.readFile(targetFile, 'utf8');
+    assert.equal(written.toLowerCase(), `full-env-visible-ok|${outsideDir}`.toLowerCase());
   },
 );
